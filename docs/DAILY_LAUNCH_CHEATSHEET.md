@@ -1,567 +1,124 @@
-# Daily Pre-Market to Algo Launch Master Cheatsheet
+# Daily Launch & Operations Cheatsheet (All 3 Engines)
 
-## Project: `option-trailing-algo`
-
-**Trading Window:** 09:00 AM – 03:20 PM IST  
-**Primary Objective:** Daily algo launch with minimum manual intervention, zero confusion and disciplined execution.
+Unified daily runbook for `option-trailing-algo` on branch `feat/vwap-ema-confluence-auto` covering **OpenAlgo**, **Options Momentum (`v3_momentum_engine.py`)**, **Cash Equity Intraday (`equity_intraday_engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
 
 ---
 
-## Run 1
+## 1. Engine Matrix (Verified Against Current Code)
 
-Here is the exact `tmux` command and step-by-step morning launch sequence for **Thursday, Nov 26, 2026 (SENSEX Expiry Day)**. Keep OpenAlgo in its own isolated `tmux` session (`openalgo`) so it never gets killed when you restart or close your trading engine session (`algo_sess0`).
+| Engine | Script & `tmux` Window | Capital / Sizing | Key Session Windows (IST) | Daily Caps & Kill-Switches | Trade / Telemetry Log |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Options Momentum (V4.0)** | `v3_momentum_engine.py`<br>`algo_sess0:options` | `1` lot (`₹4,000–₹5,500/lot`; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`)<br>`SENSEX=20`, `NIFTY=65` (`MIN_DTE=2`) | **09:15–09:30** Observe & hydrate `3m`<br>**09:30–13:30** Entry (`VWAP` + `9/21 EMA` + `1.3x` Vol)<br>**15:15** MIS square-off | Max `3` trades/day<br>Max `25%` SL cap<br>`-₹1,200` daily max loss | `v3_paper_trades_log.csv` |
+| **2. Cash Equity Intraday (V1.0)** | `equity_intraday_engine.py`<br>`algo_sess0:equity` *(auto-launched only if `\|avg_move\| > 0.30%`)* | `<= ₹25,000` MIS notional<br>`₹400` fixed risk/trade (`<= 0.8%` SL)<br>Top 3 Sensex-30 movers (`NSE`) | **09:15** Session VWAP hydrate<br>**10:15–11:00** Freeze Box<br>**11:00–13:30** Entry (`1.5x` Vol)<br>**15:10** MIS square-off | Max `2` trades/day<br>`1` open position max<br>`-₹800` daily kill-switch | `equity_paper_trades_log.csv` |
+| **3. Liquidity Sweep + VWAP** | `engines/liquidity_vwap/live_runner.py`<br>`algo_sess0:liq_vwap` *(controlled by `ENABLE_LIQUIDITY_VWAP_ENGINE`)* | Strictly `1` lot (`SENSEX=20`, `NIFTY=65`, `MIN_DTE=2` rotation)<br>`LIQUIDITY_VWAP_PAPER_MODE=True` default | **09:15–09:30** `OPENING_COOLDOWN`<br>**09:30–11:30** `PDH`/`PDL` sweeps<br>**09:30–13:30** 5-bar fractal marking<br>**13:30–14:45** Fresh Swing sweeps<br>**15:15** Hard square-off | Max `3` trades/day<br>`2` full SLs -> `DAILY_HALT`<br>`+1.5R` BE / `3.0R` target | `logs/liquidity_vwap_telemetry.jsonl` |
 
 ---
 
-### Step 1: Start OpenAlgo Gateway (`09:05 AM IST`)
+## 2. Daily Pre-Market & Launch Sequence (IST)
 
-Run this in WSL Ubuntu to launch OpenAlgo inside its dedicated `openalgo` session:
+### Step 1: Boot OpenAlgo Gateway (`09:05 AM IST`)
+
+Keep OpenAlgo in its own isolated `openalgo` `tmux` session so restarting `algo_sess0` never interrupts the broker feed:
 
 ```bash
+date  # Verify IST system clock
 tmux kill-session -t openalgo 2>/dev/null || true
-tmux new-session -d -s openalgo -c ~/trading-projects/openalgo "source venv/bin/activate && python3 app.py"
+tmux new-session -d -s openalgo -c ~/trading-projects/openalgo "source venv/bin/activate && python3 app.py; exec bash"
 tmux attach -t openalgo
-
 ```
 
-1. Wait until you see `Running on [http://127.0.0.1:5000](http://127.0.0.1:5000)` (and verify Fyers login in your browser at `[http://127.0.0.1:5000](http://127.0.0.1:5000)`).
-2. **Detach cleanly without stopping OpenAlgo:** Press **`Ctrl + B`**, release, then press **`D`**.
+1. Confirm `Running on http://127.0.0.1:5000` in the pane.
+2. Open `http://127.0.0.1:5000` in your browser, log in to **Fyers**, and verify **Analyze Mode** (paper) or **Live Mode** as intended.
+3. Detach cleanly without stopping OpenAlgo: **`Ctrl+B`**, then **`D`**.
 
----
-
-### Step 2: Run Screeners with 60-Second Spacing (`10:15 AM IST`)
-
-_(Spacing the two screeners by 60 seconds guarantees you stay well inside Fyers' `50 requests/min` REST limit.)_
-
-1. **At `10:15 AM` — Screen Option Strikes (`12` REST calls):**
+### Step 2: Pre-Flight Verification (Optional / After Code Edits)
 
 ```bash
 cd ~/trading-projects/option-trailing-algo && source venv/bin/activate
-python3 strike_screener.py
-
+python3 engines/liquidity_vwap/forward_test_runner.py
+python3 morning_launch.py --dry-run
 ```
 
-- When prompted by **`[0-DTE EXPIRY WARNING]`**, press **`Y`** (Enter) to roll into next week's expiry (`₹4,000–₹5,500/lot` sweet spot).
-- Copy the output `CANDIDATE_STRIKES = [...]` list into `config.py`.
+### Step 3: One-Command Morning Launch (`09:10–09:15 AM IST`)
 
-2. **At `10:17 AM` — Screen Sensex-30 Cash Equities (`30` REST calls):**
+`morning_launch.py` runs `equity_screener.py` (1 batched 30-stock `multiquotes` call), pauses `1.5s`, runs `strike_screener.py` (strict `BSE_INDEX`/`NSE_INDEX` spot + 1 batched 12-strike `multiquotes` call), writes `daily_targets.json`, pauses `5.0s`, and launches each enabled engine in `algo_sess0` with a `2.0s` stagger (and `; exec bash` so panes never vanish on exit):
 
 ```bash
-python3 equity_screener.py
-
+cd ~/trading-projects/option-trailing-algo && source venv/bin/activate
+python3 morning_launch.py --attach
 ```
 
-- Copy `EQUITY_WATCHLIST = [...]` and `EQUITY_DIRECTION = "..."` into `config.py` and save (`Ctrl + S`).
+- **Important:** Do **not** run `morning_launch.py` again mid-day if engines are already running—it kills and recreates `algo_sess0` unless `--no-restart` or `--liq-vwap-only` is passed.
 
 ---
 
-### Step 3: Launch Both Engines in `algo_sess0` (`10:25 AM IST`)
+## 3. Standalone & Mid-Day Recovery Commands
 
-Run this exact block to spin up a clean two-window `tmux` session (`Window 0` = Options V3.4, `Window 1` = Cash Equity V1.0):
+### Add or Restart Only the 3rd Engine Without Touching Running Engines
 
 ```bash
-tmux kill-session -t algo_sess0 2>/dev/null || true
-tmux new-session -d -s algo_sess0 -n options -c ~/trading-projects/option-trailing-algo "source venv/bin/activate && python3 v3_momentum_engine.py"
-tmux new-window -t algo_sess0:1 -n equity -c ~/trading-projects/option-trailing-algo "source venv/bin/activate && python3 equity_intraday_engine.py"
-tmux select-window -t algo_sess0:0
-tmux attach -t algo_sess0
-
+cd ~/trading-projects/option-trailing-algo && source venv/bin/activate
+python3 morning_launch.py --liq-vwap-only
 ```
 
----
-
-### Quick `tmux` Navigation Cheat Sheet
-
-- **Switch between Options (`0`) and Equity (`1`):** `Ctrl + B`, then **`0`** or **`1`** (or **`N`** for next window).
-- **Detach & leave both engines running hands-free:** `Ctrl + B`, then **`D`**.
-- **Re-attach later to check logs:** `tmux attach -t algo_sess0`
-- **Stop both engines cleanly after `01:30 PM`:** Attach to `algo_sess0`, press **`Ctrl + C`** in Window `0` and Window `1`, then `tmux kill-session -t algo_sess0`.
-
----
-
-# 1. Daily Algo Launch Schedule
-
-| Time Window (IST)     | Phase                                | Exact Actions                                                                                                                                                                                                                                   | Pass Criteria (Go / No-Go)                                                                                  |
-| --------------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| **09:00–09:15 AM**    | **1. Infrastructure & Token Boot**   | 1. Open WSL terminal and verify IST clock using `date`.<br>2. Start OpenAlgo gateway if not running.<br>3. Open `http://127.0.0.1:5000` in browser.<br>4. Login with Fyers for daily token refresh.                                             | - IST clock correct.<br>- OpenAlgo shows Fyers Connected.<br>- Analyze (Paper) mode confirmed.              |
-| **09:15–10:15 AM**    | **2. Macro & Direction Lock**        | 1. No trades before 11:30 AM; observe opening volatility.<br>2. Check VIX, 15-minute index trend vs VWAP, PCR/OI buildup and top constituents volume (≥ 1.5x).<br>3. Commit to one directional bias: `CE` or `PE`.                              | - Clear directional bias.<br>- Never commit to both directions.<br>- Choppy/sideways market = NO-TRADE DAY. |
-| **10:15–10:25 AM**    | **3. Strike Selection & Quote Test** | 1. Find active expiry strike priced in ₹220–₹320 range.<br>2. Search exact option symbol through OpenAlgo.<br>3. Verify live feed, LTP, volume and bid-ask spread.                                                                              | - API status: `success`.<br>- Non-zero LTP and volume.<br>- Bid-ask spread ≤ ₹1.00.<br>- Premium ₹220–₹320. |
-| **10:25–10:29 AM**    | **4. Config & Engine Launch**        | 1. Update `SYMBOL`, `EXCHANGE`, `QTY` in `config.py`.<br>2. Launch inside `tmux`.<br>3. Activate virtual environment.<br>4. Run `v3_momentum_engine.py`.                                                                                        | - Engine starts successfully.<br>- `Trades: 0/3` displayed.<br>- Base collection starts before 10:30 AM.    |
-| **10:30–11:30 AM**    | **5. Freeze Hour (Hands Off)**       | 1. Bot automatically records Base High and Base Low using 3-minute candles.<br>2. Avoid manual interference.<br>3. Detach tmux using `Ctrl+B`, then `D`.<br>4. Reattach using `tmux attach -t algo_session`.                                    | At 11:30 AM, terminal prints:<br>`>>> [11:30 BASE LOCKED] <<<`                                              |
-| **11:30 AM–01:30 PM** | **6. Automated Execution Window**    | 1. Bot enters only on configured 3-minute breakout.<br>2. Risk condition must be ≤ 13%.<br>3. Manage Stage 1 (+25% BE), Stage 2 (+50% 2-candle low trail), Stage 3 (9 EMA), Stage 4 (2x / climax wick).<br>4. Follow configured EOD square-off. | - No manual SL overrides.<br>- No premature exits.<br>- Follow configured execution rules.                  |
-| **03:20 PM**          | **7. EOD CSV Audit**                 | 1. Inspect today's trade log.<br>2. Check OpenAlgo Orderbook status.<br>3. Share CSV row and execution details for daily review.                                                                                                                | Audit progress toward the 15–20 paper-trade validation milestone.                                           |
-
----
-
-# 2. Infrastructure & Daily Token Boot
-
-## Step 1: Open WSL and Verify IST Clock
+Or add any missing windows in `algo_sess0` without killing existing ones:
 
 ```bash
-date
+python3 morning_launch.py --no-restart
 ```
 
-Confirm the system clock is showing the correct Indian Standard Time.
-
-## Step 2: Start OpenAlgo Gateway
+### Run `Liquidity Sweep + VWAP` Manually with Custom Flags
 
 ```bash
-cd ~/trading-projects/openalgo
-source venv/bin/activate
-python3 app.py
+# Use cached PDH/PDL (logs/pdh_pdl_cache.json) or pass explicit levels and skip 1m REST hydration:
+python3 engines/liquidity_vwap/live_runner.py --auto --pdh 84286.18 --pdl 83208.33 --skip-history
+
+# Force paper mode or select index explicitly:
+python3 engines/liquidity_vwap/live_runner.py --index NIFTY --paper
 ```
 
-Keep the OpenAlgo gateway running.
-
-## Step 3: Login with Fyers
-
-Open browser:
-
-`http://127.0.0.1:5000`
-
-Perform the following:
-
-1. Login with Fyers.
-2. Complete daily authentication/token refresh.
-3. Confirm Fyers Connected.
-4. Confirm Analyze (Paper) mode.
-5. Verify the gateway is operational.
-
-**GO:** Connection and authentication confirmed.
-
-**NO-GO:** Authentication failure, disconnected broker or uncertain execution mode.
+*(Note: Before `09:20 IST` when `PDH`/`PDL` loads from `logs/pdh_pdl_cache.json` or `--pdh`/`--pdl`, or whenever a `429` cooldown is active, `live_runner.py` automatically skips `1m` REST `history()` hydration and builds bars purely from live WebSocket ticks.)*
 
 ---
 
-# 3. Macro Analysis & Direction Selection
+## 4. Built-In Rate-Limit & Execution Guardrails
 
-**Time:** 09:15–10:15 AM
-
-No trades are permitted before 11:30 AM under this workflow.
-
-Collect the following market information:
-
-| Parameter          | What to Check                | Purpose                                                |
-| ------------------ | ---------------------------- | ------------------------------------------------------ |
-| India VIX          | Current level and movement   | Understand volatility conditions.                      |
-| Index Trend        | 15-minute chart              | Establish directional structure.                       |
-| VWAP               | Index price above/below VWAP | Assess directional confirmation.                       |
-| PCR                | Put/Call Ratio               | Market positioning context.                            |
-| OI Buildup         | Call and Put OI changes      | Identify positioning and potential resistance/support. |
-| Constituent Volume | Relative volume ≥ 1.5x       | Confirm participation.                                 |
-
-## Direction Lock
-
-Select only one directional bias:
-
-- `CE` – Bullish bias.
-- `PE` – Bearish bias.
-- `NO TRADE` – Unclear, conflicting or sideways market.
-
-**Important:** Directional bias is not an automatic entry signal. The actual engine entry conditions must independently pass.
+- **Fyers REST Protection (`broker_adapter.py`):**
+  - Primary live quotes read zero-REST from OpenAlgo WebSocket cache.
+  - On a WebSocket miss, `get_quote()` makes at most **1 REST `multiquotes` probe**; if that fails or returns `ltp <= 0`, it triggers a **global `60s` cooldown** (`_rate_limit_until`) during which all REST polling (`multiquotes`, `history`) pauses and engines fall back to passive WebSocket cache (plus `< 10s` stale cache for monitoring only—never for order entry).
+  - `live_runner.py` stays alive during feed pauses (`[FEED PAUSED - 429 COOLDOWN]`) with `5s` passive WebSocket checks (`fetch_ws_ltp`) until ticks resume.
+- **Analyze-Mode Order Routing (`broker_adapter.py`):**
+  - When OpenAlgo is in Analyze Mode (`client.analyzerstatus()`) or paper flags are active, `place_market_order()` submits `price_type="LIMIT"` with a marketable buffer (`+0.2%` `BUY`, `-0.2%` `SELL`, rounded to `0.05` ticks) from validated live `ltp`, avoiding OpenAlgo's `MARKET` quote-fetch rejections. Live Mode preserves `price_type="MARKET"`.
 
 ---
 
-# 4. Strike Selection & Live Quote Verification
+## 5. Monitoring, `tmux` Controls & EOD Audit (`03:20 PM IST`)
 
-**Time:** 10:15–10:25 AM
-
-## Selection Parameters
-
-| Parameter              | Target / Requirement                |
-| ---------------------- | ----------------------------------- |
-| Instrument             | SENSEX / NIFTY                      |
-| Option Type            | CE or PE                            |
-| Expiry                 | Active expiry                       |
-| Premium                | ₹220–₹320                           |
-| Maximum bid-ask spread | ₹1.00                               |
-| SENSEX lot quantity    | 20 (verify current contract master) |
-| NIFTY lot quantity     | 65 (verify current contract master) |
-| Daily loss cap         | ₹800                                |
-| Maximum trades         | 3, as configured                    |
-
-## Step 1: Activate Trading Project
+### Live Health Check
 
 ```bash
 cd ~/trading-projects/option-trailing-algo
-source venv/bin/activate
+./status.sh
 ```
 
-## Step 2: Search Exact Option Symbol
+### `tmux` Navigation & Log Inspection
 
-Example SENSEX symbol search:
+| Action | Command / Shortcut |
+| :--- | :--- |
+| Attach to engines session | `tmux attach -t algo_sess0` |
+| Switch windows inside `tmux` | `Ctrl+B`, then `0` (`options`), `1` (`equity`), `2` (`liq_vwap`), or `n` |
+| Detach safely (leave running) | `Ctrl+B`, then `D` |
+| Inspect pane logs without attaching | `tmux capture-pane -pt algo_sess0:options -S -60` |
+| Stop a single window cleanly | Attach, switch to window, press `Ctrl+C` |
 
-```bash
-python3 -c "from openalgo import api; import config; c=api(api_key=config.OPENALGO_API_KEY, host=config.OPENALGO_HOST); print(c.search(query='SENSEX 84100', exchange='BFO'))"
-```
-
-Verify the returned symbol against the active exchange contract master.
-
-## Step 3: Verify Live Quote
-
-Example:
-
-```bash
-python3 -c "from openalgo import api; import config; c=api(api_key=config.OPENALGO_API_KEY, host=config.OPENALGO_HOST); print(c.quotes(symbol='SENSEX26NOV2684100CE', exchange='BFO'))"
-```
-
-Verify:
-
-- API status is `success`.
-- LTP is non-zero.
-- Volume is non-zero.
-- Bid and ask prices are available.
-- Bid-ask spread is within the configured limit.
-- Premium is within the selected range.
-- Symbol and expiry are correct.
-
-**NO-GO:** Stale quote, missing volume, incorrect symbol, illiquid contract or excessive spread.
-
----
-
-# 5. Configuration & Engine Launch
-
-**Time:** 10:25–10:29 AM
-
-Open:
-
-`config.py`
-
-Update the following parameters:
-
-| Variable   | Required Input                 |
-| ---------- | ------------------------------ |
-| `SYMBOL`   | Selected option trading symbol |
-| `EXCHANGE` | `BFO` / `NFO`                  |
-| `QTY`      | Applicable contract quantity   |
-
-Before launch, verify the daily risk configuration and instrument details.
-
-## Step 1: Start tmux Session
-
-```bash
-tmux new -s algo_session
-```
-
-## Step 2: Activate Trading Environment
-
-```bash
-cd ~/trading-projects/option-trailing-algo
-source venv/bin/activate
-```
-
-## Step 3: Launch Momentum Engine
-
-```bash
-python3 v3_momentum_engine.py
-```
-
-## Expected Startup Checks
-
-- Engine starts without Python errors.
-- Correct symbol is displayed.
-- Correct exchange is displayed.
-- Correct quantity is displayed.
-- `Trades: 0/3` is displayed.
-- Base collection starts before 10:30 AM.
-
-Do not proceed if the engine displays incorrect configuration or an unexpected error.
-
----
-
-# 6. Freeze Hour – Base High & Base Low Collection
-
-**Time:** 10:30–11:30 AM
-
-During this period:
-
-1. Engine collects 3-minute candles.
-2. Records Base High.
-3. Records Base Low.
-4. Maintains the base according to the configured algorithm.
-5. Waits for the 11:30 AM base lock.
-
-Expected terminal message:
-
-```text
->>> [11:30 BASE LOCKED] <<<
-```
-
-## tmux Session Management
-
-| Action           | Command                       |
-| ---------------- | ----------------------------- |
-| Detach session   | `Ctrl+B`, then `D`            |
-| Reattach session | `tmux attach -t algo_session` |
-| List sessions    | `tmux ls`                     |
-
-**Important:** Detaching tmux does not stop the engine. Keep the WSL environment and gateway running.
-
----
-
-# 7. Automated Execution Window
-
-**Time:** 11:30 AM–01:30 PM
-
-The engine follows its configured entry and trade-management rules.
-
-## Entry Conditions
-
-| Condition          | Rule                                          |
-| ------------------ | --------------------------------------------- |
-| Trading window     | 11:30 AM onwards                              |
-| Candle timeframe   | 3 minutes                                     |
-| Breakout condition | 3-minute close above Base High, as configured |
-| Risk filter        | ≤ 13%, as configured                          |
-| Trade limit        | Maximum 3 trades, as configured               |
-
-## Trade Management Stages
-
-| Stage   | Trigger               | Action                       |
-| ------- | --------------------- | ---------------------------- |
-| Stage 1 | +25%                  | Move SL to Break-even (BE).  |
-| Stage 2 | +50%                  | Trail using 2-candle low.    |
-| Stage 3 | Trend management      | Use 9 EMA trailing.          |
-| Stage 4 | 2x gain / climax wick | Apply configured exit logic. |
-| EOD     | 03:15 PM              | Square-off as configured.    |
-
-## Execution Discipline
-
-- No manual SL overrides.
-- No emotional or premature exits.
-- No additional discretionary trades.
-- Monitor connectivity and position reconciliation.
-- Verify every order's actual status.
-- Stop the engine safely if position or order status becomes uncertain.
-
----
-
-# 8. End-of-Day CSV Audit
-
-**Time:** 03:20 PM
-
-## Step 1: Inspect Trade Log
+### End-of-Day Audit (`03:20 PM IST`)
 
 ```bash
 cat v3_paper_trades_log.csv
+cat equity_paper_trades_log.csv
+tail -n 30 logs/liquidity_vwap_telemetry.jsonl
 ```
 
-## Step 2: Collect Execution Details
-
-Record:
-
-1. Trade date.
-2. Trading symbol.
-3. CE / PE direction.
-4. Entry time.
-5. Entry premium.
-6. Exit time.
-7. Exit premium.
-8. Initial SL.
-9. Break-even movement.
-10. Trailing SL changes.
-11. Final exit reason.
-12. Gross P&L.
-13. Net P&L, where available.
-14. Order execution status.
-15. Any errors or rejected orders.
-
-## Step 3: Daily Review
-
-Share the following for review:
-
-- Today's CSV trade log.
-- OpenAlgo Orderbook status.
-- Entry and exit details.
-- Any execution errors.
-- Engine terminal logs, if required.
-
-## Validation Milestone
-
-Target: **15–20 paper trades** before considering any live deployment.
-
-Evaluate:
-
-- Win rate.
-- Average winning trade.
-- Average losing trade.
-- Risk-reward ratio.
-- Maximum drawdown.
-- SL execution reliability.
-- Trailing effectiveness.
-- Slippage.
-- Order failures.
-- Rule adherence.
-
-Do not consider the strategy validated merely because it produces a few profitable trades.
-
----
-
-# 9. Complete Daily Go / No-Go Checklist
-
-## Infrastructure
-
-- [ ] WSL running.
-- [ ] IST clock verified.
-- [ ] OpenAlgo gateway running.
-- [ ] Fyers authentication refreshed.
-- [ ] Fyers Connected confirmed.
-- [ ] Analyze / Paper mode confirmed.
-
-## Market Analysis
-
-- [ ] VIX checked.
-- [ ] 15-minute index trend checked.
-- [ ] VWAP direction checked.
-- [ ] PCR checked.
-- [ ] OI buildup checked.
-- [ ] Constituent volume checked.
-- [ ] CE / PE directional bias selected.
-- [ ] No-trade conditions evaluated.
-
-## Contract Selection
-
-- [ ] Active expiry verified.
-- [ ] Exact symbol verified.
-- [ ] Correct exchange verified.
-- [ ] Premium within ₹220–₹320.
-- [ ] Bid-ask spread ≤ ₹1.00.
-- [ ] Live LTP verified.
-- [ ] Volume verified.
-- [ ] Lot quantity verified.
-- [ ] Daily loss cap verified.
-
-## Engine Launch
-
-- [ ] `config.py` updated.
-- [ ] SYMBOL correct.
-- [ ] EXCHANGE correct.
-- [ ] QTY correct.
-- [ ] tmux session created.
-- [ ] Engine launched.
-- [ ] No Python errors.
-- [ ] `Trades: 0/3` confirmed.
-- [ ] Base collection started.
-
-## Trading & Audit
-
-- [ ] 11:30 AM Base Locked confirmed.
-- [ ] Execution conditions monitored.
-- [ ] No unauthorized manual overrides.
-- [ ] Trade limits respected.
-- [ ] All orders reconciled.
-- [ ] EOD square-off verified.
-- [ ] CSV audit completed.
-- [ ] Daily performance reviewed.
-
----
-
-# 10. Quick Copy-Paste Command to Create This File
-
-Run this command in WSL to create the Markdown file directly inside the GitHub project repository.
-
-```bash
-cd ~/trading-projects/option-trailing-algo
-
-cat << 'EOF' > DAILY_LAUNCH_CHEATSHEET.md
-# Daily Pre-Market to Algo Launch Master Cheatsheet
-## Project: option-trailing-algo
-## Trading Window: 09:00 AM – 03:20 PM IST
-
-## 1. 09:00–09:15 AM: Infrastructure & Token Boot
-- Verify IST clock: `date`
-- Start OpenAlgo:
-  `cd ~/trading-projects/openalgo`
-  `source venv/bin/activate`
-  `python3 app.py`
-- Open `http://127.0.0.1:5000`
-- Login with Fyers.
-- Confirm Fyers Connected and Analyze (Paper) mode.
-
-## 2. 09:15–10:15 AM: Macro & Direction Lock
-- No trades before 11:30 AM.
-- Check VIX.
-- Check 15-minute index trend vs VWAP.
-- Check PCR and OI buildup.
-- Check constituent volume (>= 1.5x).
-- Lock one direction: CE or PE.
-- Choppy/sideways market = NO TRADE.
-
-## 3. 10:15–10:25 AM: Strike Selection & Quote Test
-- Activate project:
-  `cd ~/trading-projects/option-trailing-algo`
-  `source venv/bin/activate`
-- Search exact symbol using OpenAlgo.
-- Verify active expiry and exchange.
-- Check live LTP and volume.
-- Verify bid-ask spread <= ₹1.00.
-- Target premium: ₹220–₹320.
-
-## 4. 10:25–10:29 AM: Config & Engine Launch
-- Update SYMBOL, EXCHANGE and QTY in config.py.
-- Verify current exchange lot size.
-- Start tmux:
-  `tmux new -s algo_session`
-- Activate virtual environment.
-- Run:
-  `python3 v3_momentum_engine.py`
-- Confirm `Trades: 0/3`.
-
-## 5. 10:30–11:30 AM: Freeze Hour
-- Collect Base High and Base Low.
-- Use configured 3-minute candles.
-- Wait for `[11:30 BASE LOCKED]`.
-- Avoid manual interference.
-
-## 6. 11:30 AM–01:30 PM: Automated Execution
-- Follow configured 3-minute breakout condition.
-- Apply configured risk filter.
-- Stage 1: +25% Break-even.
-- Stage 2: +50% 2-candle low trail.
-- Stage 3: 9 EMA trailing.
-- Stage 4: 2x / climax wick exit logic.
-- Follow configured EOD square-off.
-- Reconcile all orders and positions.
-
-## 7. 03:20 PM: EOD Audit
-- Inspect:
-  `cat v3_paper_trades_log.csv`
-- Check OpenAlgo Orderbook.
-- Record entries, exits, SL movements and P&L.
-- Share CSV and execution details for review.
-- Target 15–20 paper trades for validation.
-
-## Safety Rules
-- Paper mode until strategy validation is complete.
-- Verify symbol, expiry, lot size and live quotes.
-- Never assume API success means order execution.
-- Stop the engine if data, connectivity or position reconciliation fails.
-- No valid setup = NO TRADE.
-- No verified connection = NO LAUNCH.
-- No reconciled position = STOP ENGINE.
-EOF
-```
-
----
-
-# 11. Critical Technical & Operational Verification
-
-Before moving from paper to live execution, independently verify these items against the actual engine code and current exchange/broker specifications:
-
-| Item                    | Verification Required                                                                   |
-| ----------------------- | --------------------------------------------------------------------------------------- |
-| ₹800 daily loss cap     | Confirm whether it includes charges, slippage and open-position risk.                   |
-| 13% risk condition      | Confirm the denominator and whether it applies to premium loss or another risk measure. |
-| ₹220–₹320 premium       | Confirm this is a selection preference, not a guaranteed risk limit.                    |
-| SENSEX / NIFTY lot size | Verify against current exchange contract specifications.                                |
-| Symbol format           | Verify exact expiry and strike using current contract master.                           |
-| ₹1 spread               | Confirm tick-size and liquidity suitability.                                            |
-| Base High / Low         | Verify exact candle collection and locking logic.                                       |
-| Breakout entry          | Confirm candle-close condition and order execution logic.                               |
-| Stage 1–4               | Verify actual SL calculations and order modifications.                                  |
-| 03:15 PM square-off     | Confirm all open positions are reconciled and closed.                                   |
-| Paper mode              | Verify that no live order can accidentally be submitted.                                |
-
-**Golden Rule:** No valid setup = No Trade. No verified connection = No Launch. No reconciled position = Stop Engine.
-
-**Document Status:** Daily operational reference. Strategy parameters must be verified against the actual code before live deployment.
+1. Confirm zero open positions remain in OpenAlgo (`http://127.0.0.1:5000`).
+2. Reconcile fills, stop-losses, breakeven triggers, and daily kill-switch adherence across all three logs.
+3. Stop `algo_sess0` after market close (`tmux kill-session -t algo_sess0`) while keeping or cleanly stopping `openalgo` as needed.

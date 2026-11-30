@@ -20,8 +20,8 @@ TMUX_SESSION = "algo_sess0"
 def _python_cmd(script_name: str) -> str:
   venv_activate = os.path.join(BASE_DIR, "venv", "bin", "activate")
   if os.path.isfile(venv_activate):
-    return f"source venv/bin/activate && python3 {script_name} --auto"
-  return f"python3 {script_name} --auto"
+    return f"source venv/bin/activate && python3 {script_name} --auto; exec bash"
+  return f"python3 {script_name} --auto; exec bash"
 
 
 def _run_tmux(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -64,26 +64,105 @@ def save_daily_targets(options_res: dict, equity_res: dict, path: str = DAILY_TA
   return payload
 
 
-def launch_tmux_engines(launch_equity: bool, attach: bool = False):
-  """Creates tmux session algo_sess0 with options (win 0) and conditional equity (win 1)."""
+def _tmux_session_exists() -> bool:
+  res = _run_tmux(["has-session", "-t", TMUX_SESSION], check=False)
+  return res.returncode == 0
+
+
+def _tmux_existing_windows() -> set[str]:
+  res = _run_tmux(["list-windows", "-t", TMUX_SESSION, "-F", "#{window_name}"], check=False)
+  if res.returncode != 0:
+    return set()
+  return {line.strip() for line in res.stdout.splitlines() if line.strip()}
+
+
+def launch_liq_vwap_window(attach: bool = False) -> bool:
+  """Starts the Liquidity Sweep + VWAP engine in dedicated tmux window 'liq_vwap' without restarting existing windows."""
+  if not getattr(config, "ENABLE_LIQUIDITY_VWAP_ENGINE", True):
+    print("[TMUX] Skipped liq_vwap — ENABLE_LIQUIDITY_VWAP_ENGINE=False.")
+    return False
   if not shutil.which("tmux"):
     print("[ERROR] tmux binary not found in PATH; skipping tmux launch.")
     return False
 
-  _run_tmux(["kill-session", "-t", TMUX_SESSION], check=False)
+  liq_cmd = _python_cmd("engines/liquidity_vwap/live_runner.py")
+  if _tmux_session_exists():
+    existing = _tmux_existing_windows()
+    if "liq_vwap" in existing:
+      print(f"[TMUX] {TMUX_SESSION} already has window 'liq_vwap' — leaving existing windows untouched.")
+    else:
+      _run_tmux(["new-window", "-t", TMUX_SESSION, "-n", "liq_vwap", "-c", BASE_DIR, liq_cmd])
+      print(f"[TMUX] Added {TMUX_SESSION} (liq_vwap) -> {liq_cmd}")
+  else:
+    _run_tmux(["new-session", "-d", "-s", TMUX_SESSION, "-n", "liq_vwap", "-c", BASE_DIR, liq_cmd])
+    print(f"[TMUX] Started {TMUX_SESSION}:0 (liq_vwap) -> {liq_cmd}")
+
+  if attach and sys.stdout.isatty():
+    os.execvp("tmux", ["tmux", "attach", "-t", TMUX_SESSION])
+  return True
+
+
+def launch_tmux_engines(
+    launch_equity: bool,
+    launch_liq_vwap: bool = False,
+    attach: bool = False,
+    no_restart: bool = False,
+):
+  """Creates/updates tmux session algo_sess0 with options, conditional equity, and conditional liq_vwap."""
+  if not shutil.which("tmux"):
+    print("[ERROR] tmux binary not found in PATH; skipping tmux launch.")
+    return False
 
   opt_cmd = _python_cmd("v3_momentum_engine.py")
-  _run_tmux(["new-session", "-d", "-s", TMUX_SESSION, "-n", "options", "-c", BASE_DIR, opt_cmd])
-  print(f"[TMUX] Started {TMUX_SESSION}:0 (options) -> {opt_cmd}")
+  eq_cmd = _python_cmd("equity_intraday_engine.py")
+  liq_cmd = _python_cmd("engines/liquidity_vwap/live_runner.py")
 
-  if launch_equity:
-    eq_cmd = _python_cmd("equity_intraday_engine.py")
-    _run_tmux(["new-window", "-t", f"{TMUX_SESSION}:1", "-n", "equity", "-c", BASE_DIR, eq_cmd])
-    print(f"[TMUX] Started {TMUX_SESSION}:1 (equity)  -> {eq_cmd}")
+  if no_restart and _tmux_session_exists():
+    existing = _tmux_existing_windows()
+    if "options" not in existing:
+      _run_tmux(["new-window", "-t", TMUX_SESSION, "-n", "options", "-c", BASE_DIR, opt_cmd])
+      print(f"[TMUX] Added {TMUX_SESSION} (options) -> {opt_cmd}")
+    else:
+      print(f"[TMUX] Kept existing {TMUX_SESSION} (options).")
+
+    if launch_equity:
+      time.sleep(2.0)
+      if "equity" not in existing:
+        _run_tmux(["new-window", "-t", TMUX_SESSION, "-n", "equity", "-c", BASE_DIR, eq_cmd])
+        print(f"[TMUX] Added {TMUX_SESSION} (equity) -> {eq_cmd}")
+      else:
+        print(f"[TMUX] Kept existing {TMUX_SESSION} (equity).")
+
+    if launch_liq_vwap:
+      time.sleep(2.0)
+      if "liq_vwap" not in existing:
+        _run_tmux(["new-window", "-t", TMUX_SESSION, "-n", "liq_vwap", "-c", BASE_DIR, liq_cmd])
+        print(f"[TMUX] Added {TMUX_SESSION} (liq_vwap) -> {liq_cmd}")
+      else:
+        print(f"[TMUX] Kept existing {TMUX_SESSION} (liq_vwap).")
   else:
-    print(f"[TMUX] Skipped {TMUX_SESSION}:1 (equity) — Sensex-30 breadth within ±{getattr(config, 'MARKET_TREND_THRESHOLD_PCT', 0.30):.2f}%.")
+    _run_tmux(["kill-session", "-t", TMUX_SESSION], check=False)
 
-  _run_tmux(["select-window", "-t", f"{TMUX_SESSION}:0"], check=False)
+    _run_tmux(["new-session", "-d", "-s", TMUX_SESSION, "-n", "options", "-c", BASE_DIR, opt_cmd])
+    print(f"[TMUX] Started {TMUX_SESSION}:0 (options) -> {opt_cmd}")
+
+    win_idx = 1
+    if launch_equity:
+      time.sleep(2.0)
+      _run_tmux(["new-window", "-t", f"{TMUX_SESSION}:{win_idx}", "-n", "equity", "-c", BASE_DIR, eq_cmd])
+      print(f"[TMUX] Started {TMUX_SESSION}:{win_idx} (equity)  -> {eq_cmd}")
+      win_idx += 1
+    else:
+      print(f"[TMUX] Skipped {TMUX_SESSION}:1 (equity) — Sensex-30 breadth within ±{getattr(config, 'MARKET_TREND_THRESHOLD_PCT', 0.30):.2f}%.")
+
+    if launch_liq_vwap:
+      time.sleep(2.0)
+      _run_tmux(["new-window", "-t", f"{TMUX_SESSION}:{win_idx}", "-n", "liq_vwap", "-c", BASE_DIR, liq_cmd])
+      print(f"[TMUX] Started {TMUX_SESSION}:{win_idx} (liq_vwap) -> {liq_cmd}")
+    else:
+      print("[TMUX] Skipped liq_vwap — ENABLE_LIQUIDITY_VWAP_ENGINE=False.")
+
+    _run_tmux(["select-window", "-t", f"{TMUX_SESSION}:0"], check=False)
 
   if attach and sys.stdout.isatty():
     os.execvp("tmux", ["tmux", "attach", "-t", TMUX_SESSION])
@@ -102,7 +181,18 @@ def main():
   parser.add_argument("--spot", type=float, default=None, help="Optional manual spot override")
   parser.add_argument("--dry-run", action="store_true", help="Run screeners and save daily_targets.json without launching tmux")
   parser.add_argument("--attach", action="store_true", help="Attach to tmux session algo_sess0 after launch")
+  parser.add_argument("--liq-vwap-only", action="store_true", help="Start only liq_vwap window without disturbing existing tmux windows")
+  parser.add_argument("--no-restart", action="store_true", help="Add missing tmux windows without killing existing running windows")
   args = parser.parse_args()
+
+  launch_liq_vwap = bool(getattr(config, "ENABLE_LIQUIDITY_VWAP_ENGINE", True))
+
+  if args.liq_vwap_only:
+    if args.dry_run:
+      print(f"[DRY RUN] Would launch {TMUX_SESSION}:liq_vwap (enabled={launch_liq_vwap}) without touching existing windows.")
+      return
+    launch_liq_vwap_window(attach=args.attach)
+    return
 
   print("\n=== MORNING LAUNCH AUTOMATION ===")
   broker = broker_adapter.BrokerAdapter()
@@ -148,10 +238,17 @@ def main():
   )
 
   if args.dry_run:
-    print(f"[DRY RUN] Would launch {TMUX_SESSION}: options=True, equity={launch_equity} (|breadth|={avg_move:.2f}%).")
+    print(f"[DRY RUN] Would launch {TMUX_SESSION}: options=True, equity={launch_equity} (|breadth|={avg_move:.2f}%), liq_vwap={launch_liq_vwap}.")
     return
 
-  launch_tmux_engines(launch_equity=launch_equity, attach=args.attach)
+  print("[PACING] Waiting 5.0s after screeners before launching tmux engines...")
+  time.sleep(5.0)
+  launch_tmux_engines(
+      launch_equity=launch_equity,
+      launch_liq_vwap=launch_liq_vwap,
+      attach=args.attach,
+      no_restart=args.no_restart,
+  )
 
 
 if __name__ == "__main__":

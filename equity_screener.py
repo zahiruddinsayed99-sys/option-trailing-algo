@@ -70,67 +70,13 @@ def _compute_rvol(symbol: str, volume: float) -> float:
 
 
 def _fetch_sensex30_quotes(broker, symbols: list[str], exchange: str) -> dict:
-    """Fetches Sensex-30 quotes via WebSocket cache first, then chunked multiquotes REST fallback."""
-    if getattr(broker, "mode", "") != "OPENALGO":
-        try:
-            fallback = broker.get_multiquotes(symbols, exchange)
-            return fallback if isinstance(fallback, dict) else {}
-        except Exception as e:
-            print(f"[SCREENER WARN] Simulation multiquotes failed: {e}")
-            return {}
-
-    quotes_map = {}
-
-    # 1. Fast WebSocket cache check (2.0s warm-up)
-    if getattr(broker, "ws_connected", False):
-        for sym in symbols:
-            broker.ensure_subscribed(sym, exchange)
-        time.sleep(2.0)
-        for sym in symbols:
-            try:
-                ws_q = broker.client.get_quotes(symbol=sym, exchange=exchange)
-                data = ws_q.get("data", ws_q) if isinstance(ws_q, dict) else None
-                if isinstance(data, dict) and float(data.get("ltp", 0) or 0) > 0:
-                    quotes_map[sym] = data
-            except Exception:
-                pass
-
-    missing = [s for s in symbols if s not in quotes_map]
-    if not missing:
-        return quotes_map
-
-    # 2. Chunked REST multiquotes fallback for any missing symbols (15 per batch, 15s timeout)
-    host = getattr(config, "OPENALGO_HOST", "http://127.0.0.1:5000").rstrip("/")
-    api_key = getattr(config, "OPENALGO_API_KEY", "")
-    url = f"{host}/api/v1/multiquotes"
-
-    chunk_size = 15
-    for i in range(0, len(missing), chunk_size):
-        chunk = missing[i : i + chunk_size]
-        payload = json.dumps({
-            "apikey": api_key,
-            "symbols": [{"symbol": s, "exchange": exchange} for s in chunk],
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-            if isinstance(res, dict) and res.get("status") == "success":
-                for item in res.get("results") or []:
-                    if isinstance(item, dict) and item.get("symbol") and isinstance(item.get("data"), dict):
-                        quotes_map[item["symbol"]] = item["data"]
-        except Exception as e:
-            print(f"[SCREENER WARN] REST batch {i // chunk_size + 1} failed: {e}")
-
-        if i + chunk_size < len(missing):
-            time.sleep(0.5)
-
-    return quotes_map
+    """Fetches all Sensex-30 quotes in a single batched broker.get_multiquotes() call."""
+    try:
+        res = broker.get_multiquotes(symbols, exchange)
+        return res if isinstance(res, dict) else {}
+    except Exception as e:
+        print(f"[SCREENER WARN] Batched multiquotes failed: {e}")
+        return {}
 
 
 def select_trending_sensex_stocks(broker, return_details=False):

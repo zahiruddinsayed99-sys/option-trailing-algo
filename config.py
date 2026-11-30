@@ -7,6 +7,8 @@ import os
 # "OPENALGO"   = Live/Paper routing via local OpenAlgo server (Analyze Mode)
 MODE = os.getenv("OPENALGO_MODE", "OPENALGO")
 AUTO_START = os.getenv("AUTO_START", "FALSE").upper() == "TRUE"
+ENABLE_LIQUIDITY_VWAP_ENGINE = os.getenv("ENABLE_LIQUIDITY_VWAP_ENGINE", "TRUE").upper() == "TRUE"
+LIQUIDITY_VWAP_PAPER_MODE = os.getenv("LIQUIDITY_VWAP_PAPER_MODE", "TRUE").upper() == "TRUE"
 
 # --- OPENALGO LOCAL GATEWAY ---
 OPENALGO_HOST = os.getenv("OPENALGO_HOST", "http://127.0.0.1:5000")

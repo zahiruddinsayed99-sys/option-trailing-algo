@@ -17,6 +17,9 @@ class BrokerAdapter:
     self._quote_lock = threading.Lock()
     self._quote_cache = {}
     self._last_rest_quote_ts = 0.0
+    self._rate_limit_until = 0.0
+    self._analyze_mode_cache = None
+    self._analyze_mode_checked_ts = 0.0
     self.sim_step = 0
     self.sim_opt_vol = 0.0
     self.sim_regime = os.getenv("SIM_REGIME", "BULLISH").upper()
@@ -323,7 +326,78 @@ class BrokerAdapter:
       }
     return results
 
-  def get_quote(self, symbol, exchange, advance_sim=True, allow_rest=True):
+  def _cache_and_return_quote(self, symbol, exchange, data):
+    """Parses quote payload with ltp > 0, caches it with monotonic timestamp, and returns it."""
+    if not isinstance(data, dict) or float(data.get("ltp", 0) or 0) <= 0:
+      return None
+    parsed = self._parse_depth_payload(data)
+    if parsed:
+      with self._quote_lock:
+        self._quote_cache[(symbol, exchange)] = (time.monotonic(), parsed)
+      return dict(parsed)
+    return None
+
+  def _get_cached_quote(self, symbol, exchange, max_age_sec=10.0):
+    """Returns a copy of the last valid cached quote if strictly younger than max_age_sec."""
+    with self._quote_lock:
+      cached = self._quote_cache.get((symbol, exchange))
+      if cached and (time.monotonic() - cached[0]) < max_age_sec:
+        return dict(cached[1])
+    return None
+
+  def _try_ws_quote(self, symbol, exchange):
+    """Reads latest WebSocket quote snapshot if valid."""
+    if not self.ws_connected or not self.client:
+      return None
+    try:
+      ws_q = self.client.get_quotes(symbol=symbol, exchange=exchange)
+      data = ws_q.get("data", ws_q) if isinstance(ws_q, dict) else None
+      return self._cache_and_return_quote(symbol, exchange, data)
+    except Exception:
+      return None
+
+  @staticmethod
+  def _is_429_error(msg_or_exc) -> bool:
+    s = str(msg_or_exc or "").lower()
+    return "429" in s or "too many requests" in s or "rate limit" in s
+
+  def is_rate_limited(self) -> bool:
+    with self._quote_lock:
+      return time.time() < getattr(self, "_rate_limit_until", 0.0)
+
+  def _trigger_429_cooldown(self, cooldown_sec: float = 60.0) -> None:
+    with self._quote_lock:
+      now_t = time.time()
+      already_active = now_t < getattr(self, "_rate_limit_until", 0.0)
+      self._rate_limit_until = max(getattr(self, "_rate_limit_until", 0.0), now_t + cooldown_sec)
+    if not already_active:
+      print(f"[429 COOLDOWN] HTTP 429 detected — pausing all REST calls for {int(cooldown_sec)}s (passive WebSocket only).")
+
+  def _try_rest_multiquote(self, symbol, exchange):
+    """Queries single-symbol multiquotes REST endpoint and returns (parsed_quote, err_msg)."""
+    if not self.client:
+      return None, "OpenAlgo client not initialized"
+    if self.is_rate_limited():
+      return None, "429 cooldown active"
+    try:
+      mq = self.client.multiquotes(symbols=[{"symbol": symbol, "exchange": exchange}])
+      if isinstance(mq, dict) and mq.get("status") == "success":
+        for item in (mq.get("results") or []):
+          if isinstance(item, dict) and item.get("symbol") == symbol and isinstance(item.get("data"), dict):
+            parsed = self._cache_and_return_quote(symbol, exchange, item["data"])
+            if parsed:
+              return parsed, None
+        return None, None
+      err = mq.get("message") if isinstance(mq, dict) else str(mq)
+      if self._is_429_error(err):
+        self._trigger_429_cooldown(60.0)
+      return None, err or "multiquotes returned non-success status"
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+      return None, str(e)
+
+  def get_quote(self, symbol, exchange, advance_sim=True, allow_rest=True, for_order_entry=False):
     if self.mode == "SIMULATION":
       # 1. Index spot quotes (SENSEX / NIFTY)
       if symbol in ("SENSEX", "BSE:SENSEX") or (exchange in ("BSE", "BSE_INDEX") and not any(k in symbol for k in ("PE", "CE"))):
@@ -415,65 +489,75 @@ class BrokerAdapter:
     # 1. Primary: Zero-REST OpenAlgo WebSocket cache
     if self.ws_connected:
       self.ensure_subscribed(symbol, exchange)
-      try:
-        ws_q = self.client.get_quotes(symbol=symbol, exchange=exchange)
-        data = ws_q.get("data", ws_q) if isinstance(ws_q, dict) else None
-        if isinstance(data, dict) and float(data.get("ltp", 0) or 0) > 0:
-          parsed = self._parse_depth_payload(data)
-          if parsed:
-            with self._quote_lock:
-              self._quote_cache[(symbol, exchange)] = (time.monotonic(), parsed)
-            return parsed
-      except Exception:
-        pass
+      parsed_ws = self._try_ws_quote(symbol, exchange)
+      if parsed_ws:
+        return parsed_ws
 
       if not allow_rest:
-        with self._quote_lock:
-          cached = self._quote_cache.get((symbol, exchange))
-          if cached and (time.monotonic() - cached[0]) <= 5.0:
-            return cached[1]
+        if not for_order_entry:
+          cached_q = self._get_cached_quote(symbol, exchange, max_age_sec=10.0)
+          if cached_q:
+            return cached_q
         return None
 
-    # 2. Short-TTL Cache & Throttled Single-Batch Multiquote Fallback (Zero 429 / Zero false None)
+    # 2. If global 429 cooldown is active, skip ALL REST polling / retries and use passive WS / <10s cache only
+    if self.is_rate_limited():
+      if not for_order_entry:
+        cached_q = self._get_cached_quote(symbol, exchange, max_age_sec=10.0)
+        if cached_q:
+          cached_q["stale_cache"] = True
+          return cached_q
+      return None
+
+    # 3. Short-TTL Cache & Throttled Single-Batch Multiquote Fallback
     with self._quote_lock:
       now_t = time.monotonic()
       cached = self._quote_cache.get((symbol, exchange))
       last_rest_t = self._last_rest_quote_ts
       wait_s = 0.0
       if now_t - last_rest_t < 0.6:
-        if cached and (now_t - cached[0]) <= 2.5:
-          return cached[1]
+        if not for_order_entry and cached and (now_t - cached[0]) <= 2.5:
+          return dict(cached[1])
         wait_s = max(0.05, 0.6 - (now_t - last_rest_t))
 
     if wait_s > 0.0:
       time.sleep(wait_s)
 
+    if self.is_rate_limited():
+      if not for_order_entry:
+        cached_q = self._get_cached_quote(symbol, exchange, max_age_sec=10.0)
+        if cached_q:
+          cached_q["stale_cache"] = True
+          return cached_q
+      return None
+
     with self._quote_lock:
       now_t = time.monotonic()
       cached = self._quote_cache.get((symbol, exchange))
-      if (now_t - self._last_rest_quote_ts) < 0.6 and cached and (now_t - cached[0]) <= 2.5:
-        return cached[1]
+      if not for_order_entry and (now_t - self._last_rest_quote_ts) < 0.6 and cached and (now_t - cached[0]) <= 2.5:
+        return dict(cached[1])
       self._last_rest_quote_ts = now_t
 
-    try:
-      mq = self.client.multiquotes(symbols=[{"symbol": symbol, "exchange": exchange}])
-      if isinstance(mq, dict) and mq.get("status") == "success":
-        for item in (mq.get("results") or []):
-          if isinstance(item, dict) and item.get("symbol") == symbol and isinstance(item.get("data"), dict):
-            data = item["data"]
-            if float(data.get("ltp", 0) or 0) > 0:
-              parsed = self._parse_depth_payload(data)
-              if parsed:
-                with self._quote_lock:
-                  self._quote_cache[(symbol, exchange)] = (time.monotonic(), parsed)
-                return parsed
-    except Exception as e:
-      print(f"[QUOTE WARNING] {symbol}: {e}")
+    parsed_rest, err_msg = self._try_rest_multiquote(symbol, exchange)
+    if parsed_rest:
+      return parsed_rest
 
-    with self._quote_lock:
-      cached = self._quote_cache.get((symbol, exchange))
-      if cached and (time.monotonic() - cached[0]) <= 5.0:
-        return cached[1]
+    # 4. Single REST probe failed or returned ltp <= 0:
+    #    OpenAlgo already ran internal 1s->2s->4s Fyers retries, so trigger immediate 60s cooldown
+    #    and rely on passive WebSocket cache until cooldown clears (no outer REST retry loop).
+    if err_msg:
+      print(f"[QUOTE WARNING] {symbol}: {err_msg} — triggering 60s REST cooldown (passive WS only).")
+    else:
+      print(f"[QUOTE WARNING] {symbol}: empty/zero LTP — triggering 60s REST cooldown (passive WS only).")
+    self._trigger_429_cooldown(60.0)
+
+    # 5. Last valid cached quote fallback (< 10s old) for monitoring only, never for order entry
+    if not for_order_entry:
+      cached_q = self._get_cached_quote(symbol, exchange, max_age_sec=10.0)
+      if cached_q:
+        cached_q["stale_cache"] = True
+        print(f"[QUOTE STALE FALLBACK] {symbol}: serving cached quote (<10s) for monitoring.")
+        return cached_q
 
     return None
 
@@ -496,14 +580,14 @@ class BrokerAdapter:
     if self.mode == "SIMULATION":
       return self._get_sim_multiquotes(sym_names, exchange)
 
-    # OPENALGO mode: chunk requests into batches of 10 to avoid oversized payloads
-    chunk_size = 10
+    # OPENALGO mode: batch up to 50 symbols per request (Fyers /data/quotes limit)
+    chunk_size = 50
     chunks = [norm_symbols[i:i + chunk_size] for i in range(0, len(norm_symbols), chunk_size)]
 
     for chunk in chunks:
       chunk_success = False
-      rate_limited = False
-      if self.client and hasattr(self.client, "multiquotes"):
+      rate_limited = self.is_rate_limited()
+      if not rate_limited and self.client and hasattr(self.client, "multiquotes"):
         try:
           resp = self.client.multiquotes(symbols=chunk)
           if isinstance(resp, dict) and resp.get("status") == "success":
@@ -534,29 +618,33 @@ class BrokerAdapter:
                   with self._quote_lock:
                     self._quote_cache[(sym, ex)] = (time.monotonic(), parsed)
             chunk_success = any(item["symbol"] in results for item in chunk)
+          elif isinstance(resp, dict) and self._is_429_error(resp.get("message", "")):
+            self._trigger_429_cooldown(60.0)
+            rate_limited = True
         except Exception as e:
           print(f"[MULTIQUOTES WARNING] chunk failed: {e}")
-          if "429" in str(e) or "rate limit" in str(e).lower():
+          if self._is_429_error(e):
+            self._trigger_429_cooldown(60.0)
             rate_limited = True
 
-      if not chunk_success and not rate_limited:
-        for item in chunk:
-          sym = item["symbol"]
-          ex = item.get("exchange", exchange)
-          q = self.get_quote(sym, ex)
-          if q:
-            q["symbol"] = sym
-            results[sym] = q
-      elif rate_limited:
+      if not chunk_success and not rate_limited and len(chunk) == 1:
+        sym = chunk[0]["symbol"]
+        ex = chunk[0].get("exchange", exchange)
+        q = self.get_quote(sym, ex)
+        if q:
+          q["symbol"] = sym
+          results[sym] = q
+      elif not chunk_success:
         with self._quote_lock:
           now_t = time.monotonic()
           for item in chunk:
             sym = item["symbol"]
             ex = item.get("exchange", exchange)
             cached = self._quote_cache.get((sym, ex))
-            if cached and (now_t - cached[0]) <= 5.0:
+            if cached and (now_t - cached[0]) < 10.0:
               q = dict(cached[1])
               q["symbol"] = sym
+              q["stale_cache"] = True
               results[sym] = q
 
     return results
@@ -565,6 +653,9 @@ class BrokerAdapter:
     """Fetches intraday historical candles (3m) with volume, open, high, low, close, timestamp."""
     if self.mode == "SIMULATION" or not self.client:
       return self._get_sim_history(symbol, exchange, interval)
+
+    if self.is_rate_limited():
+      return []
 
     try:
       today_str = datetime.date.today().strftime("%Y-%m-%d")
@@ -581,6 +672,9 @@ class BrokerAdapter:
       if hasattr(hist, "to_dict"):
         rows = hist.reset_index().to_dict("records")
       elif isinstance(hist, dict):
+        if hist.get("status") == "error" and self._is_429_error(hist.get("message", "")):
+          self._trigger_429_cooldown(60.0)
+          return []
         rows = hist.get("data", [])
       elif isinstance(hist, list):
         rows = hist
@@ -605,6 +699,8 @@ class BrokerAdapter:
         })
       return candles
     except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
       print(f"[HISTORY WARNING] Failed to fetch history for {symbol}: {e}")
       return []
 
@@ -699,7 +795,49 @@ class BrokerAdapter:
       pass
     return 0.0
 
-  def place_market_order(self, symbol, exchange, action, qty, strategy="V3_Momentum_Engine"):
+  def _is_analyze_or_paper_mode(self, strategy=None):
+    """Returns True when OpenAlgo is in Analyze Mode or config paper-mode flags are active."""
+    if getattr(config, "PAPER_MODE", False):
+      return True
+    if strategy == "Liquidity_VWAP_1Lot_V1" and getattr(config, "LIQUIDITY_VWAP_PAPER_MODE", False):
+      return True
+
+    now_m = time.monotonic()
+    if self.client and hasattr(self.client, "analyzerstatus"):
+      if self._analyze_mode_cache is None or (now_m - self._analyze_mode_checked_ts) >= 60.0:
+        try:
+          st = self.client.analyzerstatus()
+          if isinstance(st, dict) and st.get("status") == "success":
+            data = st.get("data", {}) if isinstance(st.get("data"), dict) else {}
+            if "analyze_mode" in data:
+              self._analyze_mode_cache = bool(data["analyze_mode"])
+            elif "mode" in data:
+              self._analyze_mode_cache = str(data["mode"]).strip().lower() == "analyze"
+            self._analyze_mode_checked_ts = now_m
+        except Exception:
+          pass
+      if self._analyze_mode_cache is not None:
+        return self._analyze_mode_cache
+
+    return bool(getattr(config, "LIQUIDITY_VWAP_PAPER_MODE", False))
+
+  @staticmethod
+  def _compute_marketable_limit_price(ltp, action, buffer_pct=0.002, tick_size=0.05):
+    """Computes a 0.05-tick-aligned marketable LIMIT price (+0.2% BUY, -0.2% SELL)."""
+    px = float(ltp or 0.0)
+    if px <= 0.0:
+      return 0.0
+    act = str(action).strip().upper()
+    base_ticks = round(px / tick_size)
+    if act == "BUY":
+      buffered = px * (1.0 + buffer_pct)
+      ticks = max(round(buffered / tick_size), base_ticks + 1)
+      return round(ticks * tick_size, 2)
+    buffered = px * (1.0 - buffer_pct)
+    ticks = min(round(buffered / tick_size), base_ticks - 1)
+    return round(max(tick_size, ticks * tick_size), 2)
+
+  def place_market_order(self, symbol, exchange, action, qty, strategy="V3_Momentum_Engine", ltp=None):
     if self.mode == "SIMULATION":
       q = self.get_quote(symbol, exchange, advance_sim=False)
       fill = q["ask"] if action == "BUY" else q["bid"]
@@ -707,23 +845,48 @@ class BrokerAdapter:
       return {"status": "success", "orderid": f"SIM-{int(time.time())}", "fill_price": fill}
 
     try:
-      resp = self.client.placeorder(
-          strategy=strategy,
-          symbol=symbol,
-          action=action,
-          exchange=exchange,
-          price_type="MARKET",
-          product="MIS",
-          quantity=str(qty),
-      )
+      use_limit = self._is_analyze_or_paper_mode(strategy=strategy)
+      live_ltp = float(ltp or 0.0)
+      if use_limit:
+        if live_ltp <= 0.0:
+          q = self.get_quote(symbol, exchange, advance_sim=False, for_order_entry=True)
+          live_ltp = float(q.get("ltp", 0.0) or 0.0) if q else 0.0
+        limit_px = self._compute_marketable_limit_price(live_ltp, action)
+        if limit_px <= 0.0:
+          print(f"[ORDER REJECTED] {action} {qty} {symbol} -> unable to resolve valid LTP for analyze-mode LIMIT order")
+          return None
+        resp = self.client.placeorder(
+            strategy=strategy,
+            symbol=symbol,
+            action=action,
+            exchange=exchange,
+            price_type="LIMIT",
+            price=f"{limit_px:.2f}",
+            product="MIS",
+            quantity=str(qty),
+        )
+      else:
+        resp = self.client.placeorder(
+            strategy=strategy,
+            symbol=symbol,
+            action=action,
+            exchange=exchange,
+            price_type="MARKET",
+            product="MIS",
+            quantity=str(qty),
+        )
+
       if not isinstance(resp, dict) or resp.get("status") != "success":
         print(f"[ORDER REJECTED] {action} {qty} {symbol} -> {resp}")
         return None
       orderid = resp.get("orderid", "UNKNOWN")
       fill_exact = self._fetch_executed_price(orderid)
       if fill_exact <= 0:
-        q = self.get_quote(symbol, exchange)
-        fill_exact = (q["ask"] if action == "BUY" else q["bid"]) if q else 0.0
+        q = self.get_quote(symbol, exchange, advance_sim=False)
+        if q:
+          fill_exact = q["ask"] if action == "BUY" else q["bid"]
+        elif live_ltp > 0.0:
+          fill_exact = live_ltp
       print(f"[OPENALGO ORDER] {action} {qty} {symbol} @ ₹{fill_exact:.2f} -> {resp}")
       return {
           "status": "success",

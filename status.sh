@@ -19,7 +19,7 @@ else
 fi
 
 CSV_SUMMARY=$(python3 - <<'PY'
-import csv, datetime, os
+import csv, datetime, json, os
 
 today = datetime.date.today().strftime("%Y-%m-%d")
 
@@ -39,7 +39,37 @@ def summarize(path, label):
     last_reason = last.get("Exit_Reason", "?")
     return f"{label}: {len(today_rows)}T ₹{cum_pnl:+.2f} (last: {last_sym} ₹{last_net:+.2f} {last_reason})"
 
-print(f"{summarize('v3_paper_trades_log.csv', 'Options')} | {summarize('equity_paper_trades_log.csv', 'Equity')}")
+def summarize_liq_vwap(path):
+    if not os.path.isfile(path):
+        return "LiqVWAP: no-log"
+    records = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except Exception:
+                continue
+    live_today = [
+        r for r in records
+        if str(r.get("ts", "")).startswith(today) and r.get("mode") != "FORWARD_TEST"
+    ]
+    if not live_today:
+        ft_count = sum(1 for r in records if str(r.get("ts", "")).startswith(today) and r.get("mode") == "FORWARD_TEST")
+        suffix = f" (forward-test events: {ft_count})" if ft_count else ""
+        return f"LiqVWAP: 0T ₹0.00 (state: IDLE){suffix}"
+    closed = [r for r in live_today if r.get("event") == "POSITION_CLOSED"]
+    cum_pnl = sum(float(r.get("pnl", 0) or 0) for r in closed)
+    last = live_today[-1]
+    state = last.get("state", "?")
+    if closed:
+        lc = closed[-1]
+        return f"LiqVWAP: {len(closed)}T ₹{cum_pnl:+.2f} (state: {state}, last: {lc.get('trade_id', '?')} {lc.get('reason', '?')} ₹{float(lc.get('pnl', 0) or 0):+.2f})"
+    return f"LiqVWAP: 0T ₹0.00 (state: {state}, last: {last.get('event', '?')})"
+
+print(f"{summarize('v3_paper_trades_log.csv', 'Options')} | {summarize('equity_paper_trades_log.csv', 'Equity')} | {summarize_liq_vwap('logs/liquidity_vwap_telemetry.jsonl')}")
 PY
 )
 

@@ -272,26 +272,24 @@ def _fetch_spot_price(
     spot_symbol: str = None,
     spot_exchange: str = None,
 ) -> float:
-    """Fetches live spot price for SENSEX or NIFTY via OpenAlgo index exchanges."""
+    """Fetches live spot price strictly via OpenAlgo index exchanges (BSE_INDEX / NSE_INDEX)."""
     sym = spot_symbol or index_name
-    primary_exch = spot_exchange or ("BSE_INDEX" if index_name == "SENSEX" else "NSE_INDEX")
-    fallback_exch = "BSE" if index_name == "SENSEX" else "NSE"
+    exch = spot_exchange or ("BSE_INDEX" if index_name == "SENSEX" else "NSE_INDEX")
     own_broker = False
     if broker is None:
         broker = broker_adapter.BrokerAdapter()
         own_broker = True
     try:
-        for exch in (primary_exch, fallback_exch):
-            q = broker.get_quote(sym, exch, advance_sim=False)
-            if q and float(q.get("ltp", 0) or 0) > 0:
-                return float(q["ltp"])
+        q = broker.get_quote(sym, exch, advance_sim=False)
+        if q and float(q.get("ltp", 0) or 0) > 0:
+            return float(q["ltp"])
     except Exception:
         pass
     finally:
         if own_broker:
             broker.shutdown()
     fallback_spot = 84350.0 if index_name == "SENSEX" else 26100.0
-    print(f"[SPOT WARNING] Live {sym} spot unavailable; falling back to {fallback_spot:.2f}.")
+    print(f"[SPOT WARNING] Live {sym} ({exch}) spot unavailable; falling back to {fallback_spot:.2f}.")
     return fallback_spot
 
 
@@ -419,14 +417,22 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
                 "ask": round(sim_ltp + 0.15, 2),
             }
     else:
+        own_broker = False
+        active_broker = broker
+        if active_broker is None:
+            active_broker = broker_adapter.BrokerAdapter()
+            own_broker = True
         try:
-            mq_map = _fetch_multiquotes_direct(candidates, exchange)
+            mq_map = active_broker.get_multiquotes([r[0] for r in candidates], exchange=exchange)
         except Exception as e:
             print(f"[ERROR] OpenAlgo multiquotes failed or timed out: {e}")
             print("[TIP] Verify OpenAlgo server is running at http://127.0.0.1:5000 and logged in.")
             return _build_screener_result(
                 idx_in, opt_in, exchange, spot_symbol, spot_exchange, expiry_str, dte, lotsize, spot, [], False
             )
+        finally:
+            if own_broker:
+                active_broker.shutdown()
 
     if not mq_map:
         print(f"[ERROR] OpenAlgo returned empty quotes for {exchange}. Restart OpenAlgo to refresh {exchange} master contracts.")
