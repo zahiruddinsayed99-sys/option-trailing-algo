@@ -1,6 +1,6 @@
 # Daily Launch & Operations Cheatsheet (All 3 Engines)
 
-Unified daily runbook for `option-trailing-algo` on branch `feat/vwap-ema-confluence-auto` covering **OpenAlgo**, **Options Momentum (`v3_momentum_engine.py`)**, **Cash Equity Intraday (`equity_intraday_engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
+Unified daily runbook for `option-trailing-algo` on branch `feat/vwap-ema-confluence-auto` covering **OpenAlgo**, **Options Momentum (`engines/options_momentum/engine.py`)**, **Cash Equity Intraday (`engines/equity_intraday/engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
 
 ---
 
@@ -8,8 +8,8 @@ Unified daily runbook for `option-trailing-algo` on branch `feat/vwap-ema-conflu
 
 | Engine | Script & `tmux` Window | Capital / Sizing | Key Session Windows (IST) | Daily Caps & Kill-Switches | Trade / Telemetry Log |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Options Momentum (V4.0)** | `v3_momentum_engine.py`<br>`algo_sess0:options` | `1` lot (`₹4,000–₹5,500/lot`; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`)<br>`SENSEX=20`, `NIFTY=65` (`MIN_DTE=2`) | **09:15–09:30** Observe & hydrate `3m`<br>**09:30–13:30** Entry (`VWAP` + `9/21 EMA` + `1.3x` Vol)<br>**15:15** MIS square-off | Max `3` trades/day<br>Max `25%` SL cap<br>`-₹1,200` daily max loss | `v3_paper_trades_log.csv` |
-| **2. Cash Equity Intraday (V1.0)** | `equity_intraday_engine.py`<br>`algo_sess0:equity` *(auto-launched only if `\|avg_move\| > 0.30%`)* | `<= ₹25,000` MIS notional<br>`₹400` fixed risk/trade (`<= 0.8%` SL)<br>Top 3 Sensex-30 movers (`NSE`) | **09:15** Session VWAP hydrate<br>**10:15–11:00** Freeze Box<br>**11:00–13:30** Entry (`1.5x` Vol)<br>**15:10** MIS square-off | Max `2` trades/day<br>`1` open position max<br>`-₹800` daily kill-switch | `equity_paper_trades_log.csv` |
+| **1. Options Momentum (V4.0)** | `engines/options_momentum/engine.py`<br>`algo_sess0:options` | `1` lot (`₹4,000–₹5,500/lot`; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`)<br>`SENSEX=20`, `NIFTY=65` (`MIN_DTE=2`) | **09:15–09:30** Observe & hydrate `3m`<br>**09:30–13:30** Entry (`VWAP` + `9/21 EMA` + `1.3x` Vol)<br>**15:15** MIS square-off | Max `3` trades/day<br>Max `25%` SL cap<br>`-₹1,200` daily max loss | `v3_paper_trades_log.csv` |
+| **2. Cash Equity Intraday (V1.0)** | `engines/equity_intraday/engine.py`<br>`algo_sess0:equity` *(auto-launched only if `\|avg_move\| > 0.30%`)* | `<= ₹25,000` MIS notional<br>`₹400` fixed risk/trade (`<= 0.8%` SL)<br>Top 3 Sensex-30 movers (`NSE`) | **09:15** Session VWAP hydrate<br>**10:15–11:00** Freeze Box<br>**11:00–13:30** Entry (`1.5x` Vol)<br>**15:10** MIS square-off | Max `2` trades/day<br>`1` open position max<br>`-₹800` daily kill-switch | `equity_paper_trades_log.csv` |
 | **3. Liquidity Sweep + VWAP** | `engines/liquidity_vwap/live_runner.py`<br>`algo_sess0:liq_vwap` *(controlled by `ENABLE_LIQUIDITY_VWAP_ENGINE`)* | Strictly `1` lot (`SENSEX=20`, `NIFTY=65`, `MIN_DTE=2` rotation)<br>`LIQUIDITY_VWAP_PAPER_MODE=True` default | **09:15–09:30** `OPENING_COOLDOWN`<br>**09:30–11:30** `PDH`/`PDL` sweeps<br>**09:30–13:30** 5-bar fractal marking<br>**13:30–14:45** Fresh Swing sweeps<br>**15:15** Hard square-off | Max `3` trades/day<br>`2` full SLs -> `DAILY_HALT`<br>`+1.5R` BE / `3.0R` target | `logs/liquidity_vwap_telemetry.jsonl` |
 
 ---
@@ -41,7 +41,7 @@ python3 morning_launch.py --dry-run
 
 ### Step 3: One-Command Morning Launch (`09:10–09:15 AM IST`)
 
-`morning_launch.py` runs `equity_screener.py` (1 batched 30-stock `multiquotes` call), pauses `1.5s`, runs `strike_screener.py` (strict `BSE_INDEX`/`NSE_INDEX` spot + 1 batched 12-strike `multiquotes` call), writes `daily_targets.json`, pauses `5.0s`, and launches each enabled engine in `algo_sess0` with a `2.0s` stagger (and `; exec bash` so panes never vanish on exit):
+`morning_launch.py` runs `engines/equity_intraday/screener.py` (1 batched 30-stock `multiquotes` call), pauses `1.5s`, runs `engines/options_momentum/screener.py` (strict `BSE_INDEX`/`NSE_INDEX` spot + 1 batched 12-strike `multiquotes` call), writes `daily_targets.json`, pauses `5.0s`, and launches each enabled engine in `algo_sess0` with a `2.0s` stagger (and `; exec bash` so panes never vanish on exit):
 
 ```bash
 cd ~/trading-projects/option-trailing-algo && source venv/bin/activate

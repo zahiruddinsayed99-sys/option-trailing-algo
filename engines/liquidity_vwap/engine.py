@@ -21,7 +21,7 @@ from engines.liquidity_vwap.models import (
     LiquidityType,
     Position,
 )
-import strike_screener
+from engines.options_momentum import screener as strike_screener
 
 
 class SharedBrokerBridge:

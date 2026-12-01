@@ -4,12 +4,17 @@ import json
 import os
 import sys
 import time
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 from broker_adapter import BrokerAdapter
 import config
 
-LOG_FILE = "v3_paper_trades_log.csv"
+LOG_FILE = os.path.join(REPO_ROOT, "v3_paper_trades_log.csv")
 ACTIVE_OPTIONS_CONFIG_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "logs", "active_options_config.json"
+    REPO_ROOT, "logs", "active_options_config.json"
 )
 EXPECTED_HEADER = [
     "Timestamp",

@@ -6,12 +6,17 @@ import sqlite3
 import sys
 import time
 import urllib.request
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 import broker_adapter
 import config
 
 OPENALGO_DB_PATH = os.path.expanduser("~/trading-projects/openalgo/db/openalgo.db")
 ACTIVE_OPTIONS_CONFIG_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "logs", "active_options_config.json"
+    REPO_ROOT, "logs", "active_options_config.json"
 )
 
 

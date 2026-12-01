@@ -16,7 +16,16 @@ def run_synthetic_forward_test() -> None:
     - Morning PDL Sweep + VWAP reclaim -> CE Entry -> +1.5R Breakeven -> +3.0R Target Hit
     - Midday Fresh Swing High formation -> Afternoon Sweep + VWAP rejection -> PE Entry -> +1.5R BE -> +3.0R Target
     """
-    cfg = EngineConfig(paper_mode=True, telemetry_mode_tag="FORWARD_TEST")
+    forward_test_log = os.path.join(REPO_ROOT, "logs", "forward_test_telemetry.jsonl")
+    os.makedirs(os.path.dirname(forward_test_log), exist_ok=True)
+    with open(forward_test_log, "w", encoding="utf-8"):
+        pass
+
+    cfg = EngineConfig(
+        paper_mode=True,
+        telemetry_mode_tag="FORWARD_TEST",
+        telemetry_log_path=forward_test_log,
+    )
     broker = SharedBrokerBridge(cfg, offline_sim=True)
 
     today = date(2026, 11, 30)

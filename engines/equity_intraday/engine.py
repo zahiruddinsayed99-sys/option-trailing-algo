@@ -3,11 +3,16 @@ import datetime
 import os
 import sys
 import time
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
 from broker_adapter import BrokerAdapter
 import config
-from equity_screener import select_trending_sensex_stocks
+from engines.equity_intraday.screener import select_trending_sensex_stocks
 
-LOG_FILE = "equity_paper_trades_log.csv"
+LOG_FILE = os.path.join(REPO_ROOT, "equity_paper_trades_log.csv")
 EXPECTED_HEADER = [
     "Timestamp",
     "Symbol",

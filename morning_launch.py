@@ -9,8 +9,8 @@ import time
 
 import broker_adapter
 import config
-from equity_screener import select_trending_sensex_stocks
-from strike_screener import screen_strikes
+from engines.equity_intraday.screener import select_trending_sensex_stocks
+from engines.options_momentum.screener import screen_strikes
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DAILY_TARGETS_PATH = os.path.join(BASE_DIR, "daily_targets.json")
@@ -113,8 +113,8 @@ def launch_tmux_engines(
     print("[ERROR] tmux binary not found in PATH; skipping tmux launch.")
     return False
 
-  opt_cmd = _python_cmd("v3_momentum_engine.py")
-  eq_cmd = _python_cmd("equity_intraday_engine.py")
+  opt_cmd = _python_cmd("engines/options_momentum/engine.py")
+  eq_cmd = _python_cmd("engines/equity_intraday/engine.py")
   liq_cmd = _python_cmd("engines/liquidity_vwap/live_runner.py")
 
   if no_restart and _tmux_session_exists():
