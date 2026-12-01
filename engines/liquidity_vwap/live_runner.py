@@ -1,0 +1,569 @@
+import argparse
+from datetime import date, datetime, time as dt_time, timedelta
+import json
+import os
+import sys
+import time as pytime
+from typing import Dict, List, Optional, Tuple
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+import config as root_config
+from engines.liquidity_vwap.engine import LiquidityVWAPEngine, SharedBrokerBridge
+from engines.liquidity_vwap.models import Candle, EngineConfig, EngineState
+
+MAX_QUOTE_FAILURES = 10
+FEED_PAUSE_POLL_SEC = 5.0
+PDH_PDL_CACHE_PATH = os.path.join(REPO_ROOT, "logs", "pdh_pdl_cache.json")
+HISTORY_RETRY_DELAYS = (3.0, 6.0, 12.0)
+
+
+def _parse_candle_ts(ts_str: str) -> Optional[datetime]:
+    s = str(ts_str or "").strip()
+    if not s:
+        return None
+    if "+" in s and " " in s:
+        s = s.split("+")[0].strip()
+    elif "T" in s:
+        s = s.replace("T", " ").split("+")[0].strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%d-%m-%Y %H:%M:%S"):
+        try:
+            return datetime.strptime(s[:19], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _load_pdh_pdl_cache(
+    today: date, index_name: str, cache_path: str = PDH_PDL_CACHE_PATH
+) -> Optional[Tuple[float, float, str]]:
+    """Loads cached (date, index) PDH/PDL from disk if present and valid."""
+    if not os.path.isfile(cache_path):
+        return None
+    try:
+        with open(cache_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        today_str = today.strftime("%Y-%m-%d")
+        idx_key = index_name.strip().upper()
+        entry = None
+        if isinstance(data.get(today_str), dict):
+            entry = data[today_str].get(idx_key)
+        if entry is None:
+            entry = data.get(f"{today_str}:{idx_key}")
+        if isinstance(entry, dict):
+            pdh = float(entry.get("pdh", 0.0) or 0.0)
+            pdl = float(entry.get("pdl", 0.0) or 0.0)
+            if pdh > 0.0 and pdl > 0.0:
+                prev_ts = str(entry.get("prev_ts") or "CACHE")
+                return pdh, pdl, prev_ts
+    except Exception as exc:
+        print(f"[CACHE WARN] Could not read {cache_path}: {exc}")
+    return None
+
+
+def _save_pdh_pdl_cache(
+    today: date,
+    index_name: str,
+    pdh: float,
+    pdl: float,
+    prev_ts: str = "",
+    source: str = "history",
+    cache_path: str = PDH_PDL_CACHE_PATH,
+) -> None:
+    """Persists (date, index) -> {pdh, pdl} to disk safely."""
+    cache_dir = os.path.dirname(cache_path)
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    data: Dict = {}
+    if os.path.isfile(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+
+    today_str = today.strftime("%Y-%m-%d")
+    idx_key = index_name.strip().upper()
+    if not isinstance(data.get(today_str), dict):
+        data[today_str] = {}
+    data[today_str][idx_key] = {
+        "pdh": round(float(pdh), 2),
+        "pdl": round(float(pdl), 2),
+        "prev_ts": str(prev_ts),
+        "source": source,
+    }
+    tmp_path = f"{cache_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_path, cache_path)
+
+
+def _load_pdh_pdl_from_telemetry(
+    today: date, index_name: str, telemetry_path: str
+) -> Optional[Tuple[float, float, str]]:
+    """Recovers today's non-forward-test PRE_MARKET_SET PDH/PDL from telemetry JSONL if available."""
+    if not os.path.isfile(telemetry_path):
+        return None
+    today_str = today.strftime("%Y-%m-%d")
+    idx_key = index_name.strip().upper()
+    last_match = None
+    try:
+        with open(telemetry_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if (
+                    str(rec.get("ts", "")).startswith(today_str)
+                    and rec.get("mode") != "FORWARD_TEST"
+                    and str(rec.get("index", "")).upper() == idx_key
+                    and rec.get("event") == "PRE_MARKET_SET"
+                ):
+                    pdh = float(rec.get("pdh", 0.0) or 0.0)
+                    pdl = float(rec.get("pdl", 0.0) or 0.0)
+                    if pdh > 0.0 and pdl > 0.0:
+                        last_match = (pdh, pdl, "TELEMETRY_RECOVERY")
+    except Exception:
+        return None
+    return last_match
+
+
+def _fetch_history_with_429_retry(
+    bridge: SharedBrokerBridge,
+    spot_symbol: str,
+    spot_exchange: str,
+    interval: str,
+    start_date: str,
+    end_date: str,
+    retry_delays: Tuple[float, ...] = HISTORY_RETRY_DELAYS,
+) -> List[Dict]:
+    """Calls bridge.fetch_history_throttled with 3s -> 6s -> 12s retry backoff on empty/429 responses."""
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            candles = bridge.fetch_history_throttled(
+                symbol=spot_symbol,
+                exchange=spot_exchange,
+                interval=interval,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            if candles:
+                return candles
+        except Exception as exc:
+            print(f"[HISTORY WARN] {spot_exchange}:{spot_symbol} ({interval}) failed: {exc}")
+
+        if bridge.is_rate_limited():
+            print(
+                f"[FEED PAUSED - 429 COOLDOWN] Skipping further {interval} history retries for "
+                f"{spot_exchange}:{spot_symbol} until 60s cooldown clears."
+            )
+            return []
+
+        if attempt < len(retry_delays):
+            delay = retry_delays[attempt]
+            print(
+                f"[HISTORY RETRY] {spot_exchange}:{spot_symbol} ({interval}) empty/429 — "
+                f"backing off {delay:.0f}s (attempt {attempt + 1}/{len(retry_delays)})..."
+            )
+            pytime.sleep(delay)
+    return []
+
+
+def _fetch_pdh_pdl(
+    bridge: SharedBrokerBridge,
+    spot_symbol: str,
+    spot_exchange: str,
+    today: date,
+    retry_delays: Tuple[float, ...] = HISTORY_RETRY_DELAYS,
+):
+    """Fetches prior completed trading day's High/Low from 1D ('D') candles with 429 retry backoff."""
+    start_str = (today - timedelta(days=10)).strftime("%Y-%m-%d")
+    end_str = today.strftime("%Y-%m-%d")
+    today_str = today.strftime("%Y-%m-%d")
+
+    candles = _fetch_history_with_429_retry(
+        bridge=bridge,
+        spot_symbol=spot_symbol,
+        spot_exchange=spot_exchange,
+        interval="D",
+        start_date=start_str,
+        end_date=end_str,
+        retry_delays=retry_delays,
+    )
+
+    prior_days = []
+    for c in candles:
+        ts_s = str(c.get("timestamp", ""))
+        if ts_s.startswith(today_str):
+            continue
+        if float(c.get("high", 0) or 0) > 0 and float(c.get("low", 0) or 0) > 0:
+            prior_days.append(c)
+
+    if not prior_days:
+        return None, None, None
+
+    prev = prior_days[-1]
+    return float(prev["high"]), float(prev["low"]), str(prev.get("timestamp", ""))
+
+
+def _resolve_pdh_pdl(
+    bridge: SharedBrokerBridge,
+    engine: LiquidityVWAPEngine,
+    spot_symbol: str,
+    spot_exchange: str,
+    today: date,
+    cli_pdh: Optional[float] = None,
+    cli_pdl: Optional[float] = None,
+    cache_path: str = PDH_PDL_CACHE_PATH,
+    retry_delays: Tuple[float, ...] = HISTORY_RETRY_DELAYS,
+) -> Tuple[Optional[float], Optional[float], Optional[str], str]:
+    """
+    Resolves (pdh, pdl, prev_ts, source) via priority order:
+      1. Explicit --pdh / --pdl CLI overrides
+      2. Daily disk cache (logs/pdh_pdl_cache.json)
+      3. OpenAlgo 1D ('D') history with 3s -> 6s -> 12s backoff
+      4. Today's telemetry recovery / SIMULATION fallback
+    """
+    if cli_pdh is not None and cli_pdl is not None:
+        _save_pdh_pdl_cache(
+            today, spot_symbol, cli_pdh, cli_pdl, prev_ts="CLI_OVERRIDE", source="cli", cache_path=cache_path
+        )
+        return float(cli_pdh), float(cli_pdl), "CLI_OVERRIDE", "cli"
+
+    cached = _load_pdh_pdl_cache(today, spot_symbol, cache_path=cache_path)
+    if cached is not None:
+        pdh, pdl, prev_ts = cached
+        return pdh, pdl, prev_ts, "cache"
+
+    pdh, pdl, prev_ts = _fetch_pdh_pdl(
+        bridge, spot_symbol, spot_exchange, today, retry_delays=retry_delays
+    )
+    if pdh is not None and pdl is not None:
+        _save_pdh_pdl_cache(
+            today, spot_symbol, pdh, pdl, prev_ts=str(prev_ts), source="history", cache_path=cache_path
+        )
+        return pdh, pdl, str(prev_ts), "history"
+
+    recovered = _load_pdh_pdl_from_telemetry(today, spot_symbol, engine.cfg.telemetry_log_path)
+    if recovered is not None:
+        pdh, pdl, prev_ts = recovered
+        _save_pdh_pdl_cache(
+            today, spot_symbol, pdh, pdl, prev_ts=prev_ts, source="telemetry", cache_path=cache_path
+        )
+        return pdh, pdl, prev_ts, "telemetry"
+
+    if root_config.MODE.upper() == "SIMULATION":
+        pdh, pdl = (84286.18, 83208.33) if spot_symbol == "SENSEX" else (25909.15, 25565.90)
+        return pdh, pdl, "SIM_PREV", "simulation"
+
+    return None, None, None, "unavailable"
+
+
+def _hydrate_today_1m_bars(
+    engine: LiquidityVWAPEngine,
+    bridge: SharedBrokerBridge,
+    spot_symbol: str,
+    spot_exchange: str,
+    today: date,
+    retry_delays: Tuple[float, ...] = HISTORY_RETRY_DELAYS,
+) -> int:
+    """Hydrates completed today 1m candles with 429 retry backoff; degrades gracefully to live WS ticks."""
+    today_str = today.strftime("%Y-%m-%d")
+    now = datetime.now()
+    now_minute = now.replace(second=0, microsecond=0)
+
+    # Before 09:16 IST there are no completed 1m bars yet, so skip unnecessary retries
+    effective_delays = retry_delays if now.time() >= dt_time(9, 16) else ()
+    raw_bars = _fetch_history_with_429_retry(
+        bridge=bridge,
+        spot_symbol=spot_symbol,
+        spot_exchange=spot_exchange,
+        interval="1m",
+        start_date=today_str,
+        end_date=today_str,
+        retry_delays=effective_delays,
+    )
+    if not raw_bars:
+        if now.time() >= dt_time(9, 16):
+            print(
+                f"[HYDRATION WARNING] 1m history unavailable for {spot_exchange}:{spot_symbol} "
+                "(429/empty after retries); continuing seamlessly with live WebSocket ticks."
+            )
+        return 0
+
+    hydrated = 0
+    for row in raw_bars:
+        dt = _parse_candle_ts(row.get("timestamp", ""))
+        if dt is None or dt.date() != today:
+            continue
+        dt_min = dt.replace(second=0, microsecond=0)
+        if dt_min >= now_minute:
+            # Drop current in-progress 1m bar to prevent double-counting
+            continue
+        t = dt_min.time()
+        if t < engine.cfg.market_open:
+            continue
+        candle = Candle(
+            timestamp=dt_min,
+            open=float(row["open"]),
+            high=float(row["high"]),
+            low=float(row["low"]),
+            close=float(row["close"]),
+            volume=float(row.get("volume", 0.0) or 0.0),
+        )
+        allow_fresh = engine.cfg.morning_window_start <= t <= engine.cfg.midday_marking_end
+        if engine.tracker.on_1m_candle(candle, allow_fresh_marking=allow_fresh):
+            hydrated += 1
+    return hydrated
+
+
+def run_live(
+    auto_mode: bool = False,
+    preferred_index: str = "AUTO",
+    paper_override: Optional[bool] = None,
+    cli_pdh: Optional[float] = None,
+    cli_pdl: Optional[float] = None,
+    skip_history: bool = False,
+) -> None:
+    if not getattr(root_config, "ENABLE_LIQUIDITY_VWAP_ENGINE", True):
+        print("[LIQ_VWAP] Disabled via config.ENABLE_LIQUIDITY_VWAP_ENGINE=False. Exiting.")
+        return
+
+    cfg = EngineConfig()
+    if paper_override is not None:
+        cfg.paper_mode = paper_override
+    cfg.telemetry_mode_tag = "PAPER" if cfg.paper_mode else "LIVE"
+
+    bridge = SharedBrokerBridge(cfg=cfg, offline_sim=False)
+    try:
+        today = date.today()
+        idx, exp_dt, dte = bridge.select_active_index_and_expiry(
+            today=today, preferred_index=preferred_index
+        )
+        expiry_str = exp_dt.strftime("%d%b%y").upper()
+        spot_symbol = idx
+        spot_exchange = "BSE_INDEX" if idx == "SENSEX" else "NSE_INDEX"
+
+        print(
+            f"\n=== 1-LOT LIQUIDITY SWEEP + VWAP ENGINE [{cfg.telemetry_mode_tag} | {root_config.MODE}] ==="
+            f"\n[INIT] Index: {idx} ({'BFO' if idx == 'SENSEX' else 'NFO'}) | Expiry: {expiry_str} ({dte} DTE)"
+            f" | 1 Lot = {cfg.lot_sizes[idx]} | Cooldown: {cfg.quote_cooldown_sec:.1f}s"
+            f" | Telemetry: {cfg.telemetry_log_path}"
+        )
+
+        engine = LiquidityVWAPEngine(cfg=cfg, broker=bridge, index_name=idx, expiry_str=expiry_str)
+
+        pdh, pdl, prev_ts, pdh_source = _resolve_pdh_pdl(
+            bridge=bridge,
+            engine=engine,
+            spot_symbol=spot_symbol,
+            spot_exchange=spot_exchange,
+            today=today,
+            cli_pdh=cli_pdh,
+            cli_pdl=cli_pdl,
+        )
+        now = datetime.now()
+        if pdh is not None and pdl is not None:
+            engine.initialize_pre_market(pdh=pdh, pdl=pdl, ts=now)
+            print(f"[PRE-MARKET | {pdh_source.upper()}] Prior Day ({prev_ts}) -> PDH: {pdh:.2f} | PDL: {pdl:.2f}")
+        elif now.time() > engine.cfg.morning_window_end:
+            # Past 11:30 IST, PDH/PDL morning window is closed; afternoon trades use Fresh Swing levels only
+            print(
+                f"[PRE-MARKET WARNING] 1D PDH/PDL unavailable for {spot_exchange}:{spot_symbol}; "
+                f"past {engine.cfg.morning_window_end.strftime('%H:%M')} IST, continuing for Fresh Swing High/Low session."
+            )
+            engine.state = EngineState.PRE_MARKET_LEVELS_SET
+        else:
+            print(f"[ABORT] Unable to fetch 1D PDH/PDL for {spot_exchange}:{spot_symbol}. Check OpenAlgo session or pass --pdh/--pdl.")
+            return
+
+        # Subscribe spot upfront on WebSocket (zero-REST tick stream)
+        bridge.ensure_subscribed(spot_symbol, spot_exchange)
+
+        now = datetime.now()
+        skip_reason = None
+        if skip_history:
+            skip_reason = "--skip-history"
+        elif pdh_source in ("cache", "cli") and now.time() < dt_time(9, 20):
+            skip_reason = f"{pdh_source.upper()} PDH/PDL loaded before 09:20 IST"
+        elif bridge.is_rate_limited():
+            skip_reason = "429 cooldown active"
+
+        if skip_reason:
+            hydrated = 0
+            print(f"[HYDRATION SKIPPED] {skip_reason} — aggregating 1m bars purely from live WebSocket ticks.")
+        else:
+            hydrated = _hydrate_today_1m_bars(engine, bridge, spot_symbol, spot_exchange, today)
+            now = datetime.now()
+        if engine.cfg.market_open <= now.time() < engine.cfg.morning_window_start:
+            engine.state = EngineState.OPENING_COOLDOWN
+        elif now.time() >= engine.cfg.morning_window_start:
+            engine.state = EngineState.SCANNING_LIQUIDITY
+        vwap_disp = f"{engine.tracker.vwap:.2f}" if engine.tracker.vwap else "N/A"
+        print(
+            f"[HYDRATED] {hydrated} 1m bars | VWAP: {vwap_disp} | Levels: {list(engine.tracker.levels.keys())}"
+        )
+
+        current_bar: Optional[Candle] = None
+        consecutive_failures = 0
+        feed_paused = False
+
+        while True:
+            now = datetime.now()
+            now_t = now.time()
+
+            if engine.state == EngineState.DAILY_HALT:
+                print("\n[HALT] Engine reached DAILY_HALT. Stopping cleanly.")
+                break
+
+            if now_t >= cfg.hard_squareoff_time:
+                if current_bar is not None:
+                    engine.on_1m_bar(current_bar)
+                elif engine.position is not None:
+                    engine.check_open_position_tick(now, current_bar.close if current_bar else 0.0)
+                print(f"\n[EOD] Reached {cfg.hard_squareoff_time.strftime('%H:%M')} IST square-off. Exiting.")
+                break
+
+            if now_t < cfg.market_open:
+                pytime.sleep(cfg.quote_cooldown_sec)
+                continue
+
+            if bridge.is_rate_limited() or feed_paused:
+                ws_ltp = bridge.fetch_ws_ltp(spot_symbol, spot_exchange)
+                if ws_ltp is not None and ws_ltp > 0.0:
+                    if feed_paused:
+                        print(f"\n[FEED RESUMED] Live WebSocket ticks restored @ {ws_ltp:.2f}.")
+                    feed_paused = False
+                    consecutive_failures = 0
+                    spot_ltp = ws_ltp
+                elif not bridge.is_rate_limited() and feed_paused:
+                    # Cooldown expired; attempt one live fetch to resume
+                    try:
+                        spot_ltp = bridge.fetch_live_ltp(
+                            spot_symbol,
+                            spot_exchange,
+                            fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
+                        )
+                        print(f"\n[FEED RESUMED] Live quotes restored @ {spot_ltp:.2f}.")
+                        feed_paused = False
+                        consecutive_failures = 0
+                    except ValueError:
+                        print(f"\n[FEED PAUSED - 429 COOLDOWN] Waiting {FEED_PAUSE_POLL_SEC:.0f}s (passive WebSocket check)...")
+                        pytime.sleep(FEED_PAUSE_POLL_SEC)
+                        continue
+                else:
+                    if not feed_paused:
+                        print("\n[FEED PAUSED - 429 COOLDOWN] Pausing REST polling; checking passive WebSocket every 5s...")
+                        feed_paused = True
+                    pytime.sleep(FEED_PAUSE_POLL_SEC)
+                    continue
+            else:
+                try:
+                    spot_ltp = bridge.fetch_live_ltp(
+                        spot_symbol,
+                        spot_exchange,
+                        fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
+                    )
+                    consecutive_failures = 0
+                except ValueError as exc:
+                    consecutive_failures += 1
+                    print(f"\n[QUOTE GUARD] ({consecutive_failures}/{MAX_QUOTE_FAILURES}) {exc}")
+                    if bridge.is_rate_limited() or consecutive_failures >= MAX_QUOTE_FAILURES:
+                        print(
+                            "\n[FEED PAUSED - 429 COOLDOWN] Keeping engine alive via 5s passive WebSocket checks until live ticks resume..."
+                        )
+                        feed_paused = True
+                        pytime.sleep(FEED_PAUSE_POLL_SEC)
+                        continue
+                    pytime.sleep(cfg.quote_cooldown_sec)
+                    continue
+
+            bar_minute = now.replace(second=0, microsecond=0)
+            if current_bar is None:
+                current_bar = Candle(
+                    timestamp=bar_minute,
+                    open=spot_ltp,
+                    high=spot_ltp,
+                    low=spot_ltp,
+                    close=spot_ltp,
+                    volume=0.0,
+                )
+            elif bar_minute > current_bar.timestamp:
+                # Finalize previous 1m candle and feed deterministic state machine
+                engine.on_1m_bar(current_bar)
+                current_bar = Candle(
+                    timestamp=bar_minute,
+                    open=spot_ltp,
+                    high=spot_ltp,
+                    low=spot_ltp,
+                    close=spot_ltp,
+                    volume=0.0,
+                )
+            else:
+                current_bar.high = max(current_bar.high, spot_ltp)
+                current_bar.low = min(current_bar.low, spot_ltp)
+                current_bar.close = spot_ltp
+
+            # Monitor active option position on live ticks between bar closes
+            if engine.position is not None:
+                engine.check_open_position_tick(now, spot_ltp)
+
+            vwap_s = f"{engine.tracker.vwap:.2f}" if engine.tracker.vwap else "N/A"
+            pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
+            print(
+                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | VWAP {vwap_s} | {engine.state.value}{pos_s}   ",
+                end="\r",
+                flush=True,
+            )
+            pytime.sleep(cfg.quote_cooldown_sec)
+    except KeyboardInterrupt:
+        print("\n[SHUTDOWN] Interrupted by user.")
+    finally:
+        bridge.shutdown()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="1-Lot Liquidity Sweep + VWAP Live/Paper Runner")
+    parser.add_argument("--auto", action="store_true", help="Non-interactive auto mode (used by morning_launch.py)")
+    parser.add_argument("--index", default="AUTO", choices=["AUTO", "SENSEX", "NIFTY"])
+    parser.add_argument("--pdh", type=float, default=None, help="Manual Previous Day High override")
+    parser.add_argument("--pdl", type=float, default=None, help="Manual Previous Day Low override")
+    parser.add_argument(
+        "--skip-history",
+        action="store_true",
+        help="Skip REST 1m history hydration and aggregate 1m bars purely from live WebSocket ticks",
+    )
+    mode_grp = parser.add_mutually_exclusive_group()
+    mode_grp.add_argument("--paper", action="store_true", help="Force paper mode (no real orders)")
+    mode_grp.add_argument("--live", action="store_true", help="Disable paper mode (respects OpenAlgo mode)")
+    args, _ = parser.parse_known_args()
+
+    if (args.pdh is None) != (args.pdl is None):
+        parser.error("Both --pdh and --pdl must be provided together.")
+    if args.pdh is not None and args.pdl is not None:
+        if args.pdh <= 0 or args.pdl <= 0 or args.pdh < args.pdl:
+            parser.error("--pdh and --pdl must be positive with --pdh >= --pdl.")
+
+    paper_override = True if args.paper else (False if args.live else None)
+    run_live(
+        auto_mode=args.auto,
+        preferred_index=args.index,
+        paper_override=paper_override,
+        cli_pdh=args.pdh,
+        cli_pdl=args.pdl,
+        skip_history=args.skip_history,
+    )
+
+
+if __name__ == "__main__":
+    main()

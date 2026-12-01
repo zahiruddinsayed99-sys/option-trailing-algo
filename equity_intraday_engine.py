@@ -267,6 +267,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
   cost_buffer_pts = 0.0
 
   consecutive_quote_failures = 0
+  feed_paused_logged = False
   last_bucket = current_candle_bucket()
   discard_first_partial_bucket = config.MODE != "SIMULATION"
   sim_ticks_in_bucket = 0
@@ -344,7 +345,17 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
 
       if quote_received:
         consecutive_quote_failures = 0
+        if feed_paused_logged:
+          print("\n[FEED RESUMED] Live equity quotes restored.")
+          feed_paused_logged = False
+      elif getattr(broker, "is_rate_limited", None) and broker.is_rate_limited():
+        if not feed_paused_logged:
+          print("\n[FEED PAUSED - 429 COOLDOWN] Waiting on passive WebSocket ticks (sleeping 5s)...")
+          feed_paused_logged = True
+        time.sleep(5.0)
+        continue
       else:
+        feed_paused_logged = False
         consecutive_quote_failures += 1
         if consecutive_quote_failures >= MAX_QUOTE_FAILURES:
           print(f"\n[CRITICAL FEED ALERT] {consecutive_quote_failures} consecutive quote failures!")
@@ -683,7 +694,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
 
   except KeyboardInterrupt:
     print("\n[USER INTERRUPT] Stopping Equity Engine safely...")
-    if in_trade:
+    if in_trade and not headless:
       print(f"[CRITICAL WARNING] Active position open in {active_sym} ({direction} {qty} shares).")
       ans = input("Square-off active position now at Market? [y/N]: ").strip().lower()
       if ans == "y":
@@ -696,5 +707,18 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
 
 
 if __name__ == "__main__":
-  is_headless = "--headless" in sys.argv or "--sim" in sys.argv or os.getenv("HEADLESS") == "1"
-  run_equity_engine(headless=is_headless)
+  is_headless = (
+      "--headless" in sys.argv
+      or "--auto" in sys.argv
+      or "--sim" in sys.argv
+      or os.getenv("HEADLESS") == "1"
+      or getattr(config, "AUTO_START", False)
+  )
+  if is_headless and getattr(config, "DAILY_EQUITY_LOADED", False) and getattr(config, "EQUITY_WATCHLIST", None):
+    run_equity_engine(
+        custom_symbols=list(config.EQUITY_WATCHLIST),
+        custom_direction=config.EQUITY_DIRECTION,
+        headless=True,
+    )
+  else:
+    run_equity_engine(headless=is_headless)

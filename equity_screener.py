@@ -70,74 +70,20 @@ def _compute_rvol(symbol: str, volume: float) -> float:
 
 
 def _fetch_sensex30_quotes(broker, symbols: list[str], exchange: str) -> dict:
-    """Fetches Sensex-30 quotes via WebSocket cache first, then chunked multiquotes REST fallback."""
-    if getattr(broker, "mode", "") != "OPENALGO":
-        try:
-            fallback = broker.get_multiquotes(symbols, exchange)
-            return fallback if isinstance(fallback, dict) else {}
-        except Exception as e:
-            print(f"[SCREENER WARN] Simulation multiquotes failed: {e}")
-            return {}
-
-    quotes_map = {}
-
-    # 1. Fast WebSocket cache check (2.0s warm-up)
-    if getattr(broker, "ws_connected", False):
-        for sym in symbols:
-            broker.ensure_subscribed(sym, exchange)
-        time.sleep(2.0)
-        for sym in symbols:
-            try:
-                ws_q = broker.client.get_quotes(symbol=sym, exchange=exchange)
-                data = ws_q.get("data", ws_q) if isinstance(ws_q, dict) else None
-                if isinstance(data, dict) and float(data.get("ltp", 0) or 0) > 0:
-                    quotes_map[sym] = data
-            except Exception:
-                pass
-
-    missing = [s for s in symbols if s not in quotes_map]
-    if not missing:
-        return quotes_map
-
-    # 2. Chunked REST multiquotes fallback for any missing symbols (15 per batch, 15s timeout)
-    host = getattr(config, "OPENALGO_HOST", "http://127.0.0.1:5000").rstrip("/")
-    api_key = getattr(config, "OPENALGO_API_KEY", "")
-    url = f"{host}/api/v1/multiquotes"
-
-    chunk_size = 15
-    for i in range(0, len(missing), chunk_size):
-        chunk = missing[i : i + chunk_size]
-        payload = json.dumps({
-            "apikey": api_key,
-            "symbols": [{"symbol": s, "exchange": exchange} for s in chunk],
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-            if isinstance(res, dict) and res.get("status") == "success":
-                for item in res.get("results") or []:
-                    if isinstance(item, dict) and item.get("symbol") and isinstance(item.get("data"), dict):
-                        quotes_map[item["symbol"]] = item["data"]
-        except Exception as e:
-            print(f"[SCREENER WARN] REST batch {i // chunk_size + 1} failed: {e}")
-
-        if i + chunk_size < len(missing):
-            time.sleep(0.5)
-
-    return quotes_map
+    """Fetches all Sensex-30 quotes in a single batched broker.get_multiquotes() call."""
+    try:
+        res = broker.get_multiquotes(symbols, exchange)
+        return res if isinstance(res, dict) else {}
+    except Exception as e:
+        print(f"[SCREENER WARN] Batched multiquotes failed: {e}")
+        return {}
 
 
-def select_trending_sensex_stocks(broker):
+def select_trending_sensex_stocks(broker, return_details=False):
     """Checks Sensex-30 basket market regime and selects top 3 trending stocks.
 
     Returns:
-        tuple: (regime, direction, selected_symbols)
+        tuple or dict: (regime, direction, selected_symbols) or details dict if return_details=True
     """
     print("\n" + "=" * 84)
     print("   NSE CASH EQUITY INTRADAY MOMENTUM ENGINE (V1.0) - SENSEX 30 SCREENER")
@@ -150,6 +96,10 @@ def select_trending_sensex_stocks(broker):
     max_notional = getattr(config, "EQUITY_MAX_NOTIONAL", 25000.0)
 
     quotes_map = _fetch_sensex30_quotes(broker, symbols, exchange)
+    valid_equity_quotes = sum(
+        1 for q in quotes_map.values()
+        if isinstance(q, dict) and float(q.get("ltp", 0) or 0) > 0
+    )
 
     pct_moves = []
     for sym, q in quotes_map.items():
@@ -165,6 +115,14 @@ def select_trending_sensex_stocks(broker):
             f"[ERROR] Insufficient Sensex-30 breadth ({len(pct_moves)}/30 valid quotes). Standing down."
         )
         print("[TIP] If OpenAlgo was restarted mid-day, restart OpenAlgo cleanly and verify broker login.")
+        if return_details:
+            return {
+                "regime": "SIDEWAYS",
+                "direction": "NONE",
+                "avg_move_pct": 0.0,
+                "watchlist": [],
+                "valid_quotes": valid_equity_quotes,
+            }
         return "SIDEWAYS", "NONE", []
 
     index_pct_change = sum(pct_moves) / len(pct_moves)
@@ -191,6 +149,14 @@ def select_trending_sensex_stocks(broker):
     if regime == "SIDEWAYS":
         print(f"\n[ACTION REQUIRED] Standing down: SENSEX-30 basket is sideways (< ±{trend_threshold:.2f}%). No trades.")
         print("=" * 84)
+        if return_details:
+            return {
+                "regime": regime,
+                "direction": direction,
+                "avg_move_pct": round(index_pct_change, 4),
+                "watchlist": [],
+                "valid_quotes": valid_equity_quotes,
+            }
         return regime, direction, []
 
     max_affordable_price = max_notional / 5.0
@@ -254,6 +220,14 @@ def select_trending_sensex_stocks(broker):
     if not top_3:
         print(f"\n[NOTE] No Sensex-30 stocks met >= ±{stock_min_move:.2f}% move with <= 0.10% spread & <= ₹{max_affordable_price:.0f} LTP.")
         print("=" * 84)
+        if return_details:
+            return {
+                "regime": regime,
+                "direction": direction,
+                "avg_move_pct": round(index_pct_change, 4),
+                "watchlist": [],
+                "valid_quotes": valid_equity_quotes,
+            }
         return regime, direction, []
 
     print(f"\n{'SYMBOL':<14} | {'LTP':>9} | {'% CHG':>7} | {'VOLUME':>10} | {'RVOL':>5} | {'SPREAD %':>8} | {'DIR':<5} | {'SCORE':>6}")
@@ -270,6 +244,14 @@ def select_trending_sensex_stocks(broker):
     print(f"SELECTED TOP {len(selected_symbols)} ({direction}): {selected_symbols}")
     print("=" * 84 + "\n")
 
+    if return_details:
+        return {
+            "regime": regime,
+            "direction": direction,
+            "avg_move_pct": round(index_pct_change, 4),
+            "watchlist": selected_symbols,
+            "valid_quotes": valid_equity_quotes,
+        }
     return regime, direction, selected_symbols
 
 
