@@ -3,12 +3,46 @@ import datetime
 import json
 import os
 import sqlite3
+import sys
 import time
 import urllib.request
 import broker_adapter
 import config
 
 OPENALGO_DB_PATH = os.path.expanduser("~/trading-projects/openalgo/db/openalgo.db")
+ACTIVE_OPTIONS_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "logs", "active_options_config.json"
+)
+
+
+def _save_active_options_config(result: dict, path: str = None) -> None:
+    """Persists selected index, exchange, lot_size, and candidate_strikes atomically for v3_momentum_engine."""
+    target_path = path or ACTIVE_OPTIONS_CONFIG_PATH
+    if not result or not result.get("candidate_strikes"):
+        return
+    out_dir = os.path.dirname(target_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    now = datetime.datetime.now()
+    payload = {
+        "date": now.strftime("%Y-%m-%d"),
+        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "index": result.get("underlying") or result.get("index"),
+        "underlying": result.get("underlying") or result.get("index"),
+        "exchange": result.get("exchange"),
+        "lot_size": int(result.get("lotsize") or result.get("qty") or 0),
+        "qty": int(result.get("qty") or result.get("lotsize") or 0),
+        "expiry": result.get("expiry"),
+        "dte": result.get("dte"),
+        "direction": result.get("direction"),
+        "spot": result.get("spot"),
+        "candidate_strikes": list(result.get("candidate_strikes") or []),
+    }
+    tmp_path = f"{target_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+    os.replace(tmp_path, target_path)
+    print(f"[SAVED] Active options config written to {target_path}")
 
 
 def _parse_expiry_date(expiry_str: str):
@@ -499,7 +533,7 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
         )
     print("=" * 82 + "\n")
 
-    return _build_screener_result(
+    res = _build_screener_result(
         idx_in,
         opt_in,
         exchange,
@@ -512,6 +546,8 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
         ladder,
         valid_quote_count > 0,
     )
+    _save_active_options_config(res)
+    return res
 
 
 def run_strike_screener():
@@ -522,7 +558,7 @@ def run_strike_screener():
     parser.add_argument("--spot", type=float, default=None)
     args, _ = parser.parse_known_args()
 
-    is_auto = args.auto or getattr(config, "AUTO_START", False)
+    is_auto = args.auto or getattr(config, "AUTO_START", False) or (not sys.stdin.isatty())
     print("\n=== V4.0 INSTANT PRE-MARKET STRIKE SCREENER ===")
 
     if is_auto:

@@ -1,5 +1,6 @@
 import csv
 import datetime
+import json
 import os
 import sys
 import time
@@ -7,6 +8,9 @@ from broker_adapter import BrokerAdapter
 import config
 
 LOG_FILE = "v3_paper_trades_log.csv"
+ACTIVE_OPTIONS_CONFIG_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "logs", "active_options_config.json"
+)
 EXPECTED_HEADER = [
     "Timestamp",
     "Symbol",
@@ -230,30 +234,83 @@ def _execute_exit(
   return True, new_daily_pnl, new_trades_today
 
 
+def load_active_options_config(path=None):
+  """Loads screener-persisted options rotation config if present and valid."""
+  target_path = path or ACTIVE_OPTIONS_CONFIG_PATH
+  if not os.path.isfile(target_path):
+    return None
+  try:
+    with open(target_path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    if not isinstance(data, dict):
+      return None
+    strikes = data.get("candidate_strikes")
+    if not isinstance(strikes, list) or not strikes:
+      return None
+    clean_strikes = [str(s).strip().upper() for s in strikes if str(s).strip()]
+    if not clean_strikes:
+      return None
+    exchange = str(data.get("exchange", "")).strip().upper()
+    if exchange not in ("BFO", "NFO"):
+      exchange = "BFO" if clean_strikes[0].startswith("SENSEX") else "NFO"
+    index_name = str(data.get("index") or data.get("underlying") or "").strip().upper()
+    if index_name not in ("SENSEX", "NIFTY"):
+      index_name = "SENSEX" if exchange == "BFO" else "NIFTY"
+    lot_size = int(data.get("lot_size") or data.get("qty") or (20 if exchange == "BFO" else 65))
+    if lot_size <= 0:
+      lot_size = 20 if exchange == "BFO" else 65
+    return {
+        "date": data.get("date"),
+        "index": index_name,
+        "exchange": exchange,
+        "lot_size": lot_size,
+        "candidate_strikes": clean_strikes,
+    }
+  except Exception as e:
+    print(f"[CONFIG WARNING] Failed to load {target_path}: {e}")
+    return None
+
+
 def run_v3_engine(auto_mode=False):
   daily_pnl, trades_today = init_csv()
   broker = BrokerAdapter()
 
-  default_list = getattr(config, "CANDIDATE_STRIKES", [config.SYMBOL])
+  active_cfg = load_active_options_config()
+  if active_cfg:
+    default_list = active_cfg["candidate_strikes"]
+    default_exchange = active_cfg["exchange"]
+    default_qty = active_cfg["lot_size"]
+    default_underlying = active_cfg["index"]
+    print(
+        f"[ACTIVE OPTIONS CONFIG] Loaded {default_underlying} ({default_exchange}, Qty: {default_qty}) "
+        f"from {ACTIVE_OPTIONS_CONFIG_PATH}"
+    )
+  else:
+    default_list = getattr(config, "CANDIDATE_STRIKES", [config.SYMBOL])
+    default_exchange = config.EXCHANGE
+    default_qty = int(config.QTY)
+    default_underlying = getattr(config, "UNDERLYING", "SENSEX" if default_exchange == "BFO" else "NIFTY")
+
   default_str = ",".join(default_list)
   is_auto = auto_mode or ("--auto" in sys.argv) or ("--sim" in sys.argv) or getattr(config, "AUTO_START", False)
 
   print("\n=== V4.0 CONFLUENCE MULTI-STRIKE MOMENTUM ENGINE SETUP ===")
   if is_auto:
     strikes = list(default_list)
-    exchange = config.EXCHANGE
-    qty = int(config.QTY)
-    underlying = getattr(config, "UNDERLYING", "SENSEX" if exchange == "BFO" else "NIFTY")
+    exchange = default_exchange
+    qty = int(default_qty)
+    underlying = default_underlying
     print(f"[AUTO MODE] Underlying: {underlying} | Exchange: {exchange} | Qty: {qty} | Strikes: {strikes}")
   else:
     sym_in = input(f"Candidate Strikes [{default_str}]: ").strip().upper()
     strikes = [s.strip() for s in sym_in.split(",") if s.strip()] if sym_in else list(default_list)
 
-    exch_in = input(f"Exchange [{config.EXCHANGE}]: ").strip().upper()
-    exchange = exch_in if exch_in else config.EXCHANGE
+    exch_in = input(f"Exchange [{default_exchange}]: ").strip().upper()
+    exchange = exch_in if exch_in else default_exchange
 
-    qty_in = input(f"Quantity [{config.QTY}]: ").strip()
-    qty = int(qty_in) if qty_in else int(config.QTY)
+    qty_in = input(f"Quantity [{default_qty}]: ").strip()
+    qty = int(qty_in) if qty_in else int(default_qty)
+    underlying = "SENSEX" if exchange == "BFO" else ("NIFTY" if exchange == "NFO" else default_underlying)
 
   # Dynamic capital-normalized premium band & percentage-based SL / confluence guardrails
   min_cap = getattr(config, "MIN_CAPITAL_PER_LOT", 4000.0)
@@ -311,6 +368,7 @@ def run_v3_engine(auto_mode=False):
   climax_trigger_price = None
 
   consecutive_quote_failures = 0
+  feed_paused_logged = False
   last_rotation_check_ts = 0.0
   max_trades = getattr(config, "MAX_TRADES_PER_DAY", 3)
   max_daily_loss = getattr(config, "OPTIONS_DAILY_MAX_LOSS", getattr(config, "MAX_DAILY_LOSS", -1200.0))
@@ -320,7 +378,7 @@ def run_v3_engine(auto_mode=False):
   sim_ticks_in_bucket = 0
 
   print(
-      f"\n>>> Starting V4.0 Confluence Engine [{config.MODE}] | {getattr(config, 'UNDERLYING', exchange)} ({exchange})"
+      f"\n>>> Starting V4.0 Confluence Engine [{config.MODE}] | {underlying} ({exchange})"
       f" | Qty: {qty} | {len(strikes)} Strikes Subscribed"
       f" | Observe [{observe_start.strftime('%H:%M')}]"
       f" | Trade [{window_start.strftime('%H:%M')}-{window_end.strftime('%H:%M')}]"
@@ -368,6 +426,9 @@ def run_v3_engine(auto_mode=False):
       q = broker.get_quote(active_sym, exchange)
       if q and q.get("ltp", 0) > 0:
         consecutive_quote_failures = 0
+        if feed_paused_logged:
+          print(f"\n[FEED RESUMED] Live quotes restored for {active_sym} @ ₹{q['ltp']:.2f}.")
+          feed_paused_logged = False
         st_active = state[active_sym]
         st_active["last_quote"] = q
         st_active["ticks"].append(q["ltp"])
@@ -381,7 +442,14 @@ def run_v3_engine(auto_mode=False):
               end="\r",
               flush=True,
           )
+      elif getattr(broker, "is_rate_limited", None) and broker.is_rate_limited():
+        if not feed_paused_logged:
+          print("\n[FEED PAUSED - 429 COOLDOWN] Waiting on passive WebSocket ticks (sleeping 5s)...")
+          feed_paused_logged = True
+        time.sleep(5.0)
+        continue
       else:
+        feed_paused_logged = False
         consecutive_quote_failures += 1
         if consecutive_quote_failures >= MAX_QUOTE_FAILURES:
           print(f"\n[CRITICAL FEED ALERT] {consecutive_quote_failures} consecutive quote failures on {active_sym}!")
@@ -640,10 +708,36 @@ def run_v3_engine(auto_mode=False):
           cond_ema = len(closes) >= 21 and ema9 > ema21 and c_close > ema9
           cond_vol = vol_sma20 > 0 and c_volume >= (vol_surge_mult * vol_sma20)
           cond_ext = ema9 > 0 and c_close <= (ema9 * (1.0 + max_ema_ext_pct))
-          cond_spread = valid_depth and ltp_now > 0 and spread_now <= (ltp_now * 0.005)
+          cond_non_depth = cond_vwap and cond_ema and cond_vol and cond_ext
 
-          if cond_vwap and cond_ema and cond_vol and cond_ext and cond_spread:
-            order_resp = broker.place_market_order(active_sym, exchange, "BUY", qty)
+          cond_spread = False
+          if cond_non_depth:
+            if not valid_depth and not (getattr(broker, "is_rate_limited", None) and broker.is_rate_limited()):
+              depth_q = broker.fetch_on_demand_depth(active_sym, exchange) if hasattr(broker, "fetch_on_demand_depth") else None
+              if depth_q and depth_q.get("ltp", 0) > 0:
+                st["last_quote"] = depth_q
+                q_now = depth_q
+                valid_depth = bool(depth_q.get("valid_depth", False))
+                ltp_now = depth_q["ltp"]
+                spread_now = depth_q["spread"]
+
+            if valid_depth and ltp_now > 0:
+              cond_spread = spread_now <= (ltp_now * 0.005)
+              if not cond_spread:
+                print(f"[SPREAD REJECT] {active_sym}: spread ₹{spread_now:.2f} > 0.5% of ₹{ltp_now:.2f}")
+            else:
+              broker_mode = getattr(config, "BROKER_MODE", getattr(config, "MODE", "")).upper()
+              is_analyze = bool(
+                  broker_mode == "OPENALGO"
+                  and getattr(broker, "is_analyze_or_paper_mode", None)
+                  and broker.is_analyze_or_paper_mode(strategy="V3_Momentum_Engine")
+              )
+              if is_analyze:
+                print(f"[PAPER MODE] Bypassing NO_DEPTH spread check for {active_sym}")
+                cond_spread = True
+
+          if cond_non_depth and cond_spread:
+            order_resp = broker.place_market_order(active_sym, exchange, "BUY", qty, ltp=ltp_now)
             if order_resp and order_resp.get("status") == "success":
               in_trade = True
               entry_price = (

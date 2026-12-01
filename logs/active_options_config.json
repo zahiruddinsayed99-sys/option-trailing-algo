@@ -1,0 +1,19 @@
+{
+  "date": "2026-12-01",
+  "generated_at": "2026-12-01 10:45:37",
+  "index": "SENSEX",
+  "underlying": "SENSEX",
+  "exchange": "BFO",
+  "lot_size": 20,
+  "qty": 20,
+  "expiry": "03-DEC-26",
+  "dte": 2,
+  "direction": "PE",
+  "spot": 84433.96,
+  "candidate_strikes": [
+    "SENSEX03DEC2683800PE",
+    "SENSEX03DEC2683700PE",
+    "SENSEX03DEC2683600PE",
+    "SENSEX03DEC2683500PE"
+  ]
+}

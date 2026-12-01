@@ -105,3 +105,29 @@
 {"ts": "2026-11-30T13:49:24.367164", "mode": "FORWARD_TEST", "state": "BREAKEVEN_ARMED", "index": "NIFTY", "event": "BREAKEVEN_ARMED_1_5R", "trade_id": "T02", "new_sl": 178.0, "curr_ltp": 248.0}
 {"ts": "2026-11-30T13:49:24.367191", "mode": "FORWARD_TEST", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "POSITION_CLOSED", "trade_id": "T02", "symbol": "NIFTY03DEC2625500PE", "reason": "TARGET_3R_HIT", "entry": 178.0, "exit": 315.0, "pnl": 8905.0, "daily_full_sls": 0}
 {"ts": "2026-11-30T13:49:24.367209", "mode": "FORWARD_TEST", "state": "DAILY_HALT", "index": "NIFTY", "event": "DAILY_HALT", "reason": "SESSION_END"}
+{"ts": "2026-12-01T09:46:34.338683", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 85021.02, "pdl": 83767.0}
+{"ts": "2026-12-01T10:40:15.448075", "mode": "FORWARD_TEST", "state": "PRE_MARKET_LEVELS_SET", "index": "NIFTY", "event": "PRE_MARKET_SET", "pdh": 25620.0, "pdl": 25480.0}
+{"ts": "2026-12-01T10:40:15.448501", "mode": "FORWARD_TEST", "state": "OPENING_COOLDOWN", "index": "NIFTY", "event": "OPENING_COOLDOWN", "bar": "2026-11-30T09:15:00"}
+{"ts": "2026-12-01T10:40:15.448818", "mode": "FORWARD_TEST", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "PDL", "level_price": 25480.0, "sweep_extreme": 25468}
+{"ts": "2026-12-01T10:40:15.449300", "mode": "FORWARD_TEST", "state": "IN_POSITION", "index": "NIFTY", "event": "ENTRY_FILLED", "trade_id": "T01", "symbol": "NIFTY03DEC2625500CE", "qty": 65, "entry": 145.0, "sl": 121.5, "target": 215.5, "liq_type": "PDL"}
+{"ts": "2026-12-01T10:40:15.449593", "mode": "FORWARD_TEST", "state": "BREAKEVEN_ARMED", "index": "NIFTY", "event": "BREAKEVEN_ARMED_1_5R", "trade_id": "T01", "new_sl": 145.0, "curr_ltp": 182.0}
+{"ts": "2026-12-01T10:40:15.449817", "mode": "FORWARD_TEST", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "POSITION_CLOSED", "trade_id": "T01", "symbol": "NIFTY03DEC2625500CE", "reason": "TARGET_3R_HIT", "entry": 145.0, "exit": 220.0, "pnl": 4875.0, "daily_full_sls": 0}
+{"ts": "2026-12-01T10:40:15.450117", "mode": "FORWARD_TEST", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "FSH_1205", "level_price": 25600, "sweep_extreme": 25608}
+{"ts": "2026-12-01T10:40:15.450294", "mode": "FORWARD_TEST", "state": "IN_POSITION", "index": "NIFTY", "event": "ENTRY_FILLED", "trade_id": "T02", "symbol": "NIFTY03DEC2625500PE", "qty": 65, "entry": 178.0, "sl": 135.0, "target": 307.0, "liq_type": "FRESH_SWING_HIGH"}
+{"ts": "2026-12-01T10:40:15.450397", "mode": "FORWARD_TEST", "state": "BREAKEVEN_ARMED", "index": "NIFTY", "event": "BREAKEVEN_ARMED_1_5R", "trade_id": "T02", "new_sl": 178.0, "curr_ltp": 248.0}
+{"ts": "2026-12-01T10:40:15.470686", "mode": "FORWARD_TEST", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "POSITION_CLOSED", "trade_id": "T02", "symbol": "NIFTY03DEC2625500PE", "reason": "TARGET_3R_HIT", "entry": 178.0, "exit": 315.0, "pnl": 8905.0, "daily_full_sls": 0}
+{"ts": "2026-12-01T10:40:15.470953", "mode": "FORWARD_TEST", "state": "DAILY_HALT", "index": "NIFTY", "event": "DAILY_HALT", "reason": "SESSION_END"}
+{"ts": "2026-12-01T10:45:48.002239", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 85021.02, "pdl": 83767.0}
+{"ts": "2026-12-01T13:31:00.086394", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1024", "level_price": 84432.04, "sweep_extreme": 84399.05}
+{"ts": "2026-12-01T13:37:00.191256", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSL_1024"}
+{"ts": "2026-12-01T13:38:00.206464", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1057", "level_price": 84419.17, "sweep_extreme": 84459.84}
+{"ts": "2026-12-01T13:44:00.325601", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1057"}
+{"ts": "2026-12-01T14:02:23.290577", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1031", "level_price": 84364.15, "sweep_extreme": 84336.04}
+{"ts": "2026-12-01T14:08:00.931805", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSL_1031"}
+{"ts": "2026-12-01T14:09:00.977616", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1133", "level_price": 84353.61, "sweep_extreme": 84422.38}
+{"ts": "2026-12-01T14:15:01.122962", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1133"}
+{"ts": "2026-12-01T14:16:01.168725", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1105", "level_price": 84407.83, "sweep_extreme": 84464.32}
+{"ts": "2026-12-01T14:22:01.315868", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1105"}
+{"ts": "2026-12-01T14:23:01.341652", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1158", "level_price": 84339.07, "sweep_extreme": 84388.55}
+{"ts": "2026-12-01T14:29:00.004703", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1158"}
+{"ts": "2026-12-01T14:30:00.027921", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1117", "level_price": 84443.0, "sweep_extreme": 84491.17}

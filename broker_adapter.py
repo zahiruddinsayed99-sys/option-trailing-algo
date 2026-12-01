@@ -16,6 +16,7 @@ class BrokerAdapter:
     self._sub_lock = threading.Lock()
     self._quote_lock = threading.Lock()
     self._quote_cache = {}
+    self._ws_quotes = {}
     self._last_rest_quote_ts = 0.0
     self._rate_limit_until = 0.0
     self._analyze_mode_cache = None
@@ -345,16 +346,68 @@ class BrokerAdapter:
         return dict(cached[1])
     return None
 
-  def _try_ws_quote(self, symbol, exchange):
-    """Reads latest WebSocket quote snapshot if valid."""
+  def _unwrap_ws_quote_payload(self, ws_q, symbol, exchange):
+    """Extracts quote dict from OpenAlgo nested {'quote': {EXCH: {SYM: ...}}} or flat payloads."""
+    if not isinstance(ws_q, dict):
+      return None
+    quote_root = ws_q.get("quote")
+    if isinstance(quote_root, dict):
+      ex_map = quote_root.get(exchange)
+      if isinstance(ex_map, dict) and isinstance(ex_map.get(symbol), dict):
+        return ex_map[symbol]
+      for ex_dict in quote_root.values():
+        if isinstance(ex_dict, dict) and isinstance(ex_dict.get(symbol), dict):
+          return ex_dict[symbol]
+    data = ws_q.get("data", ws_q)
+    if isinstance(data, dict) and "ltp" in data:
+      return data
+    return None
+
+  def _try_ws_quote(self, symbol, exchange, max_age_sec=15.0):
+    """Reads latest WebSocket quote snapshot if within max_age_sec (default 15.0s)."""
     if not self.ws_connected or not self.client:
       return None
     try:
       ws_q = self.client.get_quotes(symbol=symbol, exchange=exchange)
-      data = ws_q.get("data", ws_q) if isinstance(ws_q, dict) else None
-      return self._cache_and_return_quote(symbol, exchange, data)
+      data = self._unwrap_ws_quote_payload(ws_q, symbol, exchange)
+      if not isinstance(data, dict) or float(data.get("ltp", 0) or 0) <= 0:
+        return None
+      parsed = self._parse_depth_payload(data)
+      if not parsed:
+        return None
+
+      sig = (data.get("timestamp"), data.get("ltt"), data.get("ltp"), data.get("volume"))
+      now_m = time.monotonic()
+      with self._quote_lock:
+        if not hasattr(self, "_ws_quotes"):
+          self._ws_quotes = {}
+        prev = self._ws_quotes.get(symbol)
+        if prev and prev[1] == sig:
+          tick_ts = prev[0]
+        else:
+          tick_ts = now_m
+        self._ws_quotes[symbol] = (tick_ts, sig, dict(parsed))
+        self._quote_cache[(symbol, exchange)] = (tick_ts, dict(parsed))
+
+      if (now_m - tick_ts) <= max_age_sec:
+        return dict(parsed)
+      return None
     except Exception:
       return None
+
+  def _get_cached_ws_quote(self, symbol, max_age_sec=30.0):
+    """Returns latest cached WebSocket quote if <= max_age_sec old."""
+    with self._quote_lock:
+      ws_map = getattr(self, "_ws_quotes", {})
+      entry = ws_map.get(symbol)
+      if entry:
+        age = time.monotonic() - entry[0]
+        if age <= max_age_sec:
+          out = dict(entry[2])
+          if age > 15.0:
+            out["stale_cache"] = True
+          return out
+    return None
 
   @staticmethod
   def _is_429_error(msg_or_exc) -> bool:
@@ -486,12 +539,21 @@ class BrokerAdapter:
           "open": price,
       }
 
-    # 1. Primary: Zero-REST OpenAlgo WebSocket cache
+    # 1. Primary: Zero-REST OpenAlgo WebSocket cache (15.0s fresh window)
     if self.ws_connected:
       self.ensure_subscribed(symbol, exchange)
-      parsed_ws = self._try_ws_quote(symbol, exchange)
+      parsed_ws = self._try_ws_quote(symbol, exchange, max_age_sec=15.0)
       if parsed_ws:
         return parsed_ws
+
+      # If this symbol has already received at least one WS tick, never fall through to REST
+      # or trigger a false 60s REST cooldown just because ticks are quiet for a few seconds.
+      if symbol in getattr(self, "_ws_quotes", {}):
+        if not for_order_entry:
+          cached_ws = self._get_cached_ws_quote(symbol, max_age_sec=30.0)
+          if cached_ws:
+            return cached_ws
+        return None
 
       if not allow_rest:
         if not for_order_entry:
@@ -794,6 +856,58 @@ class BrokerAdapter:
     except Exception:
       pass
     return 0.0
+
+  def fetch_on_demand_depth(self, symbol, exchange):
+    """Makes at most 1 single on-demand REST depth()/quotes() call when confluence triggers."""
+    if self.mode == "SIMULATION":
+      return self.get_quote(symbol, exchange, advance_sim=False)
+    if self.is_rate_limited() or not self.client:
+      return None
+
+    with self._quote_lock:
+      self._last_rest_quote_ts = time.monotonic()
+
+    try:
+      if hasattr(self.client, "depth"):
+        resp = self.client.depth(symbol=symbol, exchange=exchange)
+        if isinstance(resp, dict) and resp.get("status") == "success":
+          d = resp.get("data", {}) if isinstance(resp.get("data"), dict) else {}
+          bids = d.get("bids") or []
+          asks = d.get("asks") or []
+          bid_px = float(bids[0].get("price", 0) or 0) if bids and isinstance(bids[0], dict) else float(d.get("bid", 0) or 0)
+          ask_px = float(asks[0].get("price", 0) or 0) if asks and isinstance(asks[0], dict) else float(d.get("ask", 0) or 0)
+          ltp_px = float(d.get("ltp", 0) or 0)
+          if ltp_px <= 0:
+            cached = self._get_cached_quote(symbol, exchange, max_age_sec=30.0)
+            if cached:
+              ltp_px = float(cached.get("ltp", 0) or 0)
+          if ltp_px > 0 and bid_px > 0 and ask_px >= bid_px:
+            payload = dict(d)
+            payload["ltp"] = ltp_px
+            payload["bid"] = bid_px
+            payload["ask"] = ask_px
+            return self._cache_and_return_quote(symbol, exchange, payload)
+          return None
+        err = resp.get("message") if isinstance(resp, dict) else str(resp)
+        if self._is_429_error(err):
+          self._trigger_429_cooldown(60.0)
+        return None
+
+      if hasattr(self.client, "quotes"):
+        resp = self.client.quotes(symbol=symbol, exchange=exchange)
+        if isinstance(resp, dict) and resp.get("status") == "success":
+          d = resp.get("data", {}) if isinstance(resp.get("data"), dict) else {}
+          return self._cache_and_return_quote(symbol, exchange, d)
+        err = resp.get("message") if isinstance(resp, dict) else str(resp)
+        if self._is_429_error(err):
+          self._trigger_429_cooldown(60.0)
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+    return None
+
+  def is_analyze_or_paper_mode(self, strategy=None):
+    return self._is_analyze_or_paper_mode(strategy=strategy)
 
   def _is_analyze_or_paper_mode(self, strategy=None):
     """Returns True when OpenAlgo is in Analyze Mode or config paper-mode flags are active."""

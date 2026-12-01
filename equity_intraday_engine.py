@@ -267,6 +267,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
   cost_buffer_pts = 0.0
 
   consecutive_quote_failures = 0
+  feed_paused_logged = False
   last_bucket = current_candle_bucket()
   discard_first_partial_bucket = config.MODE != "SIMULATION"
   sim_ticks_in_bucket = 0
@@ -344,7 +345,17 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
 
       if quote_received:
         consecutive_quote_failures = 0
+        if feed_paused_logged:
+          print("\n[FEED RESUMED] Live equity quotes restored.")
+          feed_paused_logged = False
+      elif getattr(broker, "is_rate_limited", None) and broker.is_rate_limited():
+        if not feed_paused_logged:
+          print("\n[FEED PAUSED - 429 COOLDOWN] Waiting on passive WebSocket ticks (sleeping 5s)...")
+          feed_paused_logged = True
+        time.sleep(5.0)
+        continue
       else:
+        feed_paused_logged = False
         consecutive_quote_failures += 1
         if consecutive_quote_failures >= MAX_QUOTE_FAILURES:
           print(f"\n[CRITICAL FEED ALERT] {consecutive_quote_failures} consecutive quote failures!")
