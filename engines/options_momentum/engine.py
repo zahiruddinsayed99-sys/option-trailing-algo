@@ -1,6 +1,7 @@
 import csv
 import datetime
 import json
+import math
 import os
 import sys
 import time
@@ -237,6 +238,81 @@ def _execute_exit(
       new_daily_pnl,
   ])
   return True, new_daily_pnl, new_trades_today
+
+
+def resolve_latest_valid_ltp(broker, sym, exchange, cached_quote=None):
+  """Resolves a fresh, non-stale valid LTP (>0 and finite) immediately before order entry."""
+  q = None
+  try:
+    q = broker.get_quote(sym, exchange, advance_sim=False, for_order_entry=True)
+  except TypeError:
+    try:
+      q = broker.get_quote(sym, exchange)
+    except Exception:
+      q = None
+  except Exception:
+    q = None
+
+  candidate_q = q if isinstance(q, dict) else cached_quote
+  if not isinstance(candidate_q, dict) or candidate_q.get("stale_cache"):
+    return None
+
+  raw_ltp = candidate_q.get("ltp")
+  if isinstance(raw_ltp, bool) or raw_ltp is None:
+    return None
+  try:
+    ltp = float(raw_ltp)
+  except (TypeError, ValueError):
+    return None
+  if math.isnan(ltp) or math.isinf(ltp) or ltp <= 0.0:
+    return None
+  return ltp
+
+
+def validate_order_capital_band(latest_valid_ltp, qty, min_cap=4000.0, max_cap=5500.0):
+  """Validates `latest_valid_ltp * qty` against `[min_cap, max_cap]` right before order entry."""
+  if latest_valid_ltp is None or math.isnan(latest_valid_ltp) or math.isinf(latest_valid_ltp) or latest_valid_ltp <= 0.0:
+    return False, 0.0, "Invalid/missing LTP"
+  if qty is None or int(qty) <= 0:
+    return False, 0.0, f"Invalid qty ({qty})"
+
+  capital_required = round(float(latest_valid_ltp) * int(qty), 2)
+  if capital_required < float(min_cap) or capital_required > float(max_cap):
+    return (
+        False,
+        capital_required,
+        f"Capital ₹{capital_required:.2f} (LTP ₹{float(latest_valid_ltp):.2f} * Qty {int(qty)}) outside [₹{float(min_cap):.0f}, ₹{float(max_cap):.0f}]",
+    )
+  return True, capital_required, "OK"
+
+
+def execute_validated_entry(
+    broker,
+    sym,
+    exchange,
+    qty,
+    cached_quote=None,
+    min_cap=4000.0,
+    max_cap=5500.0,
+):
+  """
+  Final order-trigger execution guard: re-validates latest valid LTP and capital band
+  immediately before submitting the BUY entry order (skips without strike substitution if out of band).
+  """
+  latest_valid_ltp = resolve_latest_valid_ltp(broker, sym, exchange, cached_quote=cached_quote)
+  if latest_valid_ltp is None:
+    print(f"[CAPITAL BAND REJECT | {sym}] Missing or stale LTP at final order trigger — skipping entry.")
+    return None, None
+
+  ok_band, _, band_reason = validate_order_capital_band(
+      latest_valid_ltp, qty, min_cap=min_cap, max_cap=max_cap
+  )
+  if not ok_band:
+    print(f"[CAPITAL BAND REJECT | {sym}] {band_reason} — skipping entry (no strike substitution).")
+    return None, latest_valid_ltp
+
+  order_resp = broker.place_market_order(sym, exchange, "BUY", qty, ltp=latest_valid_ltp)
+  return order_resp, latest_valid_ltp
 
 
 def load_active_options_config(path=None):
@@ -742,7 +818,15 @@ def run_v3_engine(auto_mode=False):
                 cond_spread = True
 
           if cond_non_depth and cond_spread:
-            order_resp = broker.place_market_order(active_sym, exchange, "BUY", qty, ltp=ltp_now)
+            order_resp, _ = execute_validated_entry(
+                broker,
+                active_sym,
+                exchange,
+                qty,
+                cached_quote=q_now,
+                min_cap=min_cap,
+                max_cap=max_cap,
+            )
             if order_resp and order_resp.get("status") == "success":
               in_trade = True
               entry_price = (
