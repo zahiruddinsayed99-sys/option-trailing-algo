@@ -1,6 +1,6 @@
 # Daily Launch & Operations Cheatsheet (All 3 Engines)
 
-Unified daily runbook for `option-trailing-algo` on branch `feat/vwap-ema-confluence-auto` covering **OpenAlgo**, **Options Momentum (`engines/options_momentum/engine.py`)**, **Cash Equity Intraday (`engines/equity_intraday/engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
+Unified daily runbook for `option-trailing-algo` on branch `feat/eod-hardening-and-strategy-v2` covering **OpenAlgo**, **Options Momentum (`engines/options_momentum/engine.py`)**, **Cash Equity Intraday (`engines/equity_intraday/engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
 
 ---
 
@@ -8,9 +8,9 @@ Unified daily runbook for `option-trailing-algo` on branch `feat/vwap-ema-conflu
 
 | Engine | Script & `tmux` Window | Capital / Sizing | Key Session Windows (IST) | Daily Caps & Kill-Switches | Trade / Telemetry Log |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Options Momentum (V4.0)** | `engines/options_momentum/engine.py`<br>`algo_sess0:options` | `1` lot (`₹4,000–₹5,500/lot`; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`)<br>`SENSEX=20`, `NIFTY=65` (`MIN_DTE=2`) | **09:15–09:30** Observe & hydrate `3m`<br>**09:30–13:30** Entry (`VWAP` + `9/21 EMA` + `1.3x` Vol)<br>**15:15** MIS square-off | Max `3` trades/day<br>Max `25%` SL cap<br>`-₹1,200` daily max loss | `v3_paper_trades_log.csv` |
-| **2. Cash Equity Intraday (V1.0)** | `engines/equity_intraday/engine.py`<br>`algo_sess0:equity` *(auto-launched only if `\|avg_move\| > 0.30%`)* | `<= ₹25,000` MIS notional<br>`₹400` fixed risk/trade (`<= 0.8%` SL)<br>Top 3 Sensex-30 movers (`NSE`) | **09:15** Session VWAP hydrate<br>**10:15–11:00** Freeze Box<br>**11:00–13:30** Entry (`1.5x` Vol)<br>**15:10** MIS square-off | Max `2` trades/day<br>`1` open position max<br>`-₹800` daily kill-switch | `equity_paper_trades_log.csv` |
-| **3. Liquidity Sweep + VWAP** | `engines/liquidity_vwap/live_runner.py`<br>`algo_sess0:liq_vwap` *(controlled by `ENABLE_LIQUIDITY_VWAP_ENGINE`)* | Strictly `1` lot (`SENSEX=20`, `NIFTY=65`, `MIN_DTE=2` rotation)<br>`LIQUIDITY_VWAP_PAPER_MODE=True` default | **09:15–09:30** `OPENING_COOLDOWN`<br>**09:30–11:30** `PDH`/`PDL` sweeps<br>**09:30–13:30** 5-bar fractal marking<br>**13:30–14:45** Fresh Swing sweeps<br>**15:15** Hard square-off | Max `3` trades/day<br>`2` full SLs -> `DAILY_HALT`<br>`+1.5R` BE / `3.0R` target | `logs/liquidity_vwap_telemetry.jsonl` |
+| **1. Options Momentum (V4.0)** | `engines/options_momentum/engine.py`<br>`algo_sess0:options` | `1` lot (`₹4,000–₹5,500/lot` re-checked at order trigger; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`)<br>`SENSEX=20` (Dec 2026) / `25` (`>= 2027-01-01`), `NIFTY=65` (`MIN_DTE=2`) | **09:15–09:30** Observe & hydrate `3m`<br>**09:30–11:00** Entry (`Option VWAP` + `9/21 EMA` + `Close > Open` + `1.3x` Vol)<br>**11:00–13:30** Midday (`0.95x` Vol)<br>**15:15** MIS square-off | Max `3` trades/day<br>Max `25%` SL cap<br>`-₹1,200` daily max loss + pre-trade 1R headroom guard | `v3_paper_trades_log.csv` |
+| **2. Cash Equity Intraday (V1.0)** | `engines/equity_intraday/engine.py`<br>`algo_sess0:equity` *(auto-launched only if `\|avg_move\| > 0.30%`)* | `<= ₹25,000` MIS notional<br>`₹400` fixed risk/trade (`<= 0.8%` SL)<br>Top 3 Sensex-30 movers (`NSE`), filtered `<= 1.5x` 14-day ATR pre-`10:15` | **09:15** Session VWAP hydrate<br>**10:15–11:00** IST Freeze Box (locked at `11:00:00`)<br>**11:00–13:30** Bi-dir `LONG`/`SHORT` (`>= 1.2x` 20-bar Vol SMA)<br>**15:10** MIS square-off | Max `2` trades/day<br>`1` open position max<br>`-₹800` daily kill-switch<br>4-state dead-feed machine + verified exit | `equity_paper_trades_log.csv` |
+| **3. Liquidity Sweep + VWAP** | `engines/liquidity_vwap/live_runner.py`<br>`algo_sess0:liq_vwap` *(controlled by `ENABLE_LIQUIDITY_VWAP_ENGINE`)* | Strictly `1` lot, closest-to-ATM in `₹4,000–₹5,500/lot`<br>`SENSEX=20` (Dec 2026) / `25` (`>= 2027-01-01`), `NIFTY=65` (`MIN_DTE=2`)<br>`LIQUIDITY_VWAP_PAPER_MODE=True` default | **09:15–09:30** `OPENING_COOLDOWN`<br>**09:30–11:30** Pure spot `PDH`/`PDL` sweep + reclaim<br>**09:30–13:30** 5-bar fractal marking<br>**13:30–14:45** `FSH`/`FSL` sweeps (`5` bars; `6–7` bars if pen `>= 0.05%`) + strike `Close > Option VWAP`<br>**15:15** Hard square-off | Max `3` trades/day<br>`2` full SLs or `-₹1,200` daily loss cap -> `DAILY_HALT`<br>`+1.5R` BE / `3.0R` target | `logs/liquidity_vwap_telemetry.jsonl` |
 
 ---
 
@@ -81,12 +81,18 @@ python3 engines/liquidity_vwap/live_runner.py --index NIFTY --paper
 
 ---
 
-## 4. Built-In Rate-Limit & Execution Guardrails
+## 4. Built-In Rate-Limit, Feed-Health & Risk Guardrails
 
 - **Fyers REST Protection (`broker_adapter.py`):**
   - Primary live quotes read zero-REST from OpenAlgo WebSocket cache.
-  - On a WebSocket miss, `get_quote()` makes at most **1 REST `multiquotes` probe**; if that fails or returns `ltp <= 0`, it triggers a **global `60s` cooldown** (`_rate_limit_until`) during which all REST polling (`multiquotes`, `history`) pauses and engines fall back to passive WebSocket cache (plus `< 10s` stale cache for monitoring only—never for order entry).
-  - `live_runner.py` stays alive during feed pauses (`[FEED PAUSED - 429 COOLDOWN]`) with `5s` passive WebSocket checks (`fetch_ws_ltp`) until ticks resume.
+  - On a WebSocket miss or `> 30s` stale cache (when `allow_rest=True`), `get_quote()` makes at most **1 REST `multiquotes` probe**; if that fails or returns `ltp <= 0`, it triggers a **global `60s` cooldown** (`_rate_limit_until`) during which all REST polling (`multiquotes`, `history`) pauses and engines fall back to passive WebSocket cache (plus `< 10s` stale cache for monitoring only—never for order entry).
+- **WebSocket Feed Watchdog (`engines/liquidity_vwap/live_runner.py` & `engines/equity_intraday/engine.py`):**
+  - **Liquidity VWAP (`FeedHealthWatchdog`):** Tracks per-symbol last valid WS tick timestamp (`30s` stale threshold during `09:15–15:30` IST), logs `[FEED STALE]` with symbol & tick age, blocks stale cache values from updating bars/levels/entries, attempts controlled resubscription + REST fallback strictly honoring the `60s` global REST cooldown, and requires fresh WS tick confirmation before resuming.
+  - **Equity Intraday (`EquityFeedHealthMachine`):** Tracks per-symbol `FEED_LIVE` / `FEED_STALE` / `FEED_RECOVERING` / `FEED_DEAD` (exchange + local timestamps), rejects invalid/zero/stale ticks, blocks entries and SL/trailing calculations when non-live, and verifies both broker order status and flat net position before marking a `FAILSAFE_DEAD_FEED` exit closed.
+- **Pre-Order Risk & Calendar Guards (`options_momentum` + `config.py`):**
+  - **Capital Band Re-Check (`[₹4,000, ₹5,500]`):** Final entry path re-validates `latest_valid_ltp * qty` right before order submission and skips without strike substitution if out of band.
+  - **Daily Loss Headroom Guard:** Requires `Remaining Headroom >= Planned Full 1R Risk` (`(Entry - Initial SL) * Qty + charges/slippage`) accounting for open and pending-order risk before submitting an option entry.
+  - **Lot-Size Calendar Rollover:** `SENSEX = 20` through `2026-12-31`, auto-switching to `SENSEX = 25` for expiries `>= 2027-01-01` (`NIFTY = 65` unchanged).
 - **Analyze-Mode Order Routing (`broker_adapter.py`):**
   - When OpenAlgo is in Analyze Mode (`client.analyzerstatus()`) or paper flags are active, `place_market_order()` submits `price_type="LIMIT"` with a marketable buffer (`+0.2%` `BUY`, `-0.2%` `SELL`, rounded to `0.05` ticks) from validated live `ltp`, avoiding OpenAlgo's `MARKET` quote-fetch rejections. Live Mode preserves `price_type="MARKET"`.
 

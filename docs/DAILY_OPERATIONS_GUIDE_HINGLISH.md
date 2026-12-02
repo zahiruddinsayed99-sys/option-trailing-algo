@@ -4,7 +4,7 @@
 > monitoring, recovery aur end-of-day audit ka practical runbook.
 >
 > **Project:** `option-trailing-algo`\
-> **Branch:** `feat/vwap-ema-confluence-auto`\
+> **Branch:** `feat/eod-hardening-and-strategy-v2`\
 > **Timezone:** IST\
 > **Operating mode:** Paper / Analyze Mode unless explicitly validated
 > and authorized for live trading.
@@ -56,36 +56,42 @@ broker/gateway layer hai. Trading logic teen alag engines mein hai.
                                                                          session window safeguards      
                                                                          (IST)                          
   ----------- ----------------------- ---------------------------------- -------------- --------------- ---------------------------------------
-  Options     `algo_sess0:options`    1 lot; ₹4,000--₹5,500 per lot;     09:15--09:30   Max 3           `v3_paper_trades_log.csv`
-  Momentum                            expiry day par ₹1,500--₹2,500;     observe and    trades/day; max 
-  V4.0                                SENSEX lot 20, NIFTY lot 65;       hydrate 3m     25% SL cap;     
-                                      `MIN_DTE=2`                        data;          -₹1,200 daily   
-                                                                         09:30--13:30   max loss        
-                                                                         entries; 15:15                 
-                                                                         MIS square-off                 
+  Options     `algo_sess0:options`    1 lot; ₹4,000--₹5,500 per lot     09:15--09:30   Max 3           `v3_paper_trades_log.csv`
+  Momentum                            (re-checked at order trigger);     observe and    trades/day; max 
+  V4.0                                expiry day par ₹1,500--₹2,500;     hydrate 3m     25% SL cap;     
+                                      SENSEX 20 (Dec 26) / 25 (>=Jan27), data;          -₹1,200 daily   
+                                      NIFTY 65; `MIN_DTE=2`              09:30--11:00   cap + pre-trade 
+                                                                         (1.3x Vol) /   1R headroom     
+                                                                         11:00--13:30   guard           
+                                                                         (0.95x Vol)                    
+                                                                         + Close>Open;                  
+                                                                         15:15 squareoff                
 
   Cash Equity `algo_sess0:equity`     Up to ₹25,000 MIS notional; ₹400   09:15 VWAP     Max 2           `equity_paper_trades_log.csv`
   Intraday                            fixed risk/trade; SL up to 0.8%;   hydrate;       trades/day; max 
-  V1.0                                top 3 Sensex-30 movers (NSE)       10:15--11:00   1 open          
-                                                                         Freeze Box;    position; -₹800 
-                                                                         11:00--13:30   daily           
-                                                                         entries; 15:10 kill-switch     
-                                                                         MIS square-off                 
-
-  Liquidity   `algo_sess0:liq_vwap`   Strictly 1 lot; SENSEX 20, NIFTY   09:15--09:30   Max 3           `logs/liquidity_vwap_telemetry.jsonl`
-  Sweep +                             65; `MIN_DTE=2`; paper mode        opening        trades/day; 2   
-  VWAP                                default documented as              cooldown;      full SLs -\>    
-                                      `LIQUIDITY_VWAP_PAPER_MODE=True`   09:30--11:30   `DAILY_HALT`;   
-                                                                         PDH/PDL        +1.5R           
-                                                                         sweeps;        breakeven; 3R   
-                                                                         09:30--13:30   target          
-                                                                         5-bar fractal                  
-                                                                         marking;                       
-                                                                         13:30--14:45                   
-                                                                         fresh swing                    
-                                                                         sweeps; 15:15                  
-                                                                         hard                           
+  V1.0                                top 3 Sensex-30 movers (NSE,       10:15--11:00   1 open          
+                                      <= 1.5x ATR14 pre-10:15)           IST Freeze Box position; -₹800 
+                                                                         (locked 11:00); daily cap; 4-state
+                                                                         11:00--13:30   dead-feed       
+                                                                         bi-dir LONG/   verified exit   
+                                                                         SHORT (1.2x                    
+                                                                         20-bar Vol);                   
+                                                                         15:10 MIS                      
                                                                          square-off                     
+
+  Liquidity   `algo_sess0:liq_vwap`   Strictly 1 lot closest-to-ATM in   09:15--09:30   Max 3           `logs/liquidity_vwap_telemetry.jsonl`
+  Sweep +                             ₹4,000--₹5,500/lot; SENSEX 20/25,  opening        trades/day; 2   
+  VWAP                                NIFTY 65; `MIN_DTE=2`; paper mode  cooldown;      full SLs or     
+                                      default documented as              09:30--11:30   -₹1,200 daily   
+                                      `LIQUIDITY_VWAP_PAPER_MODE=True`   PDH/PDL;       cap -> `DAILY_HALT`;
+                                                                         09:30--13:30   +1.5R BE; 3R    
+                                                                         5-bar fractal  target; 30s WS  
+                                                                         marking;       watchdog        
+                                                                         13:30--14:45                   
+                                                                         FSH/FSL (5 or                  
+                                                                         6-7 bars >=0.05%)              
+                                                                         + Option VWAP;                 
+                                                                         15:15 squareoff                
   ---------------------------------------------------------------------------------------------------------------------------------------------
 
 **Engine selection:** - Sirf options strategy test karni hai:
@@ -543,9 +549,9 @@ ls -l logs/
 
 ### 8.11 Daily loss limit / kill-switch active
 
--   Options Momentum ka documented daily max loss: ₹1,200.
+-   Options Momentum ka documented daily max loss: ₹1,200 (plus pre-trade 1R headroom guard).
 -   Cash Equity ka documented daily max loss: ₹800.
--   Liquidity Sweep: 2 full SLs ke baad `DAILY_HALT`.
+-   Liquidity Sweep: 2 full SLs ya ₹1,200 daily loss cap ke baad `DAILY_HALT`.
 
 Kill-switch ko bypass, reset, ya disable karke same day trading resume
 na karein. Pehle logs aur positions audit karein. Strategy restart/reset
