@@ -46,7 +46,8 @@ CHASE_GUARD_LONG = 1.015     # Max 1.5% breakout extension above Base High
 CHASE_GUARD_SHORT = 0.985    # Max 1.5% breakdown extension below Base Low
 MAX_STRUCTURAL_STOP_PCT = 0.008  # Max 0.8% structural stop distance
 MAX_SPREAD_PCT = 0.10        # Max 0.10% bid-ask spread
-VOLUME_SURGE_MULTIPLIER = 1.5  # Min 1.5x rolling 10-candle volume surge
+VOLUME_SURGE_MULTIPLIER = 1.2  # Min 1.2x rolling 20-bar Vol SMA on 3m breakout close
+VOLUME_SMA_PERIOD = 20       # 20-bar volume SMA lookback
 MAX_QUOTE_FAILURES = 10      # Stale-feed circuit breaker threshold (~20-30s dead feed)
 
 
@@ -599,15 +600,39 @@ def current_candle_bucket(now_ist=None):
   return (now.hour * 3600 + now.minute * 60 + now.second) // CANDLE_SEC
 
 
-def check_volume_surge(candles, current_vol):
-  """Checks if current volume >= 1.5x rolling 10-candle average."""
+def check_volume_surge(candles, current_vol, multiplier=VOLUME_SURGE_MULTIPLIER, period=VOLUME_SMA_PERIOD):
+  """Checks if breakout candle volume >= 1.2x rolling 20-bar Volume SMA."""
   if not candles:
-    return True
-  prior = candles[-10:]
-  avg_vol = sum(c.get("volume", 0) for c in prior) / len(prior) if prior else 0.0
+    return False
+  prior = candles[-int(period):]
+  avg_vol = sum(float(c.get("volume", 0.0) or 0.0) for c in prior) / len(prior) if prior else 0.0
   if avg_vol <= 0:
-    return True
-  return current_vol >= (VOLUME_SURGE_MULTIPLIER * avg_vol)
+    return False
+  return float(current_vol) >= (float(multiplier) * avg_vol)
+
+
+def evaluate_breakout_signal(
+    c_close: float,
+    base_high: float,
+    base_low: float,
+    session_vwap: float,
+    c_volume: float,
+    prior_candles: list,
+    chase_long: float = CHASE_GUARD_LONG,
+    chase_short: float = CHASE_GUARD_SHORT,
+    vol_mult: float = VOLUME_SURGE_MULTIPLIER,
+    vol_period: int = VOLUME_SMA_PERIOD,
+):
+  """Evaluates bi-directional 3m breakout close: LONG (> Base High & > VWAP) or SHORT (< Base Low & < VWAP)."""
+  if base_high is None or base_low is None or session_vwap <= 0:
+    return None
+  if not check_volume_surge(prior_candles, c_volume, multiplier=vol_mult, period=vol_period):
+    return None
+  if c_close > base_high and c_close > session_vwap and c_close <= (base_high * chase_long):
+    return "LONG"
+  if c_close < base_low and c_close < session_vwap and c_close >= (base_low * chase_short):
+    return "SHORT"
+  return None
 
 
 def hydrate_symbol_history(broker, sym, exchange, now_ist=None, freeze_box=None, simulation_mode=False):
@@ -746,6 +771,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
   # Position & Execution tracking variables
   in_trade = False
   active_sym = None
+  active_direction = direction
   entry_price = 0.0
   stop_loss = 0.0
   initial_sl = 0.0
@@ -783,13 +809,13 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
 
       # 5. EOD MIS Square-Off check
       if in_trade and now_t >= eod_exit_time:
-        print(f"\n[EOD MIS SQUARE-OFF] {eod_exit_time.strftime('%H:%M')} IST cutoff reached. Closing active {direction} position...")
-        exit_action = "SELL" if direction == "LONG" else "BUY"
+        print(f"\n[EOD MIS SQUARE-OFF] {eod_exit_time.strftime('%H:%M')} IST cutoff reached. Closing active {active_direction} position...")
+        exit_action = "SELL" if active_direction == "LONG" else "BUY"
         exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
         if exit_resp and exit_resp.get("status") == "success":
           last_ltp = state[active_sym]["last_quote"]["ltp"] if state[active_sym]["last_quote"] else entry_price
           exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else last_ltp
-          if direction == "LONG":
+          if active_direction == "LONG":
             gross = round((exit_px - entry_price) * qty, 2)
           else:
             gross = round((entry_price - exit_px) * qty, 2)
@@ -797,7 +823,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
           daily_pnl = round(daily_pnl + net, 2)
           trades_today += 1
           ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-          log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, highest_stage, "EOD_SQUAREOFF", gross, net, daily_pnl])
+          log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, highest_stage, "EOD_SQUAREOFF", gross, net, daily_pnl])
           print(f"[EXIT EXECUTED] EOD MIS Square-off: {active_sym} @ ₹{exit_px:.2f} | Net P&L: ₹{net:.2f}")
           in_trade = False
           active_sym = None
@@ -836,13 +862,13 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             lowest_price = min(lowest_price, ltp)
             dist_sl = abs(ltp - stop_loss)
             print(
-                f"  [{direction} {active_sym}] LTP: ₹{ltp:.2f} | SL: ₹{stop_loss:.2f} (Dist: ₹{dist_sl:.2f}) | Stage: {stage} | Trailing Peak: ₹{highest_price:.2f}   ",
+                f"  [{active_direction} {active_sym}] LTP: ₹{ltp:.2f} | SL: ₹{stop_loss:.2f} (Dist: ₹{dist_sl:.2f}) | Stage: {stage} | Trailing Peak: ₹{highest_price:.2f}   ",
                 end="\r",
                 flush=True,
             )
           elif not in_trade:
             print(
-                f"  [HUNTING {direction}] {sym} LTP: ₹{ltp:.2f} | VWAP: ₹{st['session_vwap']:.2f} | Base High: ₹{st['base_high'] or 0:.2f} | Base Low: ₹{st['base_low'] or 0:.2f}   ",
+                f"  [HUNTING BI-DIR ({direction})] {sym} LTP: ₹{ltp:.2f} | VWAP: ₹{st['session_vwap']:.2f} | Base High: ₹{st['base_high'] or 0:.2f} | Base Low: ₹{st['base_low'] or 0:.2f}   ",
                 end="\r",
                 flush=True,
             )
@@ -865,7 +891,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
         if (now_m - last_failsafe_exit_mono) >= FEED_RECOVERY_COOLDOWN_SEC:
           last_failsafe_exit_mono = now_m
           print(f"\n[FAIL-SAFE EXIT] Persistent FEED_DEAD on {active_sym}. Placing protective MARKET exit...")
-          exit_action = "SELL" if direction == "LONG" else "BUY"
+          exit_action = "SELL" if active_direction == "LONG" else "BUY"
           exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
           ok_verified, verify_msg = _verify_protective_exit(
               broker, active_sym, exchange, exit_resp, strategy="V1_Equity_Intraday_Engine"
@@ -873,7 +899,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
           if ok_verified:
             last_ltp = state[active_sym]["last_quote"]["ltp"] if state[active_sym]["last_quote"] else entry_price
             exit_px = exit_resp["fill_price"] if exit_resp.get("fill_price", 0) > 0 else last_ltp
-            if direction == "LONG":
+            if active_direction == "LONG":
               gross = round((exit_px - entry_price) * qty, 2)
             else:
               gross = round((entry_price - exit_px) * qty, 2)
@@ -881,7 +907,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             daily_pnl = round(daily_pnl + net, 2)
             trades_today += 1
             ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-            log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, highest_stage, "FAILSAFE_DEAD_FEED", gross, net, daily_pnl])
+            log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, highest_stage, "FAILSAFE_DEAD_FEED", gross, net, daily_pnl])
             print(f"[EXIT VERIFIED] Dead-feed protective exit confirmed ({verify_msg}): {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
             in_trade = False
             active_sym = None
@@ -895,7 +921,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
         exit_triggered = False
         exit_reason = None
 
-        if direction == "LONG":
+        if active_direction == "LONG":
           # Stage 1: Breakeven Lock at +1.5R
           if curr_ltp >= stage1_trigger and stage == "ENTRY":
             stage = "STAGE_1"
@@ -926,7 +952,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             else:
               exit_reason = "STOP_LOSS"
 
-        elif direction == "SHORT":
+        elif active_direction == "SHORT":
           # Stage 1: Breakeven Lock at +1.5R (Price drops)
           if curr_ltp <= stage1_trigger and stage == "ENTRY":
             stage = "STAGE_1"
@@ -958,12 +984,12 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
               exit_reason = "STOP_LOSS"
 
         if exit_triggered:
-          exit_action = "SELL" if direction == "LONG" else "BUY"
+          exit_action = "SELL" if active_direction == "LONG" else "BUY"
           print(f"\n[TRIGGER: {exit_reason}] Executing {exit_action} {qty} {active_sym} @ Market (LTP: ₹{curr_ltp:.2f})...")
           exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
           if exit_resp and exit_resp.get("status") == "success":
             exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else curr_ltp
-            if direction == "LONG":
+            if active_direction == "LONG":
               gross = round((exit_px - entry_price) * qty, 2)
             else:
               gross = round((entry_price - exit_px) * qty, 2)
@@ -971,7 +997,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             daily_pnl = round(daily_pnl + net, 2)
             trades_today += 1
             ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-            log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, highest_stage, exit_reason, gross, net, daily_pnl])
+            log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, highest_stage, exit_reason, gross, net, daily_pnl])
             print(f"[EXIT CONFIRMED] {active_sym} exited @ ₹{exit_px:.2f} | Gross: ₹{gross:.2f} | Net: ₹{net:.2f} | Daily: ₹{daily_pnl:.2f}")
             in_trade = False
             active_sym = None
@@ -1070,7 +1096,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             closes = [c["close"] for c in st["candles"]]
             ema9 = compute_ema(closes, period=9)
 
-            if direction == "LONG":
+            if active_direction == "LONG":
               if len(st["candles"]) >= 2:
                 swing_low = min(st["candles"][-1]["low"], st["candles"][-2]["low"])
                 if swing_low > stop_loss:
@@ -1087,7 +1113,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                   daily_pnl = round(daily_pnl + net, 2)
                   trades_today += 1
                   ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-                  log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, "STAGE_2", "9EMA_BREAK", gross, net, daily_pnl])
+                  log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, "STAGE_2", "9EMA_BREAK", gross, net, daily_pnl])
                   print(f"[EXIT CONFIRMED] 9 EMA break exit: {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
                   in_trade = False
                   active_sym = None
@@ -1095,7 +1121,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                     break
                   continue
 
-            elif direction == "SHORT":
+            elif active_direction == "SHORT":
               if len(st["candles"]) >= 2:
                 swing_high = max(st["candles"][-1]["high"], st["candles"][-2]["high"])
                 if swing_high < stop_loss:
@@ -1112,7 +1138,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                   daily_pnl = round(daily_pnl + net, 2)
                   trades_today += 1
                   ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-                  log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, "STAGE_2", "9EMA_BREAK", gross, net, daily_pnl])
+                  log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, "STAGE_2", "9EMA_BREAK", gross, net, daily_pnl])
                   print(f"[EXIT CONFIRMED] 9 EMA break exit: {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
                   in_trade = False
                   active_sym = None
@@ -1120,7 +1146,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                     break
                   continue
 
-          # Hunting Window Entry Signals (configurable via EQUITY_WINDOW_START - EQUITY_WINDOW_END)
+          # Hunting Window Entry Signals: bi-directional LONG/SHORT evaluation after 11:00 IST
           if (
               not in_trade
               and window_start <= now_t < window_end
@@ -1137,99 +1163,76 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             if spread_pct > MAX_SPREAD_PCT:
               continue
 
-            vol_surge = check_volume_surge(st["candles"][:-1], c_volume)
+            signal_dir = evaluate_breakout_signal(
+                c_close=c_close,
+                base_high=st["base_high"],
+                base_low=st["base_low"],
+                session_vwap=st["session_vwap"],
+                c_volume=c_volume,
+                prior_candles=st["candles"][:-1],
+            )
+            if signal_dir in ("LONG", "SHORT"):
+              is_long = signal_dir == "LONG"
+              boundary_label = "Base High" if is_long else "Base Low"
+              boundary_px = st["base_high"] if is_long else st["base_low"]
+              action_word = "Breakout above" if is_long else "Breakdown below"
+              print(f"\n[{signal_dir} SIGNAL DETECTED | {sym}] {action_word} {boundary_label} ₹{boundary_px:.2f} & VWAP ₹{st['session_vwap']:.2f}")
+              print(f"  Close: ₹{c_close:.2f} | Vol >= 1.2x SMA20 (Candle Vol: {int(c_volume)}) | Spread: {spread_pct:.4f}%")
 
-            # LONG Entry Evaluation
-            if direction == "LONG":
-              if (
-                  c_close > st["base_high"]
-                  and c_close > st["session_vwap"]
-                  and c_close <= (st["base_high"] * CHASE_GUARD_LONG)
-                  and vol_surge
-              ):
-                print(f"\n[LONG SIGNAL DETECTED | {sym}] Breakout above Base High ₹{st['base_high']:.2f} & VWAP ₹{st['session_vwap']:.2f}")
-                print(f"  Close: ₹{c_close:.2f} | Vol Surge: {vol_surge} (Candle Vol: {int(c_volume)}) | Spread: {spread_pct:.4f}%")
-
-                entry_action = "BUY"
+              entry_action = "BUY" if is_long else "SELL"
+              if is_long:
                 pre_sl = max(st["base_low"], c_close * (1.0 - MAX_STRUCTURAL_STOP_PCT))
                 pre_risk_share = max(0.50, c_close - pre_sl)
-                raw_q = int(max_risk_trade // pre_risk_share)
-                notional_q = int(max_notional // c_close)
-                trade_qty = max(1, min(raw_q, notional_q))
+              else:
+                pre_sl = min(st["base_high"], c_close * (1.0 + MAX_STRUCTURAL_STOP_PCT))
+                pre_risk_share = max(0.50, pre_sl - c_close)
 
-                print(f"  Sizing: Qty={trade_qty} | Notional=₹{trade_qty * c_close:.2f} | Planned Risk=₹{trade_qty * pre_risk_share:.2f}")
-                order_resp = broker.place_market_order(sym, exchange, entry_action, trade_qty, strategy="V1_Equity_Intraday_Engine")
+              raw_q = int(max_risk_trade // pre_risk_share)
+              notional_q = int(max_notional // c_close)
+              trade_qty = max(1, min(raw_q, notional_q))
 
-                if order_resp and order_resp.get("status") == "success":
-                  in_trade = True
-                  active_sym = sym
-                  qty = trade_qty
-                  entry_price = order_resp["fill_price"] if order_resp["fill_price"] > 0 else c_close
+              print(f"  Sizing: Qty={trade_qty} | Notional=₹{trade_qty * c_close:.2f} | Planned Risk=₹{trade_qty * pre_risk_share:.2f}")
+              order_resp = broker.place_market_order(sym, exchange, entry_action, trade_qty, strategy="V1_Equity_Intraday_Engine")
+
+              if order_resp and order_resp.get("status") == "success":
+                in_trade = True
+                active_sym = sym
+                active_direction = signal_dir
+                qty = trade_qty
+                entry_price = order_resp["fill_price"] if order_resp["fill_price"] > 0 else c_close
+                if is_long:
                   initial_sl = max(st["base_low"], entry_price * (1.0 - MAX_STRUCTURAL_STOP_PCT))
-                  stop_loss = initial_sl
-                  risk_per_share = max(0.50, entry_price - stop_loss)
-                  stage = "ENTRY"
-                  highest_stage = "ENTRY"
+                  risk_per_share = max(0.50, entry_price - initial_sl)
                   highest_price = entry_price
                   stage1_trigger = round(entry_price + (1.5 * risk_per_share), 2)
                   stage2_trigger = round(entry_price + (2.5 * risk_per_share), 2)
                   hard_target = round(entry_price + (4.0 * risk_per_share), 2)
-                  cost_buffer_pts = round((charges_per_trade / qty) + 0.05, 2)
-
-                  print(f"[ENTRY CONFIRMED] LONG {qty} {sym} @ ₹{entry_price:.2f}")
-                  print(f"  SL: ₹{stop_loss:.2f} (Risk: ₹{risk_per_share:.2f}/sh) | Stage 1 (+1.5R): ₹{stage1_trigger:.2f} | Stage 2 (+2.5R): ₹{stage2_trigger:.2f} | 4R Target: ₹{hard_target:.2f}")
-                  break
-
-            # SHORT Entry Evaluation
-            elif direction == "SHORT":
-              if (
-                  c_close < st["base_low"]
-                  and c_close < st["session_vwap"]
-                  and c_close >= (st["base_low"] * CHASE_GUARD_SHORT)
-                  and vol_surge
-              ):
-                print(f"\n[SHORT SIGNAL DETECTED | {sym}] Breakdown below Base Low ₹{st['base_low']:.2f} & VWAP ₹{st['session_vwap']:.2f}")
-                print(f"  Close: ₹{c_close:.2f} | Vol Surge: {vol_surge} (Candle Vol: {int(c_volume)}) | Spread: {spread_pct:.4f}%")
-
-                entry_action = "SELL"
-                pre_sl = min(st["base_high"], c_close * (1.0 + MAX_STRUCTURAL_STOP_PCT))
-                pre_risk_share = max(0.50, pre_sl - c_close)
-                raw_q = int(max_risk_trade // pre_risk_share)
-                notional_q = int(max_notional // c_close)
-                trade_qty = max(1, min(raw_q, notional_q))
-
-                print(f"  Sizing: Qty={trade_qty} | Notional=₹{trade_qty * c_close:.2f} | Planned Risk=₹{trade_qty * pre_risk_share:.2f}")
-                order_resp = broker.place_market_order(sym, exchange, entry_action, trade_qty, strategy="V1_Equity_Intraday_Engine")
-
-                if order_resp and order_resp.get("status") == "success":
-                  in_trade = True
-                  active_sym = sym
-                  qty = trade_qty
-                  entry_price = order_resp["fill_price"] if order_resp["fill_price"] > 0 else c_close
+                else:
                   initial_sl = min(st["base_high"], entry_price * (1.0 + MAX_STRUCTURAL_STOP_PCT))
-                  stop_loss = initial_sl
-                  risk_per_share = max(0.50, stop_loss - entry_price)
-                  stage = "ENTRY"
-                  highest_stage = "ENTRY"
+                  risk_per_share = max(0.50, initial_sl - entry_price)
                   lowest_price = entry_price
                   stage1_trigger = round(entry_price - (1.5 * risk_per_share), 2)
                   stage2_trigger = round(entry_price - (2.5 * risk_per_share), 2)
                   hard_target = round(entry_price - (4.0 * risk_per_share), 2)
-                  cost_buffer_pts = round((charges_per_trade / qty) + 0.05, 2)
 
-                  print(f"[ENTRY CONFIRMED] SHORT {qty} {sym} @ ₹{entry_price:.2f}")
-                  print(f"  SL: ₹{stop_loss:.2f} (Risk: ₹{risk_per_share:.2f}/sh) | Stage 1 (+1.5R): ₹{stage1_trigger:.2f} | Stage 2 (+2.5R): ₹{stage2_trigger:.2f} | 4R Target: ₹{hard_target:.2f}")
-                  break
+                stop_loss = initial_sl
+                stage = "ENTRY"
+                highest_stage = "ENTRY"
+                cost_buffer_pts = round((charges_per_trade / qty) + 0.05, 2)
+
+                print(f"[ENTRY CONFIRMED] {active_direction} {qty} {sym} @ ₹{entry_price:.2f}")
+                print(f"  SL: ₹{stop_loss:.2f} (Risk: ₹{risk_per_share:.2f}/sh) | Stage 1 (+1.5R): ₹{stage1_trigger:.2f} | Stage 2 (+2.5R): ₹{stage2_trigger:.2f} | 4R Target: ₹{hard_target:.2f}")
+                break
 
       time.sleep(0.05 if config.MODE == "SIMULATION" else 1.5)
 
   except KeyboardInterrupt:
     print("\n[USER INTERRUPT] Stopping Equity Engine safely...")
     if in_trade and not headless:
-      print(f"[CRITICAL WARNING] Active position open in {active_sym} ({direction} {qty} shares).")
+      print(f"[CRITICAL WARNING] Active position open in {active_sym} ({active_direction} {qty} shares).")
       ans = input("Square-off active position now at Market? [y/N]: ").strip().lower()
       if ans == "y":
-        exit_action = "SELL" if direction == "LONG" else "BUY"
+        exit_action = "SELL" if active_direction == "LONG" else "BUY"
         broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
         print("[EMERGENCY EXIT] Sent square-off order to broker.")
   finally:
