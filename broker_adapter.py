@@ -17,6 +17,8 @@ class BrokerAdapter:
     self._quote_lock = threading.Lock()
     self._quote_cache = {}
     self._ws_quotes = {}
+    self._ws_last_valid_ts = {}
+    self._last_resub_ts = {}
     self._last_rest_quote_ts = 0.0
     self._rate_limit_until = 0.0
     self._analyze_mode_cache = None
@@ -381,12 +383,15 @@ class BrokerAdapter:
       with self._quote_lock:
         if not hasattr(self, "_ws_quotes"):
           self._ws_quotes = {}
+        if not hasattr(self, "_ws_last_valid_ts"):
+          self._ws_last_valid_ts = {}
         prev = self._ws_quotes.get(symbol)
         if prev and prev[1] == sig:
           tick_ts = prev[0]
         else:
           tick_ts = now_m
         self._ws_quotes[symbol] = (tick_ts, sig, dict(parsed))
+        self._ws_last_valid_ts[(symbol, exchange)] = tick_ts
         self._quote_cache[(symbol, exchange)] = (tick_ts, dict(parsed))
 
       if (now_m - tick_ts) <= max_age_sec:
@@ -394,6 +399,48 @@ class BrokerAdapter:
       return None
     except Exception:
       return None
+
+  def get_ws_last_tick_ts(self, symbol, exchange):
+    """Returns monotonic timestamp of the last valid WS tick for (symbol, exchange), or None."""
+    with self._quote_lock:
+      ts = getattr(self, "_ws_last_valid_ts", {}).get((symbol, exchange))
+      if ts is not None:
+        return ts
+      entry = getattr(self, "_ws_quotes", {}).get(symbol)
+      return entry[0] if entry else None
+
+  def get_ws_tick_age(self, symbol, exchange, now_mono=None):
+    """Returns age in seconds since the last valid WS tick for (symbol, exchange), or None."""
+    ts = self.get_ws_last_tick_ts(symbol, exchange)
+    if ts is None:
+      return None
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    return max(0.0, now_m - ts)
+
+  def resubscribe_quote(self, symbol, exchange, cooldown_sec=30.0):
+    """Controlled per-symbol WS resubscription with cooldown to avoid subscribe storms."""
+    if not self.ws_connected or not self.client:
+      return False
+    now_m = time.monotonic()
+    with self._sub_lock:
+      last_ts = getattr(self, "_last_resub_ts", {}).get((symbol, exchange), 0.0)
+      if (now_m - last_ts) < float(cooldown_sec):
+        return False
+      if not hasattr(self, "_last_resub_ts"):
+        self._last_resub_ts = {}
+      self._last_resub_ts[(symbol, exchange)] = now_m
+      try:
+        if hasattr(self.client, "unsubscribe_quote"):
+          self.client.unsubscribe_quote([{"symbol": symbol, "exchange": exchange}])
+      except Exception:
+        pass
+      self.subscribed.discard((symbol, exchange))
+      try:
+        self.client.subscribe_quote([{"symbol": symbol, "exchange": exchange}])
+        self.subscribed.add((symbol, exchange))
+        return True
+      except Exception:
+        return False
 
   def _get_cached_ws_quote(self, symbol, max_age_sec=30.0):
     """Returns latest cached WebSocket quote if <= max_age_sec old."""
@@ -546,14 +593,14 @@ class BrokerAdapter:
       if parsed_ws:
         return parsed_ws
 
-      # If this symbol has already received at least one WS tick, never fall through to REST
-      # or trigger a false 60s REST cooldown just because ticks are quiet for a few seconds.
+      # If WS ticks exist for this symbol, serve <=30s stale cache only for non-order monitoring;
+      # once >30s stale (or for_order_entry=True), fall through to REST ONLY when allow_rest=True and not rate-limited.
       if symbol in getattr(self, "_ws_quotes", {}):
-        if not for_order_entry:
-          cached_ws = self._get_cached_ws_quote(symbol, max_age_sec=30.0)
-          if cached_ws:
-            return cached_ws
-        return None
+        cached_ws = None if for_order_entry else self._get_cached_ws_quote(symbol, max_age_sec=30.0)
+        if cached_ws:
+          return cached_ws
+        if not allow_rest or self.is_rate_limited():
+          return None
 
       if not allow_rest:
         if not for_order_entry:

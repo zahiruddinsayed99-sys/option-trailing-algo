@@ -16,8 +16,194 @@ from engines.liquidity_vwap.models import Candle, EngineConfig, EngineState
 
 MAX_QUOTE_FAILURES = 10
 FEED_PAUSE_POLL_SEC = 5.0
+FEED_STALE_THRESHOLD_SEC = 30.0
+FEED_RESUBSCRIBE_COOLDOWN_SEC = 30.0
+FEED_REST_COOLDOWN_SEC = 60.0
 PDH_PDL_CACHE_PATH = os.path.join(REPO_ROOT, "logs", "pdh_pdl_cache.json")
 HISTORY_RETRY_DELAYS = (3.0, 6.0, 12.0)
+
+
+class FeedHealthWatchdog:
+    """
+    Per-symbol WebSocket feed health watchdog for Liquidity VWAP runner.
+    - Tracks last valid tick timestamp (30s stale threshold during active market hours)
+    - Logs [FEED STALE] with symbol and tick age
+    - Blocks stale cache values from updating bars, levels, or entry decisions
+    - Performs controlled WS resubscription and REST fallback strictly honoring 60s global REST cooldown
+    - Requires fresh WebSocket tick confirmation before resuming normal processing
+    """
+
+    def __init__(
+        self,
+        stale_threshold_sec: float = FEED_STALE_THRESHOLD_SEC,
+        resubscribe_cooldown_sec: float = FEED_RESUBSCRIBE_COOLDOWN_SEC,
+        rest_cooldown_sec: float = FEED_REST_COOLDOWN_SEC,
+    ):
+        self.stale_threshold_sec = float(stale_threshold_sec)
+        self.resubscribe_cooldown_sec = float(resubscribe_cooldown_sec)
+        self.rest_cooldown_sec = float(rest_cooldown_sec)
+        self._symbols: Dict[Tuple[str, str], Dict] = {}
+
+    def _ensure(self, symbol: str, exchange: str) -> Dict:
+        key = (symbol, exchange)
+        if key not in self._symbols:
+            self._symbols[key] = {
+                "last_valid_tick_ts": None,
+                "last_ws_tick_ts": None,
+                "stale": False,
+                "stale_since": None,
+                "last_stale_log_ts": 0.0,
+                "last_rest_fallback_ts": 0.0,
+                "resub_attempts": 0,
+                "rest_fallback_attempts": 0,
+            }
+        return self._symbols[key]
+
+    def mark_initialized(self, symbol: str, exchange: str, now_mono: Optional[float] = None) -> None:
+        rec = self._ensure(symbol, exchange)
+        now_m = pytime.monotonic() if now_mono is None else float(now_mono)
+        if rec["last_valid_tick_ts"] is None:
+            rec["last_valid_tick_ts"] = now_m
+
+    def get_record(self, symbol: str, exchange: str) -> Dict:
+        return dict(self._ensure(symbol, exchange))
+
+    @staticmethod
+    def is_active_market_hours(now_dt: datetime) -> bool:
+        t = now_dt.time()
+        return dt_time(9, 15) <= t < dt_time(15, 30)
+
+    def poll_fresh_ltp(
+        self,
+        symbol: str,
+        exchange: str,
+        bridge: SharedBrokerBridge,
+        now_dt: datetime,
+        now_mono: Optional[float] = None,
+        fallback_sim_ltp: Optional[float] = None,
+    ) -> Tuple[Optional[float], bool]:
+        """Returns (ltp, is_fresh_valid). Blocks stale cache and enforces 60s REST cooldown."""
+        now_m = pytime.monotonic() if now_mono is None else float(now_mono)
+        rec = self._ensure(symbol, exchange)
+
+        if (
+            bridge.offline_sim
+            or root_config.MODE.upper() == "SIMULATION"
+            or (bridge.root_broker is not None and bridge.root_broker.mode == "SIMULATION")
+        ):
+            ltp = bridge.fetch_live_ltp(
+                symbol, exchange, fallback_sim_ltp=fallback_sim_ltp, for_order_entry=True
+            )
+            rec["last_valid_tick_ts"] = now_m
+            rec["stale"] = False
+            rec["stale_since"] = None
+            return ltp, True
+
+        rb = bridge.root_broker
+        ws_connected = bool(rb is not None and getattr(rb, "ws_connected", False))
+
+        if ws_connected:
+            ws_ltp = bridge.fetch_ws_ltp(symbol, exchange)
+            ws_tick_ts = (
+                rb.get_ws_last_tick_ts(symbol, exchange)
+                if hasattr(rb, "get_ws_last_tick_ts")
+                else None
+            )
+
+            if ws_ltp is not None and ws_ltp > 0.0:
+                confirmed_fresh = (
+                    not rec["stale"]
+                    or ws_tick_ts is None
+                    or rec["stale_since"] is None
+                    or ws_tick_ts > rec["stale_since"]
+                )
+                if confirmed_fresh:
+                    was_stale = rec["stale"]
+                    rec["stale"] = False
+                    rec["stale_since"] = None
+                    rec["last_valid_tick_ts"] = now_m
+                    rec["last_ws_tick_ts"] = ws_tick_ts or now_m
+                    if was_stale:
+                        print(f"\n[FEED RESUMED] Fresh WebSocket ticks confirmed for {exchange}:{symbol} @ {ws_ltp:.2f}.")
+                    return float(ws_ltp), True
+
+            # Stale or missing WS tick: measure age and block stale cache from reaching engine
+            tick_age = (
+                rb.get_ws_tick_age(symbol, exchange, now_mono=now_m)
+                if hasattr(rb, "get_ws_tick_age")
+                else None
+            )
+            if tick_age is None and rec["last_valid_tick_ts"] is not None:
+                tick_age = max(0.0, now_m - rec["last_valid_tick_ts"])
+
+            if (
+                self.is_active_market_hours(now_dt)
+                and tick_age is not None
+                and tick_age >= self.stale_threshold_sec
+            ):
+                if not rec["stale"]:
+                    rec["stale"] = True
+                    rec["stale_since"] = now_m
+
+                if (now_m - rec["last_stale_log_ts"]) >= 15.0:
+                    rec["last_stale_log_ts"] = now_m
+                    print(
+                        f"\n[FEED STALE] {exchange}:{symbol} tick_age={tick_age:.1f}s "
+                        f"(>= {self.stale_threshold_sec:.0f}s) — blocking stale updates; attempting controlled recovery."
+                    )
+
+                if hasattr(rb, "resubscribe_quote"):
+                    if rb.resubscribe_quote(symbol, exchange, cooldown_sec=self.resubscribe_cooldown_sec):
+                        rec["resub_attempts"] += 1
+
+                # Controlled REST fallback strictly honoring 60s global REST cooldown (never a 15s bypass)
+                if (
+                    not bridge.is_rate_limited()
+                    and (now_m - rec["last_rest_fallback_ts"]) >= self.rest_cooldown_sec
+                ):
+                    rec["last_rest_fallback_ts"] = now_m
+                    rec["rest_fallback_attempts"] += 1
+                    try:
+                        rb.get_quote(
+                            symbol,
+                            exchange,
+                            advance_sim=False,
+                            allow_rest=True,
+                            for_order_entry=True,
+                        )
+                    except Exception:
+                        pass
+
+            return None, False
+
+        # Non-WS REST fallback path (still strictly respects 60s cooldown & blocks stale_cache)
+        if bridge.is_rate_limited():
+            if rec["last_valid_tick_ts"] is not None and self.is_active_market_hours(now_dt):
+                age = max(0.0, now_m - rec["last_valid_tick_ts"])
+                if age >= self.stale_threshold_sec and (now_m - rec["last_stale_log_ts"]) >= 15.0:
+                    rec["stale"] = True
+                    rec["last_stale_log_ts"] = now_m
+                    print(f"\n[FEED STALE] {exchange}:{symbol} tick_age={age:.1f}s (60s REST cooldown active).")
+            return None, False
+
+        try:
+            q = rb.get_quote(symbol, exchange, advance_sim=False, allow_rest=True, for_order_entry=True) if rb else None
+        except Exception:
+            q = None
+        if isinstance(q, dict) and not q.get("stale_cache") and float(q.get("ltp", 0.0) or 0.0) > 0.0:
+            rec["last_valid_tick_ts"] = now_m
+            rec["stale"] = False
+            rec["stale_since"] = None
+            return float(q["ltp"]), True
+
+        if rec["last_valid_tick_ts"] is not None and self.is_active_market_hours(now_dt):
+            age = max(0.0, now_m - rec["last_valid_tick_ts"])
+            if age >= self.stale_threshold_sec:
+                rec["stale"] = True
+                if (now_m - rec["last_stale_log_ts"]) >= 15.0:
+                    rec["last_stale_log_ts"] = now_m
+                    print(f"\n[FEED STALE] {exchange}:{symbol} tick_age={age:.1f}s.")
+        return None, False
 
 
 def _parse_candle_ts(ts_str: str) -> Optional[datetime]:
@@ -102,6 +288,40 @@ def _save_pdh_pdl_cache(
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp_path, cache_path)
+
+
+def _recover_daily_stats_from_telemetry(
+    today: date, telemetry_path: str
+) -> Tuple[float, int, int]:
+    """Recovers today's realized P&L, full SL count, and trade count from telemetry JSONL."""
+    if not os.path.isfile(telemetry_path):
+        return 0.0, 0, 0
+    today_str = today.strftime("%Y-%m-%d")
+    daily_pnl = 0.0
+    full_sls = 0
+    trade_count = 0
+    try:
+        with open(telemetry_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if (
+                    str(rec.get("ts", "")).startswith(today_str)
+                    and rec.get("mode") != "FORWARD_TEST"
+                    and rec.get("event") == "POSITION_CLOSED"
+                ):
+                    trade_count += 1
+                    daily_pnl += float(rec.get("pnl", 0.0) or 0.0)
+                    if rec.get("reason") == "FULL_STOP_LOSS":
+                        full_sls += 1
+    except Exception:
+        pass
+    return round(daily_pnl, 2), full_sls, trade_count
 
 
 def _load_pdh_pdl_from_telemetry(
@@ -362,6 +582,16 @@ def run_live(
         )
 
         engine = LiquidityVWAPEngine(cfg=cfg, broker=bridge, index_name=idx, expiry_str=expiry_str)
+        rec_pnl, rec_sls, rec_trades = _recover_daily_stats_from_telemetry(today, cfg.telemetry_log_path)
+        engine.daily_realized_pnl = rec_pnl
+        engine.daily_full_sls = rec_sls
+        engine.trade_counter = rec_trades
+        if rec_pnl <= cfg.daily_max_loss or rec_sls >= cfg.max_daily_full_sls:
+            print(
+                f"[DAILY CAP REACHED] Recovered today P&L ₹{rec_pnl:.2f} (cap ₹{cfg.daily_max_loss:.2f}) "
+                f"| Full SLs: {rec_sls}/{cfg.max_daily_full_sls}. Halting."
+            )
+            return
 
         pdh, pdl, prev_ts, pdh_source = _resolve_pdh_pdl(
             bridge=bridge,
@@ -409,14 +639,14 @@ def run_live(
             engine.state = EngineState.OPENING_COOLDOWN
         elif now.time() >= engine.cfg.morning_window_start:
             engine.state = EngineState.SCANNING_LIQUIDITY
-        vwap_disp = f"{engine.tracker.vwap:.2f}" if engine.tracker.vwap else "N/A"
         print(
-            f"[HYDRATED] {hydrated} 1m bars | VWAP: {vwap_disp} | Levels: {list(engine.tracker.levels.keys())}"
+            f"[HYDRATED] {hydrated} 1m bars | Levels: {list(engine.tracker.levels.keys())} "
+            f"| Daily P&L: ₹{engine.daily_realized_pnl:.2f} (Cap: ₹{cfg.daily_max_loss:.0f})"
         )
 
         current_bar: Optional[Candle] = None
-        consecutive_failures = 0
-        feed_paused = False
+        watchdog = FeedHealthWatchdog()
+        watchdog.mark_initialized(spot_symbol, spot_exchange)
 
         while True:
             now = datetime.now()
@@ -438,55 +668,33 @@ def run_live(
                 pytime.sleep(cfg.quote_cooldown_sec)
                 continue
 
-            if bridge.is_rate_limited() or feed_paused:
-                ws_ltp = bridge.fetch_ws_ltp(spot_symbol, spot_exchange)
-                if ws_ltp is not None and ws_ltp > 0.0:
-                    if feed_paused:
-                        print(f"\n[FEED RESUMED] Live WebSocket ticks restored @ {ws_ltp:.2f}.")
-                    feed_paused = False
-                    consecutive_failures = 0
-                    spot_ltp = ws_ltp
-                elif not bridge.is_rate_limited() and feed_paused:
-                    # Cooldown expired; attempt one live fetch to resume
-                    try:
-                        spot_ltp = bridge.fetch_live_ltp(
-                            spot_symbol,
-                            spot_exchange,
-                            fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
-                        )
-                        print(f"\n[FEED RESUMED] Live quotes restored @ {spot_ltp:.2f}.")
-                        feed_paused = False
-                        consecutive_failures = 0
-                    except ValueError:
-                        print(f"\n[FEED PAUSED - 429 COOLDOWN] Waiting {FEED_PAUSE_POLL_SEC:.0f}s (passive WebSocket check)...")
-                        pytime.sleep(FEED_PAUSE_POLL_SEC)
-                        continue
-                else:
-                    if not feed_paused:
-                        print("\n[FEED PAUSED - 429 COOLDOWN] Pausing REST polling; checking passive WebSocket every 5s...")
-                        feed_paused = True
-                    pytime.sleep(FEED_PAUSE_POLL_SEC)
-                    continue
-            else:
-                try:
-                    spot_ltp = bridge.fetch_live_ltp(
-                        spot_symbol,
-                        spot_exchange,
-                        fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
+            spot_ltp, is_fresh_tick = watchdog.poll_fresh_ltp(
+                spot_symbol,
+                spot_exchange,
+                bridge=bridge,
+                now_dt=now,
+                fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
+            )
+            if not is_fresh_tick or spot_ltp is None or spot_ltp <= 0.0:
+                sleep_sec = FEED_PAUSE_POLL_SEC if (
+                    bridge.is_rate_limited() or watchdog.get_record(spot_symbol, spot_exchange).get("stale")
+                ) else cfg.quote_cooldown_sec
+                pytime.sleep(sleep_sec)
+                continue
+
+            if engine.position is not None:
+                opt_sym = engine.position.option_symbol
+                watchdog.mark_initialized(opt_sym, engine.opt_exchange)
+                if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
+                    _, opt_fresh = watchdog.poll_fresh_ltp(
+                        opt_sym,
+                        engine.opt_exchange,
+                        bridge=bridge,
+                        now_dt=now,
                     )
-                    consecutive_failures = 0
-                except ValueError as exc:
-                    consecutive_failures += 1
-                    print(f"\n[QUOTE GUARD] ({consecutive_failures}/{MAX_QUOTE_FAILURES}) {exc}")
-                    if bridge.is_rate_limited() or consecutive_failures >= MAX_QUOTE_FAILURES:
-                        print(
-                            "\n[FEED PAUSED - 429 COOLDOWN] Keeping engine alive via 5s passive WebSocket checks until live ticks resume..."
-                        )
-                        feed_paused = True
-                        pytime.sleep(FEED_PAUSE_POLL_SEC)
+                    if not opt_fresh and watchdog.get_record(opt_sym, engine.opt_exchange).get("stale"):
+                        pytime.sleep(cfg.quote_cooldown_sec)
                         continue
-                    pytime.sleep(cfg.quote_cooldown_sec)
-                    continue
 
             bar_minute = now.replace(second=0, microsecond=0)
             if current_bar is None:
@@ -518,10 +726,9 @@ def run_live(
             if engine.position is not None:
                 engine.check_open_position_tick(now, spot_ltp)
 
-            vwap_s = f"{engine.tracker.vwap:.2f}" if engine.tracker.vwap else "N/A"
             pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
             print(
-                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | VWAP {vwap_s} | {engine.state.value}{pos_s}   ",
+                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | Levels {len(engine.tracker.levels)} | {engine.state.value}{pos_s}   ",
                 end="\r",
                 flush=True,
             )

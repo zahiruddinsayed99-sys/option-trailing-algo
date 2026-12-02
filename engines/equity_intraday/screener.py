@@ -4,6 +4,7 @@ import os
 import sys
 import time
 import urllib.request
+from zoneinfo import ZoneInfo
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO_ROOT not in sys.path:
@@ -11,6 +12,10 @@ if REPO_ROOT not in sys.path:
 
 import broker_adapter
 import config
+
+IST = ZoneInfo("Asia/Kolkata")
+ATR_PERIOD = 14
+ATR_EXHAUSTION_MULT = 1.5
 
 # Historical average daily volume baseline for Sensex 30 constituents
 SENSEX_30_BASE_VOL = {
@@ -74,6 +79,146 @@ def _compute_rvol(symbol: str, volume: float) -> float:
     if expected_vol > 0 and volume > 0:
         return round(volume / expected_vol, 2)
     return 1.0
+
+
+def compute_atr(daily_candles: list, period: int = ATR_PERIOD) -> float:
+    """Computes 14-day Average True Range (ATR) from completed daily candles."""
+    if not daily_candles or len(daily_candles) < 2:
+        return 0.0
+    trs = []
+    prev_close = None
+    for c in daily_candles:
+        h = float(c.get("high", 0) or 0)
+        l = float(c.get("low", 0) or 0)
+        cl = float(c.get("close", 0) or 0)
+        if h <= 0 or l <= 0 or cl <= 0:
+            continue
+        if prev_close is None:
+            prev_close = cl
+            continue
+        tr = max(h - l, abs(h - prev_close), abs(l - prev_close))
+        trs.append(tr)
+        prev_close = cl
+    if not trs:
+        return 0.0
+    window = trs[-int(period):]
+    return round(sum(window) / len(window), 4)
+
+
+def _parse_ts_ist(ts_val):
+    if not ts_val:
+        return None
+    s = str(ts_val).strip()
+    try:
+        iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.datetime.fromisoformat(iso_s)
+        return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%d-%m-%Y %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(s[:19], fmt).replace(tzinfo=IST)
+        except ValueError:
+            continue
+    return None
+
+
+def _fetch_daily_candles(broker, sym: str, exchange: str, today_date: datetime.date, prev_close: float) -> list:
+    """Fetches completed prior daily bars (< today) for ATR calculation."""
+    if getattr(broker, "mode", "").upper() == "SIMULATION":
+        ref = prev_close if prev_close > 0 else 1000.0
+        half_rng = round(ref * 0.009, 2)
+        bars = []
+        for i in range(20, 0, -1):
+            d = today_date - datetime.timedelta(days=i)
+            bars.append({
+                "timestamp": d.strftime("%Y-%m-%d"),
+                "open": ref,
+                "high": round(ref + half_rng, 2),
+                "low": round(ref - half_rng, 2),
+                "close": ref,
+            })
+        return bars
+
+    if getattr(broker, "is_rate_limited", None) and broker.is_rate_limited():
+        return []
+
+    start_str = (today_date - datetime.timedelta(days=35)).strftime("%Y-%m-%d")
+    end_str = today_date.strftime("%Y-%m-%d")
+    try:
+        raw = broker.fetch_intraday_history(sym, exchange, interval="D", start_date=start_str, end_date=end_str)
+    except TypeError:
+        raw = broker.fetch_intraday_history(sym, exchange, interval="D")
+    except Exception:
+        return []
+
+    today_str = today_date.strftime("%Y-%m-%d")
+    completed = []
+    for c in (raw or []):
+        ts = str(c.get("timestamp", ""))
+        if ts.startswith(today_str):
+            continue
+        completed.append(c)
+    return completed
+
+
+def _compute_pre_1015_move(broker, sym: str, exchange: str, quote: dict, prev_close: float, now_ist: datetime.datetime) -> float:
+    """Computes the stock's price excursion before 10:15 IST."""
+    if (
+        now_ist.time() > datetime.time(10, 15)
+        and getattr(broker, "mode", "").upper() != "SIMULATION"
+        and not (getattr(broker, "is_rate_limited", None) and broker.is_rate_limited())
+    ):
+        try:
+            today_str = now_ist.date().strftime("%Y-%m-%d")
+            bars_3m = broker.fetch_intraday_history(sym, exchange, interval="3m", start_date=today_str, end_date=today_str)
+            pre_bars = []
+            for b in (bars_3m or []):
+                dt_ist = _parse_ts_ist(b.get("timestamp"))
+                if dt_ist is not None and dt_ist.date() == now_ist.date() and dt_ist.time() < datetime.time(10, 15):
+                    pre_bars.append(b)
+            if pre_bars:
+                pre_high = max(float(b.get("high", 0) or 0) for b in pre_bars)
+                pre_low = min(float(b.get("low", 0) or 0) for b in pre_bars if float(b.get("low", 0) or 0) > 0)
+                return max(
+                    pre_high - pre_low,
+                    abs(pre_high - prev_close),
+                    abs(pre_low - prev_close),
+                )
+        except Exception:
+            pass
+
+    ltp = float(quote.get("ltp", 0) or 0)
+    day_high = float(quote.get("high", 0) or 0)
+    day_low = float(quote.get("low", 0) or 0)
+    rng = (day_high - day_low) if (day_high >= day_low > 0) else 0.0
+    return max(
+        rng,
+        abs(day_high - prev_close) if day_high > 0 else 0.0,
+        abs(day_low - prev_close) if day_low > 0 else 0.0,
+        abs(ltp - prev_close),
+    )
+
+
+def is_atr_exhausted(
+    broker,
+    sym: str,
+    exchange: str,
+    quote: dict,
+    prev_close: float,
+    atr_mult: float = ATR_EXHAUSTION_MULT,
+    atr_period: int = ATR_PERIOD,
+    now_ist: datetime.datetime = None,
+) -> tuple:
+    """Returns (exhausted, pre_1015_move, atr14) when pre-10:15 move exceeds 1.5x 14-day ATR."""
+    ref_ist = now_ist or datetime.datetime.now(IST)
+    daily_bars = _fetch_daily_candles(broker, sym, exchange, ref_ist.date(), prev_close)
+    atr14 = compute_atr(daily_bars, period=atr_period)
+    if atr14 <= 0.0:
+        return False, 0.0, 0.0
+    pre_move = _compute_pre_1015_move(broker, sym, exchange, quote, prev_close, ref_ist)
+    exhausted = pre_move > (float(atr_mult) * atr14)
+    return exhausted, round(pre_move, 2), round(atr14, 2)
 
 
 def _fetch_sensex30_quotes(broker, symbols: list[str], exchange: str) -> dict:
@@ -197,6 +342,13 @@ def select_trending_sensex_stocks(broker, return_details=False):
         rvol = _compute_rvol(sym, volume)
 
         if regime == "BULLISH" and pct_change >= stock_min_move:
+            exhausted, pre_move, atr14 = is_atr_exhausted(broker, sym, exchange, q, prev_close)
+            if exhausted:
+                print(
+                    f"[ATR EXHAUSTION FILTER | {sym}] Pre-10:15 move ₹{pre_move:.2f} "
+                    f"> {ATR_EXHAUSTION_MULT:.1f}x ATR{ATR_PERIOD} (₹{ATR_EXHAUSTION_MULT * atr14:.2f}) — skipping."
+                )
+                continue
             score = round(pct_change * max(rvol, 0.5), 2)
             candidates.append({
                 "symbol": sym,
@@ -209,6 +361,13 @@ def select_trending_sensex_stocks(broker, return_details=False):
                 "score": score,
             })
         elif regime == "BEARISH" and pct_change <= -stock_min_move:
+            exhausted, pre_move, atr14 = is_atr_exhausted(broker, sym, exchange, q, prev_close)
+            if exhausted:
+                print(
+                    f"[ATR EXHAUSTION FILTER | {sym}] Pre-10:15 move ₹{pre_move:.2f} "
+                    f"> {ATR_EXHAUSTION_MULT:.1f}x ATR{ATR_PERIOD} (₹{ATR_EXHAUSTION_MULT * atr14:.2f}) — skipping."
+                )
+                continue
             score = round(abs(pct_change) * max(rvol, 0.5), 2)
             candidates.append({
                 "symbol": sym,

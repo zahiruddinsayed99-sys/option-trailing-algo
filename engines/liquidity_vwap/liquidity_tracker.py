@@ -64,18 +64,24 @@ class LiquidityTracker:
         return True
 
     def _recompute_last_vwap(self, candle: Candle) -> None:
+        # Pure spot index candles have volume=0; never fabricate synthetic equal-weight VWAP.
+        if candle.volume <= 0:
+            self._cum_pv = self._prev_cum_pv
+            self._cum_vol = self._prev_cum_vol
+            self.vwap = (self._cum_pv / self._cum_vol) if self._cum_vol > 0 else None
+            return
         typical_price = (candle.high + candle.low + candle.close) / 3.0
-        vol = candle.volume if candle.volume > 0 else 1.0
-        self._cum_pv = self._prev_cum_pv + (typical_price * vol)
-        self._cum_vol = self._prev_cum_vol + vol
-        self.vwap = self._cum_pv / self._cum_vol
+        self._cum_pv = self._prev_cum_pv + (typical_price * candle.volume)
+        self._cum_vol = self._prev_cum_vol + candle.volume
+        self.vwap = (self._cum_pv / self._cum_vol) if self._cum_vol > 0 else None
 
     def _update_vwap(self, candle: Candle) -> None:
+        if candle.volume <= 0:
+            return
         typical_price = (candle.high + candle.low + candle.close) / 3.0
-        vol = candle.volume if candle.volume > 0 else 1.0
-        self._cum_pv += typical_price * vol
-        self._cum_vol += vol
-        self.vwap = self._cum_pv / self._cum_vol
+        self._cum_pv += typical_price * candle.volume
+        self._cum_vol += candle.volume
+        self.vwap = (self._cum_pv / self._cum_vol) if self._cum_vol > 0 else None
 
     def _detect_fresh_fractals(self) -> None:
         n = self.fractal_n

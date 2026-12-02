@@ -1,6 +1,7 @@
 import csv
 import datetime
 import json
+import math
 import os
 import sys
 import time
@@ -31,6 +32,9 @@ EXPECTED_HEADER = [
 ]
 CANDLE_SEC = 180             # Strict 3-minute wall-clock candles
 MAX_QUOTE_FAILURES = 10      # Circuit breaker threshold (~20-30s dead feed)
+MIDDAY_VOL_START = datetime.time(11, 0)
+MIDDAY_VOL_END = datetime.time(13, 30)
+MIDDAY_VOLUME_SURGE_MULT = 0.95
 
 
 def _parse_hhmm(hhmm_str, default_time):
@@ -239,6 +243,255 @@ def _execute_exit(
   return True, new_daily_pnl, new_trades_today
 
 
+def resolve_latest_valid_ltp(broker, sym, exchange, cached_quote=None):
+  """Resolves a fresh, non-stale valid LTP (>0 and finite) immediately before order entry."""
+  q = None
+  try:
+    q = broker.get_quote(sym, exchange, advance_sim=False, for_order_entry=True)
+  except TypeError:
+    try:
+      q = broker.get_quote(sym, exchange)
+    except Exception:
+      q = None
+  except Exception:
+    q = None
+
+  candidate_q = q if isinstance(q, dict) else cached_quote
+  if not isinstance(candidate_q, dict) or candidate_q.get("stale_cache"):
+    return None
+
+  raw_ltp = candidate_q.get("ltp")
+  if isinstance(raw_ltp, bool) or raw_ltp is None:
+    return None
+  try:
+    ltp = float(raw_ltp)
+  except (TypeError, ValueError):
+    return None
+  if math.isnan(ltp) or math.isinf(ltp) or ltp <= 0.0:
+    return None
+  return ltp
+
+
+def validate_order_capital_band(latest_valid_ltp, qty, min_cap=4000.0, max_cap=5500.0):
+  """Validates `latest_valid_ltp * qty` against `[min_cap, max_cap]` right before order entry."""
+  if latest_valid_ltp is None or math.isnan(latest_valid_ltp) or math.isinf(latest_valid_ltp) or latest_valid_ltp <= 0.0:
+    return False, 0.0, "Invalid/missing LTP"
+  if qty is None or int(qty) <= 0:
+    return False, 0.0, f"Invalid qty ({qty})"
+
+  capital_required = round(float(latest_valid_ltp) * int(qty), 2)
+  if capital_required < float(min_cap) or capital_required > float(max_cap):
+    return (
+        False,
+        capital_required,
+        f"Capital ₹{capital_required:.2f} (LTP ₹{float(latest_valid_ltp):.2f} * Qty {int(qty)}) outside [₹{float(min_cap):.0f}, ₹{float(max_cap):.0f}]",
+    )
+  return True, capital_required, "OK"
+
+
+def get_required_volume_multiplier(now_t: datetime.time, morning_mult: float = 1.3, midday_mult: float = MIDDAY_VOLUME_SURGE_MULT) -> float:
+  """Returns 1.3x Vol SMA20 during Morning (09:30-11:00 IST) and 0.95x during Midday (11:00-13:30 IST)."""
+  if MIDDAY_VOL_START <= now_t <= MIDDAY_VOL_END:
+    return float(midday_mult)
+  return float(morning_mult)
+
+
+def evaluate_confluence_conditions(
+    c_open: float,
+    c_close: float,
+    session_vwap: float,
+    ema9: float,
+    ema21: float,
+    closes_count: int,
+    c_volume: float,
+    vol_sma20: float,
+    now_t: datetime.time,
+    morning_vol_mult: float = 1.3,
+    midday_vol_mult: float = MIDDAY_VOLUME_SURGE_MULT,
+    max_ema_ext_pct: float = 0.08,
+) -> dict:
+  """Evaluates strike-chart VWAP, 9/21 EMA, Close > Open, extension, and session-calibrated Vol SMA20."""
+  eff_vol_mult = get_required_volume_multiplier(
+      now_t, morning_mult=morning_vol_mult, midday_mult=midday_vol_mult
+  )
+  cond_vwap = session_vwap > 0 and c_close > session_vwap
+  cond_ema = closes_count >= 21 and ema9 > ema21 and c_close > ema9
+  cond_bullish = c_close > c_open
+  cond_vol = vol_sma20 > 0 and c_volume >= (eff_vol_mult * vol_sma20)
+  cond_ext = ema9 > 0 and c_close <= (ema9 * (1.0 + max_ema_ext_pct))
+  cond_non_depth = cond_vwap and cond_ema and cond_bullish and cond_vol and cond_ext
+  return {
+      "cond_vwap": cond_vwap,
+      "cond_ema": cond_ema,
+      "cond_bullish": cond_bullish,
+      "cond_vol": cond_vol,
+      "cond_ext": cond_ext,
+      "cond_non_depth": cond_non_depth,
+      "eff_vol_mult": eff_vol_mult,
+  }
+
+
+def compute_initial_sl(entry_price, candles, ema21=0.0, max_sl_pct=0.25):
+  """Computes structural initial SL (min of last-3 lows / 21 EMA - 0.50) capped at max_sl_pct."""
+  entry_px = float(entry_price)
+  pct_cap_sl = round(entry_px * (1.0 - float(max_sl_pct)), 2)
+  if candles:
+    recent_3_low = min(float(c["low"]) for c in candles[-3:])
+    base_ref = min(recent_3_low, float(ema21)) if float(ema21 or 0.0) > 0.0 else recent_3_low
+    structural_sl = round(base_ref - 0.50, 2)
+  else:
+    structural_sl = pct_cap_sl
+
+  initial_sl = max(structural_sl, pct_cap_sl)
+  if initial_sl >= entry_px:
+    initial_sl = pct_cap_sl
+  return initial_sl, structural_sl, pct_cap_sl
+
+
+class OptionsRiskHeadroomGuard:
+  """Pre-trade daily loss headroom guard tracking realized loss, open position risk, and pending orders."""
+
+  def __init__(self, daily_loss_cap: float = 1200.0):
+    self.daily_loss_cap = abs(float(daily_loss_cap))
+    self.open_risk_by_symbol = {}
+    self.pending_risk_by_token = {}
+    self._seq = 0
+
+  @staticmethod
+  def estimate_slippage(cached_quote, qty: int, explicit_slippage=None) -> float:
+    if explicit_slippage is not None:
+      return round(max(0.0, float(explicit_slippage)), 2)
+    if isinstance(cached_quote, dict) and cached_quote.get("valid_depth"):
+      spread = float(cached_quote.get("spread", 0.0) or 0.0)
+      if spread > 0.0 and spread < 900.0:
+        return round((spread * 0.5) * int(qty), 2)
+    return 0.0
+
+  @staticmethod
+  def compute_planned_1r_risk(
+      entry_est: float,
+      initial_sl: float,
+      qty: int,
+      charges_per_trade: float = 55.0,
+      estimated_slippage: float = 0.0,
+  ) -> float:
+    risk_pts = max(0.50, round(float(entry_est) - float(initial_sl), 2))
+    return round((risk_pts * int(qty)) + float(charges_per_trade) + float(estimated_slippage), 2)
+
+  def remaining_headroom(self, daily_pnl: float) -> float:
+    realized_loss = max(0.0, -float(daily_pnl))
+    open_risk = sum(self.open_risk_by_symbol.values())
+    pending_risk = sum(self.pending_risk_by_token.values())
+    return round(self.daily_loss_cap - realized_loss - open_risk - pending_risk, 2)
+
+  def check_and_reserve(self, symbol: str, daily_pnl: float, planned_risk: float):
+    rem = self.remaining_headroom(daily_pnl)
+    if rem < float(planned_risk):
+      return False, rem, None
+    self._seq += 1
+    token = f"PEND-{symbol}-{self._seq}"
+    self.pending_risk_by_token[token] = round(float(planned_risk), 2)
+    return True, rem, token
+
+  def release_pending(self, token: str) -> None:
+    if token:
+      self.pending_risk_by_token.pop(token, None)
+
+  def commit_open_position(self, token: str, symbol: str, actual_risk: float) -> None:
+    self.release_pending(token)
+    self.open_risk_by_symbol[symbol] = round(float(actual_risk), 2)
+
+  def release_open_position(self, symbol: str) -> None:
+    self.open_risk_by_symbol.pop(symbol, None)
+
+
+def execute_validated_entry(
+    broker,
+    sym,
+    exchange,
+    qty,
+    cached_quote=None,
+    min_cap=4000.0,
+    max_cap=5500.0,
+    risk_guard=None,
+    daily_pnl=0.0,
+    candles=None,
+    ema21=0.0,
+    max_sl_pct=0.25,
+    charges_per_trade=55.0,
+    estimated_slippage=None,
+):
+  """
+  Final order-trigger execution guard:
+    1. Re-validates latest valid LTP and capital band ([4000, 5500]) immediately before entry.
+    2. Checks Remaining Headroom >= Planned Full 1R Risk, reserving pending-order risk across
+       order submission and releasing it if rejected/cancelled.
+  """
+  latest_valid_ltp = resolve_latest_valid_ltp(broker, sym, exchange, cached_quote=cached_quote)
+  if latest_valid_ltp is None:
+    print(f"[CAPITAL BAND REJECT | {sym}] Missing or stale LTP at final order trigger — skipping entry.")
+    return None, None
+
+  ok_band, _, band_reason = validate_order_capital_band(
+      latest_valid_ltp, qty, min_cap=min_cap, max_cap=max_cap
+  )
+  if not ok_band:
+    print(f"[CAPITAL BAND REJECT | {sym}] {band_reason} — skipping entry (no strike substitution).")
+    return None, latest_valid_ltp
+
+  reserve_token = None
+  if risk_guard is not None:
+    planned_sl, _, _ = compute_initial_sl(
+        latest_valid_ltp, candles or [], ema21=ema21, max_sl_pct=max_sl_pct
+    )
+    est_slip = risk_guard.estimate_slippage(cached_quote, qty, explicit_slippage=estimated_slippage)
+    planned_1r = risk_guard.compute_planned_1r_risk(
+        latest_valid_ltp,
+        planned_sl,
+        qty,
+        charges_per_trade=charges_per_trade,
+        estimated_slippage=est_slip,
+    )
+    ok_risk, rem_headroom, reserve_token = risk_guard.check_and_reserve(sym, daily_pnl, planned_1r)
+    if not ok_risk:
+      print(
+          f"[RISK HEADROOM REJECT | {sym}] Remaining headroom ₹{rem_headroom:.2f} "
+          f"< Planned 1R risk ₹{planned_1r:.2f} (SL ₹{planned_sl:.2f}, "
+          f"Charges+Slip ₹{charges_per_trade + est_slip:.2f}) — skipping entry."
+      )
+      return None, latest_valid_ltp
+
+  try:
+    order_resp = broker.place_market_order(sym, exchange, "BUY", qty, ltp=latest_valid_ltp)
+  except Exception:
+    if risk_guard is not None and reserve_token is not None:
+      risk_guard.release_pending(reserve_token)
+    raise
+
+  if not order_resp or order_resp.get("status") != "success":
+    if risk_guard is not None and reserve_token is not None:
+      risk_guard.release_pending(reserve_token)
+    return order_resp, latest_valid_ltp
+
+  if risk_guard is not None and reserve_token is not None:
+    fill_px = float(order_resp.get("fill_price") or 0.0)
+    effective_entry = fill_px if fill_px > 0.0 else latest_valid_ltp
+    actual_sl, _, _ = compute_initial_sl(
+        effective_entry, candles or [], ema21=ema21, max_sl_pct=max_sl_pct
+    )
+    est_slip = risk_guard.estimate_slippage(cached_quote, qty, explicit_slippage=estimated_slippage)
+    actual_1r = risk_guard.compute_planned_1r_risk(
+        effective_entry,
+        actual_sl,
+        qty,
+        charges_per_trade=charges_per_trade,
+        estimated_slippage=est_slip,
+    )
+    risk_guard.commit_open_position(reserve_token, sym, actual_1r)
+
+  return order_resp, latest_valid_ltp
+
+
 def load_active_options_config(path=None):
   """Loads screener-persisted options rotation config if present and valid."""
   target_path = path or ACTIVE_OPTIONS_CONFIG_PATH
@@ -377,6 +630,7 @@ def run_v3_engine(auto_mode=False):
   last_rotation_check_ts = 0.0
   max_trades = getattr(config, "MAX_TRADES_PER_DAY", 3)
   max_daily_loss = getattr(config, "OPTIONS_DAILY_MAX_LOSS", getattr(config, "MAX_DAILY_LOSS", -1200.0))
+  risk_guard = OptionsRiskHeadroomGuard(daily_loss_cap=max_daily_loss)
 
   last_bucket = current_candle_bucket()
   discard_first_partial_bucket = config.MODE != "SIMULATION"
@@ -423,6 +677,8 @@ def run_v3_engine(auto_mode=False):
               stage, "SIM_END_SQUAREOFF", last_ltp, charges_per_trade,
               daily_pnl, trades_today, now,
           )
+          if ok:
+            risk_guard.release_open_position(active_sym)
           in_trade = False
           print("\n[SIMULATION COMPLETE] Closed open simulated trade at series end.")
           break
@@ -481,6 +737,7 @@ def run_v3_engine(auto_mode=False):
                 now,
             )
             if ok:
+              risk_guard.release_open_position(active_sym)
               in_trade = False
               stage = "IDLE"
               locked_floor = 0.0
@@ -609,6 +866,7 @@ def run_v3_engine(auto_mode=False):
               now,
           )
           if ok:
+            risk_guard.release_open_position(active_sym)
             in_trade = False
             stage = "IDLE"
             locked_floor = 0.0
@@ -709,11 +967,28 @@ def run_v3_engine(auto_mode=False):
               f" | Vol:{vol_ratio:.2f}x | Spr:{sp_disp}"
           )
 
-          cond_vwap = session_vwap > 0 and c_close > session_vwap
-          cond_ema = len(closes) >= 21 and ema9 > ema21 and c_close > ema9
-          cond_vol = vol_sma20 > 0 and c_volume >= (vol_surge_mult * vol_sma20)
-          cond_ext = ema9 > 0 and c_close <= (ema9 * (1.0 + max_ema_ext_pct))
-          cond_non_depth = cond_vwap and cond_ema and cond_vol and cond_ext
+          midday_vol_mult = float(getattr(config, "MIDDAY_VOLUME_SURGE_MULT", MIDDAY_VOLUME_SURGE_MULT))
+          conf = evaluate_confluence_conditions(
+              c_open=c_open,
+              c_close=c_close,
+              session_vwap=session_vwap,
+              ema9=ema9,
+              ema21=ema21,
+              closes_count=len(closes),
+              c_volume=c_volume,
+              vol_sma20=vol_sma20,
+              now_t=now_t,
+              morning_vol_mult=vol_surge_mult,
+              midday_vol_mult=midday_vol_mult,
+              max_ema_ext_pct=max_ema_ext_pct,
+          )
+          cond_vwap = conf["cond_vwap"]
+          cond_ema = conf["cond_ema"]
+          cond_bullish = conf["cond_bullish"]
+          cond_vol = conf["cond_vol"]
+          cond_ext = conf["cond_ext"]
+          cond_non_depth = conf["cond_non_depth"]
+          eff_vol_mult = conf["eff_vol_mult"]
 
           cond_spread = False
           if cond_non_depth:
@@ -742,7 +1017,21 @@ def run_v3_engine(auto_mode=False):
                 cond_spread = True
 
           if cond_non_depth and cond_spread:
-            order_resp = broker.place_market_order(active_sym, exchange, "BUY", qty, ltp=ltp_now)
+            order_resp, _ = execute_validated_entry(
+                broker,
+                active_sym,
+                exchange,
+                qty,
+                cached_quote=q_now,
+                min_cap=min_cap,
+                max_cap=max_cap,
+                risk_guard=risk_guard,
+                daily_pnl=daily_pnl,
+                candles=st["candles"],
+                ema21=ema21,
+                max_sl_pct=max_sl_pct,
+                charges_per_trade=charges_per_trade,
+            )
             if order_resp and order_resp.get("status") == "success":
               in_trade = True
               entry_price = (
@@ -752,12 +1041,9 @@ def run_v3_engine(auto_mode=False):
               )
               highest_price = entry_price
 
-              recent_3_low = min(c["low"] for c in st["candles"][-3:])
-              structural_sl = round(min(recent_3_low, ema21) - 0.50, 2)
-              pct_cap_sl = round(entry_price * (1.0 - max_sl_pct), 2)
-              initial_sl = max(structural_sl, pct_cap_sl)
-              if initial_sl >= entry_price:
-                initial_sl = pct_cap_sl
+              initial_sl, structural_sl, pct_cap_sl = compute_initial_sl(
+                  entry_price, st["candles"], ema21=ema21, max_sl_pct=max_sl_pct
+              )
 
               stop_loss = initial_sl
               initial_risk_pts = max(0.50, round(entry_price - initial_sl, 2))
@@ -776,8 +1062,10 @@ def run_v3_engine(auto_mode=False):
               )
           elif cond_vwap and cond_ema:
             reasons = []
+            if not cond_bullish:
+              reasons.append(f"Bearish/Doji C:{c_close:.2f} <= O:{c_open:.2f}")
             if not cond_vol:
-              reasons.append(f"Vol {vol_ratio:.2f}x < {vol_surge_mult}x")
+              reasons.append(f"Vol {vol_ratio:.2f}x < {eff_vol_mult:.2f}x")
             if not cond_ext:
               reasons.append(f"Ext {ext_pct:+.1f}% > +{max_ema_ext_pct*100:.0f}% (wait 9EMA pullback)")
             if not cond_spread:
@@ -817,6 +1105,7 @@ def run_v3_engine(auto_mode=False):
                   now,
               )
               if ok:
+                risk_guard.release_open_position(active_sym)
                 in_trade = False
                 stage = "IDLE"
                 locked_floor = 0.0
