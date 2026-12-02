@@ -286,6 +286,80 @@ def validate_order_capital_band(latest_valid_ltp, qty, min_cap=4000.0, max_cap=5
   return True, capital_required, "OK"
 
 
+def compute_initial_sl(entry_price, candles, ema21=0.0, max_sl_pct=0.25):
+  """Computes structural initial SL (min of last-3 lows / 21 EMA - 0.50) capped at max_sl_pct."""
+  entry_px = float(entry_price)
+  pct_cap_sl = round(entry_px * (1.0 - float(max_sl_pct)), 2)
+  if candles:
+    recent_3_low = min(float(c["low"]) for c in candles[-3:])
+    base_ref = min(recent_3_low, float(ema21)) if float(ema21 or 0.0) > 0.0 else recent_3_low
+    structural_sl = round(base_ref - 0.50, 2)
+  else:
+    structural_sl = pct_cap_sl
+
+  initial_sl = max(structural_sl, pct_cap_sl)
+  if initial_sl >= entry_px:
+    initial_sl = pct_cap_sl
+  return initial_sl, structural_sl, pct_cap_sl
+
+
+class OptionsRiskHeadroomGuard:
+  """Pre-trade daily loss headroom guard tracking realized loss, open position risk, and pending orders."""
+
+  def __init__(self, daily_loss_cap: float = 1200.0):
+    self.daily_loss_cap = abs(float(daily_loss_cap))
+    self.open_risk_by_symbol = {}
+    self.pending_risk_by_token = {}
+    self._seq = 0
+
+  @staticmethod
+  def estimate_slippage(cached_quote, qty: int, explicit_slippage=None) -> float:
+    if explicit_slippage is not None:
+      return round(max(0.0, float(explicit_slippage)), 2)
+    if isinstance(cached_quote, dict) and cached_quote.get("valid_depth"):
+      spread = float(cached_quote.get("spread", 0.0) or 0.0)
+      if spread > 0.0 and spread < 900.0:
+        return round((spread * 0.5) * int(qty), 2)
+    return 0.0
+
+  @staticmethod
+  def compute_planned_1r_risk(
+      entry_est: float,
+      initial_sl: float,
+      qty: int,
+      charges_per_trade: float = 55.0,
+      estimated_slippage: float = 0.0,
+  ) -> float:
+    risk_pts = max(0.50, round(float(entry_est) - float(initial_sl), 2))
+    return round((risk_pts * int(qty)) + float(charges_per_trade) + float(estimated_slippage), 2)
+
+  def remaining_headroom(self, daily_pnl: float) -> float:
+    realized_loss = max(0.0, -float(daily_pnl))
+    open_risk = sum(self.open_risk_by_symbol.values())
+    pending_risk = sum(self.pending_risk_by_token.values())
+    return round(self.daily_loss_cap - realized_loss - open_risk - pending_risk, 2)
+
+  def check_and_reserve(self, symbol: str, daily_pnl: float, planned_risk: float):
+    rem = self.remaining_headroom(daily_pnl)
+    if rem < float(planned_risk):
+      return False, rem, None
+    self._seq += 1
+    token = f"PEND-{symbol}-{self._seq}"
+    self.pending_risk_by_token[token] = round(float(planned_risk), 2)
+    return True, rem, token
+
+  def release_pending(self, token: str) -> None:
+    if token:
+      self.pending_risk_by_token.pop(token, None)
+
+  def commit_open_position(self, token: str, symbol: str, actual_risk: float) -> None:
+    self.release_pending(token)
+    self.open_risk_by_symbol[symbol] = round(float(actual_risk), 2)
+
+  def release_open_position(self, symbol: str) -> None:
+    self.open_risk_by_symbol.pop(symbol, None)
+
+
 def execute_validated_entry(
     broker,
     sym,
@@ -294,10 +368,19 @@ def execute_validated_entry(
     cached_quote=None,
     min_cap=4000.0,
     max_cap=5500.0,
+    risk_guard=None,
+    daily_pnl=0.0,
+    candles=None,
+    ema21=0.0,
+    max_sl_pct=0.25,
+    charges_per_trade=55.0,
+    estimated_slippage=None,
 ):
   """
-  Final order-trigger execution guard: re-validates latest valid LTP and capital band
-  immediately before submitting the BUY entry order (skips without strike substitution if out of band).
+  Final order-trigger execution guard:
+    1. Re-validates latest valid LTP and capital band ([4000, 5500]) immediately before entry.
+    2. Checks Remaining Headroom >= Planned Full 1R Risk, reserving pending-order risk across
+       order submission and releasing it if rejected/cancelled.
   """
   latest_valid_ltp = resolve_latest_valid_ltp(broker, sym, exchange, cached_quote=cached_quote)
   if latest_valid_ltp is None:
@@ -311,7 +394,56 @@ def execute_validated_entry(
     print(f"[CAPITAL BAND REJECT | {sym}] {band_reason} — skipping entry (no strike substitution).")
     return None, latest_valid_ltp
 
-  order_resp = broker.place_market_order(sym, exchange, "BUY", qty, ltp=latest_valid_ltp)
+  reserve_token = None
+  if risk_guard is not None:
+    planned_sl, _, _ = compute_initial_sl(
+        latest_valid_ltp, candles or [], ema21=ema21, max_sl_pct=max_sl_pct
+    )
+    est_slip = risk_guard.estimate_slippage(cached_quote, qty, explicit_slippage=estimated_slippage)
+    planned_1r = risk_guard.compute_planned_1r_risk(
+        latest_valid_ltp,
+        planned_sl,
+        qty,
+        charges_per_trade=charges_per_trade,
+        estimated_slippage=est_slip,
+    )
+    ok_risk, rem_headroom, reserve_token = risk_guard.check_and_reserve(sym, daily_pnl, planned_1r)
+    if not ok_risk:
+      print(
+          f"[RISK HEADROOM REJECT | {sym}] Remaining headroom ₹{rem_headroom:.2f} "
+          f"< Planned 1R risk ₹{planned_1r:.2f} (SL ₹{planned_sl:.2f}, "
+          f"Charges+Slip ₹{charges_per_trade + est_slip:.2f}) — skipping entry."
+      )
+      return None, latest_valid_ltp
+
+  try:
+    order_resp = broker.place_market_order(sym, exchange, "BUY", qty, ltp=latest_valid_ltp)
+  except Exception:
+    if risk_guard is not None and reserve_token is not None:
+      risk_guard.release_pending(reserve_token)
+    raise
+
+  if not order_resp or order_resp.get("status") != "success":
+    if risk_guard is not None and reserve_token is not None:
+      risk_guard.release_pending(reserve_token)
+    return order_resp, latest_valid_ltp
+
+  if risk_guard is not None and reserve_token is not None:
+    fill_px = float(order_resp.get("fill_price") or 0.0)
+    effective_entry = fill_px if fill_px > 0.0 else latest_valid_ltp
+    actual_sl, _, _ = compute_initial_sl(
+        effective_entry, candles or [], ema21=ema21, max_sl_pct=max_sl_pct
+    )
+    est_slip = risk_guard.estimate_slippage(cached_quote, qty, explicit_slippage=estimated_slippage)
+    actual_1r = risk_guard.compute_planned_1r_risk(
+        effective_entry,
+        actual_sl,
+        qty,
+        charges_per_trade=charges_per_trade,
+        estimated_slippage=est_slip,
+    )
+    risk_guard.commit_open_position(reserve_token, sym, actual_1r)
+
   return order_resp, latest_valid_ltp
 
 
@@ -453,6 +585,7 @@ def run_v3_engine(auto_mode=False):
   last_rotation_check_ts = 0.0
   max_trades = getattr(config, "MAX_TRADES_PER_DAY", 3)
   max_daily_loss = getattr(config, "OPTIONS_DAILY_MAX_LOSS", getattr(config, "MAX_DAILY_LOSS", -1200.0))
+  risk_guard = OptionsRiskHeadroomGuard(daily_loss_cap=max_daily_loss)
 
   last_bucket = current_candle_bucket()
   discard_first_partial_bucket = config.MODE != "SIMULATION"
@@ -499,6 +632,8 @@ def run_v3_engine(auto_mode=False):
               stage, "SIM_END_SQUAREOFF", last_ltp, charges_per_trade,
               daily_pnl, trades_today, now,
           )
+          if ok:
+            risk_guard.release_open_position(active_sym)
           in_trade = False
           print("\n[SIMULATION COMPLETE] Closed open simulated trade at series end.")
           break
@@ -557,6 +692,7 @@ def run_v3_engine(auto_mode=False):
                 now,
             )
             if ok:
+              risk_guard.release_open_position(active_sym)
               in_trade = False
               stage = "IDLE"
               locked_floor = 0.0
@@ -685,6 +821,7 @@ def run_v3_engine(auto_mode=False):
               now,
           )
           if ok:
+            risk_guard.release_open_position(active_sym)
             in_trade = False
             stage = "IDLE"
             locked_floor = 0.0
@@ -826,6 +963,12 @@ def run_v3_engine(auto_mode=False):
                 cached_quote=q_now,
                 min_cap=min_cap,
                 max_cap=max_cap,
+                risk_guard=risk_guard,
+                daily_pnl=daily_pnl,
+                candles=st["candles"],
+                ema21=ema21,
+                max_sl_pct=max_sl_pct,
+                charges_per_trade=charges_per_trade,
             )
             if order_resp and order_resp.get("status") == "success":
               in_trade = True
@@ -836,12 +979,9 @@ def run_v3_engine(auto_mode=False):
               )
               highest_price = entry_price
 
-              recent_3_low = min(c["low"] for c in st["candles"][-3:])
-              structural_sl = round(min(recent_3_low, ema21) - 0.50, 2)
-              pct_cap_sl = round(entry_price * (1.0 - max_sl_pct), 2)
-              initial_sl = max(structural_sl, pct_cap_sl)
-              if initial_sl >= entry_price:
-                initial_sl = pct_cap_sl
+              initial_sl, structural_sl, pct_cap_sl = compute_initial_sl(
+                  entry_price, st["candles"], ema21=ema21, max_sl_pct=max_sl_pct
+              )
 
               stop_loss = initial_sl
               initial_risk_pts = max(0.50, round(entry_price - initial_sl, 2))
@@ -901,6 +1041,7 @@ def run_v3_engine(auto_mode=False):
                   now,
               )
               if ok:
+                risk_guard.release_open_position(active_sym)
                 in_trade = False
                 stage = "IDLE"
                 locked_floor = 0.0
