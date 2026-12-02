@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import re
 
 # --- EXECUTION MODE ---
 # "SIMULATION" = Local dry-run with synthetic ticks (0 API calls)
@@ -90,6 +91,61 @@ EQUITY_ESTIMATED_CHARGES = float(os.getenv("EQUITY_ESTIMATED_CHARGES", "35.0"))
 MARKET_TREND_THRESHOLD_PCT = float(os.getenv("MARKET_TREND_THRESHOLD_PCT", "0.30"))
 STOCK_MIN_MOVE_PCT = float(os.getenv("STOCK_MIN_MOVE_PCT", "0.80"))
 
+# --- LOT-SIZE CALENDAR ROLLOVER GUARD ---
+# SENSEX = 20 for all Dec 2026 expiries; automatically switches to 25 for expiries >= 2027-01-01.
+# NIFTY remains 65 unchanged.
+SENSEX_LOT_ROLLOVER_DATE = datetime.date(2027, 1, 1)
+SENSEX_LOT_PRE_ROLLOVER = 20
+SENSEX_LOT_POST_ROLLOVER = 25
+NIFTY_LOT_SIZE = 65
+
+
+def parse_expiry_date(expiry_val):
+  """Parses expiry date string, date/datetime, or option symbol (e.g. SENSEX07JAN2785000PE) into date."""
+  if expiry_val is None:
+    return None
+  if isinstance(expiry_val, datetime.datetime):
+    return expiry_val.date()
+  if isinstance(expiry_val, datetime.date):
+    return expiry_val
+
+  s = str(expiry_val).strip().upper()
+  if not s:
+    return None
+
+  for fmt in ("%d-%b-%y", "%d-%b-%Y", "%Y-%m-%d", "%d%b%y"):
+    try:
+      return datetime.datetime.strptime(s, fmt).date()
+    except ValueError:
+      continue
+
+  m = re.match(r"^(?:SENSEX|NIFTY)(\d{2}[A-Z]{3}\d{2})", s)
+  if m:
+    try:
+      return datetime.datetime.strptime(m.group(1), "%d%b%y").date()
+    except ValueError:
+      pass
+  return None
+
+
+def get_lot_size(underlying, expiry_date=None, db_lotsize=None, ref_today=None) -> int:
+  """Returns calendar-aware lot size: SENSEX=20 (<2027-01-01), SENSEX=25 (>=2027-01-01), NIFTY=65."""
+  idx = str(underlying or "").strip().upper()
+  if idx == "NIFTY":
+    return NIFTY_LOT_SIZE
+  if idx == "SENSEX":
+    exp_dt = parse_expiry_date(expiry_date)
+    if exp_dt is not None:
+      return SENSEX_LOT_POST_ROLLOVER if exp_dt >= SENSEX_LOT_ROLLOVER_DATE else SENSEX_LOT_PRE_ROLLOVER
+    if db_lotsize is not None and int(db_lotsize) > 0:
+      return int(db_lotsize)
+    today_dt = ref_today or datetime.date.today()
+    return SENSEX_LOT_POST_ROLLOVER if today_dt >= SENSEX_LOT_ROLLOVER_DATE else SENSEX_LOT_PRE_ROLLOVER
+  if db_lotsize is not None and int(db_lotsize) > 0:
+    return int(db_lotsize)
+  return 1
+
+
 # --- DAILY TARGETS AUTO-LOADER (populated by morning_launch.py) ---
 DAILY_TARGETS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daily_targets.json")
 DAILY_TARGETS_LOADED = False
@@ -134,12 +190,12 @@ def load_daily_targets(path=DAILY_TARGETS_PATH):
         EXCHANGE = "NFO"
       if not underlying_val:
         UNDERLYING = "SENSEX" if EXCHANGE == "BFO" else "NIFTY"
-      if opts.get("qty") and int(opts["qty"]) > 0:
-        QTY = int(opts["qty"])
-      elif EXCHANGE == "BFO" or UNDERLYING == "SENSEX":
-        QTY = 20
-      elif EXCHANGE == "NFO" or UNDERLYING == "NIFTY":
-        QTY = 65
+      exp_ref = opts.get("expiry") or SYMBOL
+      raw_qty = opts.get("qty")
+      if UNDERLYING in ("SENSEX", "NIFTY"):
+        QTY = get_lot_size(UNDERLYING, expiry_date=exp_ref, db_lotsize=raw_qty)
+      elif raw_qty and int(raw_qty) > 0:
+        QTY = int(raw_qty)
 
     eq = data.get("equity") or {}
     wl = eq.get("watchlist")

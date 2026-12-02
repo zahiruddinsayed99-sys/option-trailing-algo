@@ -86,7 +86,7 @@ def _query_index_expiries(conn, index_name: str, exchange: str, today: datetime.
     for exp_str, lotsize in rows:
         exp_dt = _parse_expiry_date(exp_str)
         if exp_dt is not None and exp_dt >= today:
-            lot = int(lotsize or 0)
+            lot = config.get_lot_size(index_name, expiry_date=exp_dt, db_lotsize=lotsize, ref_today=today)
             if exp_dt not in parsed or lot > 0:
                 parsed[exp_dt] = (exp_str, lot)
     return [(dt, parsed[dt][0], parsed[dt][1]) for dt in sorted(parsed)]
@@ -104,7 +104,7 @@ def resolve_active_index(db_path: str = OPENALGO_DB_PATH, min_dte: int = 2, toda
             "exchange": "BFO" if is_sensex else "NFO",
             "spot_symbol": underlying,
             "spot_exchange": "BSE_INDEX" if is_sensex else "NSE_INDEX",
-            "lot_size": 20 if is_sensex else 65,
+            "lot_size": config.get_lot_size(underlying, ref_today=ref_today),
             "expiry": None,
             "expiry_date": None,
             "dte": None,
@@ -136,7 +136,7 @@ def resolve_active_index(db_path: str = OPENALGO_DB_PATH, min_dte: int = 2, toda
                 "exchange": "BFO",
                 "spot_symbol": "SENSEX",
                 "spot_exchange": "BSE_INDEX",
-                "lot_size": s_lot if s_lot > 0 else 20,
+                "lot_size": config.get_lot_size("SENSEX", expiry_date=s_dt, db_lotsize=s_lot, ref_today=ref_today),
                 "expiry": sensex_exp_str,
                 "expiry_date": s_dt,
                 "dte": sensex_dte,
@@ -156,7 +156,7 @@ def resolve_active_index(db_path: str = OPENALGO_DB_PATH, min_dte: int = 2, toda
             "exchange": "NFO",
             "spot_symbol": "NIFTY",
             "spot_exchange": "NSE_INDEX",
-            "lot_size": n_lot if n_lot > 0 else 65,
+            "lot_size": config.get_lot_size("NIFTY", expiry_date=n_dt, db_lotsize=n_lot, ref_today=ref_today),
             "expiry": n_exp_str,
             "expiry_date": n_dt,
             "dte": n_dte,
@@ -173,7 +173,7 @@ def resolve_active_index(db_path: str = OPENALGO_DB_PATH, min_dte: int = 2, toda
             "exchange": "BFO",
             "spot_symbol": "SENSEX",
             "spot_exchange": "BSE_INDEX",
-            "lot_size": s_lot if s_lot > 0 else 20,
+            "lot_size": config.get_lot_size("SENSEX", expiry_date=s_dt, db_lotsize=s_lot, ref_today=ref_today),
             "expiry": sensex_exp_str,
             "expiry_date": s_dt,
             "dte": sensex_dte,
@@ -263,7 +263,7 @@ def _get_expiry_strikes(
 
     expiry_rows = [r for r in valid_rows if r[0] == selected_exp]
     selected_exp_str = expiry_rows[0][1]
-    lotsize = expiry_rows[0][4]
+    lotsize = config.get_lot_size(index_name, expiry_date=selected_exp, db_lotsize=expiry_rows[0][4])
 
     # Start near ATM/1-strike OTM and scan 12 strikes outward in one single batch
     otm_offset = 100 if index_name == "SENSEX" else 50
@@ -274,7 +274,7 @@ def _get_expiry_strikes(
         filtered = [r for r in expiry_rows if r[2] <= (spot - otm_offset)]
         filtered.sort(key=lambda x: x[2], reverse=True)
 
-    candidates = [(r[3], r[2], r[1], r[4]) for r in filtered[:12]]
+    candidates = [(r[3], r[2], r[1], lotsize) for r in filtered[:12]]
     return exchange, selected_exp_str, lotsize, candidates
 
 
@@ -423,9 +423,12 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
     )
     db_elapsed = time.perf_counter() - t0
 
-    if lotsize <= 0:
-        lotsize = resolved["lot_size"] if resolved else (20 if idx_in == "SENSEX" else 65)
     exp_dt = _parse_expiry_date(expiry_str)
+    lotsize = config.get_lot_size(
+        idx_in,
+        expiry_date=exp_dt or expiry_str,
+        db_lotsize=lotsize if lotsize > 0 else (resolved["lot_size"] if resolved else None),
+    )
     dte = (exp_dt - datetime.date.today()).days if exp_dt else (resolved["dte"] if resolved else None)
 
     if not candidates:
