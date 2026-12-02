@@ -3,6 +3,7 @@ import datetime
 import os
 import sys
 import time
+from zoneinfo import ZoneInfo
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if REPO_ROOT not in sys.path:
@@ -11,6 +12,9 @@ if REPO_ROOT not in sys.path:
 from broker_adapter import BrokerAdapter
 import config
 from engines.equity_intraday.screener import select_trending_sensex_stocks
+
+IST = ZoneInfo("Asia/Kolkata")
+MIN_FREEZE_BOX_BARS = 10     # Minimum finalized 3m bars in [10:15, 11:00) IST (15 full bars)
 
 LOG_FILE = os.path.join(REPO_ROOT, "equity_paper_trades_log.csv")
 EXPECTED_HEADER = [
@@ -112,8 +116,192 @@ def compute_ema(closes, period=9):
   return ema
 
 
-def current_candle_bucket():
-  now = datetime.datetime.now()
+def _now_ist() -> datetime.datetime:
+  """Returns current timezone-aware datetime in Asia/Kolkata (IST)."""
+  return datetime.datetime.now(IST)
+
+
+def _parse_candle_ts_ist(ts_val):
+  """Parses candle timestamp (str/datetime/epoch) into timezone-aware Asia/Kolkata datetime."""
+  if ts_val is None or ts_val == "":
+    return None
+  if isinstance(ts_val, datetime.datetime):
+    if ts_val.tzinfo is None:
+      return ts_val.replace(tzinfo=IST)
+    return ts_val.astimezone(IST)
+  if isinstance(ts_val, (int, float)):
+    try:
+      return datetime.datetime.fromtimestamp(float(ts_val), tz=IST)
+    except Exception:
+      return None
+
+  s = str(ts_val).strip()
+  if not s:
+    return None
+  try:
+    iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+    dt = datetime.datetime.fromisoformat(iso_s)
+    if dt.tzinfo is None:
+      return dt.replace(tzinfo=IST)
+    return dt.astimezone(IST)
+  except ValueError:
+    pass
+
+  for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M"):
+    try:
+      dt = datetime.datetime.strptime(s[:19], fmt)
+      return dt.replace(tzinfo=IST)
+    except ValueError:
+      continue
+  return None
+
+
+def _floor_3m_ist(dt: datetime.datetime) -> datetime.datetime:
+  """Floors an IST datetime to the start of its 3-minute candle bucket."""
+  dt_ist = dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+  floored_min = (dt_ist.minute // 3) * 3
+  return dt_ist.replace(minute=floored_min, second=0, microsecond=0)
+
+
+class FreezeBoxManager:
+  """Manages strict 10:15:00-11:00:00 IST Freeze Box construction, locking, and restart recovery."""
+
+  def __init__(
+      self,
+      symbol: str,
+      observe_start: datetime.time = datetime.time(10, 15, 0),
+      window_start: datetime.time = datetime.time(11, 0, 0),
+      min_bars: int = MIN_FREEZE_BOX_BARS,
+  ):
+    self.symbol = symbol
+    self.observe_start = observe_start
+    self.window_start = window_start
+    self.min_bars = int(min_bars)
+    self.base_high = None
+    self.base_low = None
+    self.locked = False
+    self.blocked = False
+    self.block_reason = None
+    self.seen_candle_ts = set()
+    self.freeze_candle_ts = set()
+
+  def lock(self, reason: str = "11:00:00_IST") -> bool:
+    """Locks Base High/Low at 11:00:00 IST and blocks dependent entries if bars are insufficient."""
+    if self.locked:
+      return not self.blocked
+    self.locked = True
+    bar_count = len(self.freeze_candle_ts)
+    has_bounds = (
+        self.base_high is not None
+        and self.base_low is not None
+        and self.base_high > 0
+        and self.base_low > 0
+        and self.base_high >= self.base_low
+    )
+    if not has_bounds or bar_count < self.min_bars:
+      self.blocked = True
+      self.block_reason = (
+          f"Insufficient Freeze Box history ({bar_count}/{self.min_bars} bars in "
+          f"[{self.observe_start.strftime('%H:%M:%S')}, {self.window_start.strftime('%H:%M:%S')}) IST) [{reason}]"
+      )
+      print(f"\n[FREEZE BOX BLOCKED | {self.symbol}] {self.block_reason} — entries blocked.")
+      return False
+
+    self.blocked = False
+    self.block_reason = None
+    print(
+        f"\n[FREEZE BOX LOCKED | {self.symbol}] Base [{self.base_low:.2f} - {self.base_high:.2f}] "
+        f"locked from {bar_count} finalized 3m bars ({reason})."
+    )
+    return True
+
+  def process_candle(self, candle: dict, allow_auto_lock: bool = True) -> str:
+    """
+    Processes a finalized 3m candle using its IST candle timestamp.
+    Returns status: 'ADDED_TO_BOX', 'DUPLICATE', 'IGNORED_LOCKED', 'POST_LOCK', 'PRE_BOX', or 'INVALID'.
+    """
+    candle_ts = _parse_candle_ts_ist(candle.get("timestamp"))
+    if candle_ts is None:
+      return "INVALID"
+
+    if candle_ts in self.seen_candle_ts:
+      return "DUPLICATE"
+
+    h = float(candle.get("high", 0.0) or 0.0)
+    l = float(candle.get("low", 0.0) or 0.0)
+    if h <= 0 or l <= 0 or h < l:
+      return "INVALID"
+
+    self.seen_candle_ts.add(candle_ts)
+    c_time = candle_ts.time()
+
+    if self.locked:
+      if c_time < self.window_start:
+        return "IGNORED_LOCKED"
+      return "POST_LOCK"
+
+    if self.observe_start <= c_time < self.window_start:
+      self.base_high = h if self.base_high is None else max(self.base_high, h)
+      self.base_low = l if self.base_low is None else min(self.base_low, l)
+      self.freeze_candle_ts.add(candle_ts)
+      return "ADDED_TO_BOX"
+
+    if c_time >= self.window_start:
+      if allow_auto_lock:
+        self.lock(reason="11:00:00_IST_BOUNDARY")
+      return "POST_LOCK"
+
+    return "PRE_BOX"
+
+  def reconstruct_from_history(
+      self,
+      hist_candles: list,
+      now_ist: datetime.datetime = None,
+      simulation_mode: bool = False,
+  ) -> list:
+    """Reconstructs today's Session VWAP bars and Freeze Box from historical 3m bars."""
+    ref_ist = now_ist if now_ist is not None else _now_ist()
+    if ref_ist.tzinfo is None:
+      ref_ist = ref_ist.replace(tzinfo=IST)
+    else:
+      ref_ist = ref_ist.astimezone(IST)
+
+    parsed_bars = []
+    seen_hist = set()
+    for c in hist_candles or []:
+      c_ts = _parse_candle_ts_ist(c.get("timestamp"))
+      if c_ts is None or c_ts.date() != ref_ist.date():
+        continue
+      if c_ts in seen_hist:
+        continue
+      seen_hist.add(c_ts)
+      parsed_bars.append((c_ts, c))
+
+    parsed_bars.sort(key=lambda item: item[0])
+    dedup_candles = []
+    for c_ts, c in parsed_bars:
+      c_copy = dict(c)
+      c_copy["timestamp"] = c_ts.strftime("%Y-%m-%d %H:%M:%S")
+      self.process_candle(c_copy, allow_auto_lock=False)
+      dedup_candles.append(c_copy)
+
+    if ref_ist.time() >= self.window_start or simulation_mode:
+      reason = "SIMULATION_INIT" if simulation_mode else "POST_1100_RESTART"
+      self.lock(reason=reason)
+
+    return dedup_candles
+
+  def can_trade(self) -> bool:
+    return (
+        self.locked
+        and not self.blocked
+        and self.base_high is not None
+        and self.base_low is not None
+    )
+
+
+def current_candle_bucket(now_ist=None):
+  now = now_ist if now_ist is not None else _now_ist()
   return (now.hour * 3600 + now.minute * 60 + now.second) // CANDLE_SEC
 
 
@@ -128,18 +316,22 @@ def check_volume_surge(candles, current_vol):
   return current_vol >= (VOLUME_SURGE_MULTIPLIER * avg_vol)
 
 
-def hydrate_symbol_history(broker, sym, exchange):
-  """Hydrates morning 3m candles from 09:15 AM, computing cumulative Session VWAP and configured Freeze Box boundaries."""
+def hydrate_symbol_history(broker, sym, exchange, now_ist=None, freeze_box=None, simulation_mode=False):
+  """Hydrates morning 3m candles from 09:15 AM, computing cumulative Session VWAP and IST Freeze Box boundaries."""
   hist_candles = broker.fetch_intraday_history(sym, exchange, interval="3m")
-  sum_pv = 0.0
-  sum_vol = 0.0
-  base_high = None
-  base_low = None
-
   obs_t = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "10:15"), datetime.time(10, 15))
   win_t = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "11:00"), datetime.time(11, 0))
 
-  for c in hist_candles:
+  fb = freeze_box or FreezeBoxManager(symbol=sym, observe_start=obs_t, window_start=win_t)
+  dedup_candles = fb.reconstruct_from_history(
+      hist_candles,
+      now_ist=now_ist,
+      simulation_mode=simulation_mode,
+  )
+
+  sum_pv = 0.0
+  sum_vol = 0.0
+  for c in dedup_candles:
     h = c["high"]
     l = c["low"]
     cl = c["close"]
@@ -148,20 +340,8 @@ def hydrate_symbol_history(broker, sym, exchange):
     sum_pv += typ_px * vol
     sum_vol += vol
 
-    ts = c.get("timestamp", "")
-    # Dynamically check if candle lies within configured Freeze Box (e.g., 10:15 - 11:00 AM)
-    try:
-      time_part = ts.split(" ")[1][:5] if " " in ts else ts[:5]
-      c_time = _parse_hhmm(time_part, None)
-    except Exception:
-      c_time = None
-
-    if c_time is not None and obs_t <= c_time < win_t:
-      base_high = h if base_high is None else max(base_high, h)
-      base_low = l if base_low is None else min(base_low, l)
-
-  session_vwap = round(sum_pv / sum_vol, 2) if sum_vol > 0 else (hist_candles[-1]["close"] if hist_candles else 0.0)
-  return hist_candles, sum_pv, sum_vol, session_vwap, base_high, base_low
+  session_vwap = round(sum_pv / sum_vol, 2) if sum_vol > 0 else (dedup_candles[-1]["close"] if dedup_candles else 0.0)
+  return dedup_candles, sum_pv, sum_vol, session_vwap, fb.base_high, fb.base_low, fb
 
 
 def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False):
@@ -235,10 +415,23 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
   print(f"   Resume State: {trades_today}/{max_trades} trades executed today (P&L: ₹{daily_pnl:.2f})")
   print("=" * 80 + "\n")
 
-  # 3. State Initialization & History Hydration
+  # 3. State Initialization & History Hydration (IST Freeze Box)
+  startup_ist = _now_ist()
+  fb_obs_start = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "10:15"), datetime.time(10, 15))
+  fb_win_start = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "11:00"), datetime.time(11, 0))
+  is_sim_mode = config.MODE == "SIMULATION"
+
   state = {}
   for sym in watch_symbols:
-    hist_c, sum_pv, sum_vol, vwap, bh, bl = hydrate_symbol_history(broker, sym, exchange)
+    fb = FreezeBoxManager(symbol=sym, observe_start=fb_obs_start, window_start=fb_win_start)
+    hist_c, sum_pv, sum_vol, vwap, bh, bl, fb = hydrate_symbol_history(
+        broker,
+        sym,
+        exchange,
+        now_ist=startup_ist,
+        freeze_box=fb,
+        simulation_mode=is_sim_mode,
+    )
     state[sym] = {
         "ticks": [],
         "candles": hist_c,
@@ -247,12 +440,14 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
         "session_vwap": vwap,
         "base_high": bh,
         "base_low": bl,
+        "freeze_box": fb,
         "candle_start_vol": 0.0,
         "last_quote": None,
     }
     bh_str = f"₹{bh:.2f}" if bh is not None else "PENDING"
     bl_str = f"₹{bl:.2f}" if bl is not None else "PENDING"
-    print(f"[{sym}] Hydrated {len(hist_c)} 3m candles | Session VWAP: ₹{vwap:.2f} | Base: [{bl_str} - {bh_str}]")
+    fb_status = "BLOCKED" if fb.blocked else ("LOCKED" if fb.locked else "OPEN")
+    print(f"[{sym}] Hydrated {len(hist_c)} 3m candles | Session VWAP: ₹{vwap:.2f} | Base: [{bl_str} - {bh_str}] ({fb_status})")
 
   # Position & Execution tracking variables
   in_trade = False
@@ -273,13 +468,14 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
 
   consecutive_quote_failures = 0
   feed_paused_logged = False
-  last_bucket = current_candle_bucket()
+  last_bucket = current_candle_bucket(startup_ist)
+  bucket_start_ist = _floor_3m_ist(startup_ist)
   discard_first_partial_bucket = config.MODE != "SIMULATION"
   sim_ticks_in_bucket = 0
 
   try:
     while True:
-      now = datetime.datetime.now()
+      now = _now_ist()
       now_t = now.time()
 
       # 4. Daily Kill-Switch Guard
@@ -477,30 +673,42 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
               break
             continue
 
-      # 8. 3-Minute Wall-Clock Candle Completion State Machine
-      curr_bucket = current_candle_bucket()
+      # 8. 3-Minute Wall-Clock Candle Completion State Machine (Asia/Kolkata candle timestamps)
+      curr_bucket = current_candle_bucket(now)
       candle_closed = False
+      closed_candle_ist = None
 
       if config.MODE == "SIMULATION":
         sim_ticks_in_bucket += 1
         if sim_ticks_in_bucket >= 4:
           candle_closed = True
           sim_ticks_in_bucket = 0
+          closed_candle_ist = _floor_3m_ist(now)
       else:
         if curr_bucket != last_bucket:
           last_bucket = curr_bucket
+          closed_candle_ist = bucket_start_ist
+          bucket_start_ist = _floor_3m_ist(now)
           if discard_first_partial_bucket:
             discard_first_partial_bucket = False
             for s in watch_symbols:
               state[s]["ticks"] = []
             print(f"\n[CANDLE SYNC] First truncated startup bucket discarded. Clean 3m aggregation engaged.")
+            if now_t >= fb_win_start:
+              for s in watch_symbols:
+                fb_s = state[s]["freeze_box"]
+                if not fb_s.locked:
+                  fb_s.lock(reason="11:00:00_IST")
             continue
           candle_closed = True
 
       if candle_closed:
         for sym in symbols_to_poll:
           st = state[sym]
+          fb = st["freeze_box"]
           if not st["ticks"]:
+            if not is_sim_mode and now_t >= fb.window_start and not fb.locked:
+              fb.lock(reason="11:00:00_IST")
             continue
 
           c_open = st["ticks"][0]
@@ -517,14 +725,24 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             c_volume = max(100.0, float(cur_vol - st["candle_start_vol"])) if cur_vol > st["candle_start_vol"] else 30000.0
           st["candle_start_vol"] = cur_vol
 
+          candle_ts_ist = closed_candle_ist or _floor_3m_ist(now)
           new_candle = {
-              "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+              "timestamp": candle_ts_ist.strftime("%Y-%m-%d %H:%M:%S"),
               "open": c_open,
               "high": c_high,
               "low": c_low,
               "close": c_close,
               "volume": c_volume,
           }
+
+          fb_status = fb.process_candle(new_candle, allow_auto_lock=not is_sim_mode)
+          if fb_status == "DUPLICATE":
+            continue
+          if not is_sim_mode and now_t >= fb.window_start and not fb.locked:
+            fb.lock(reason="11:00:00_IST")
+
+          st["base_high"] = fb.base_high
+          st["base_low"] = fb.base_low
           st["candles"].append(new_candle)
 
           # Update cumulative intraday Session VWAP
@@ -534,12 +752,10 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
           if st["sum_vol"] > 0:
             st["session_vwap"] = round(st["sum_pv"] / st["sum_vol"], 2)
 
-          # Freeze-Box tracking (configurable via EQUITY_OBSERVE_START - EQUITY_WINDOW_START)
-          if observe_start <= now_t < window_start:
-            st["base_high"] = c_high if st["base_high"] is None else max(st["base_high"], c_high)
-            st["base_low"] = c_low if st["base_low"] is None else min(st["base_low"], c_low)
+          if fb_status == "ADDED_TO_BOX":
             print(
-                f"\n[CANDLE CLOSE | {sym}] 3m: O:{c_open:.2f} H:{c_high:.2f} L:{c_low:.2f} C:{c_close:.2f} (Vol: {int(c_volume)})"
+                f"\n[CANDLE CLOSE | {sym}] 3m ({candle_ts_ist.strftime('%H:%M:%S')} IST): "
+                f"O:{c_open:.2f} H:{c_high:.2f} L:{c_low:.2f} C:{c_close:.2f} (Vol: {int(c_volume)})"
                 f" | Freeze Box: [{st['base_low']:.2f} - {st['base_high']:.2f}] | VWAP: ₹{st['session_vwap']:.2f}"
             )
 
@@ -599,8 +815,12 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                   continue
 
           # Hunting Window Entry Signals (configurable via EQUITY_WINDOW_START - EQUITY_WINDOW_END)
-          if not in_trade and window_start <= now_t < window_end:
-            if st["base_high"] is None or st["base_low"] is None:
+          if (
+              not in_trade
+              and window_start <= now_t < window_end
+              and (is_sim_mode or candle_ts_ist.time() >= fb.window_start)
+          ):
+            if not fb.can_trade():
               continue
 
             q = st["last_quote"]
