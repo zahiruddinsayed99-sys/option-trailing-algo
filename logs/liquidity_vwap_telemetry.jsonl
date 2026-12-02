@@ -1,0 +1,29 @@
+{"ts": "2026-11-30T11:11:20.913923", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T12:34:38.899828", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T12:54:53.215681", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:13:03.906270", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:14:30.278666", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:27:09.923667", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:42:13.588607", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:42:13.589612", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:42:44.817926", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:42:44.818414", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-11-30T13:42:44.818861", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84286.18, "pdl": 83208.33}
+{"ts": "2026-12-01T09:46:34.338683", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 85021.02, "pdl": 83767.0}
+{"ts": "2026-12-01T10:45:48.002239", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 85021.02, "pdl": 83767.0}
+{"ts": "2026-12-01T13:31:00.086394", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1024", "level_price": 84432.04, "sweep_extreme": 84399.05}
+{"ts": "2026-12-01T13:37:00.191256", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSL_1024"}
+{"ts": "2026-12-01T13:38:00.206464", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1057", "level_price": 84419.17, "sweep_extreme": 84459.84}
+{"ts": "2026-12-01T13:44:00.325601", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1057"}
+{"ts": "2026-12-01T14:02:23.290577", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1031", "level_price": 84364.15, "sweep_extreme": 84336.04}
+{"ts": "2026-12-01T14:08:00.931805", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSL_1031"}
+{"ts": "2026-12-01T14:09:00.977616", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1133", "level_price": 84353.61, "sweep_extreme": 84422.38}
+{"ts": "2026-12-01T14:15:01.122962", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1133"}
+{"ts": "2026-12-01T14:16:01.168725", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1105", "level_price": 84407.83, "sweep_extreme": 84464.32}
+{"ts": "2026-12-01T14:22:01.315868", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1105"}
+{"ts": "2026-12-01T14:23:01.341652", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1158", "level_price": 84339.07, "sweep_extreme": 84388.55}
+{"ts": "2026-12-01T14:29:00.004703", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1158"}
+{"ts": "2026-12-01T14:30:00.027921", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1117", "level_price": 84443.0, "sweep_extreme": 84491.17}
+{"ts": "2026-12-02T09:58:29.386576", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "NIFTY", "event": "PRE_MARKET_SET", "pdh": 26077.0, "pdl": 25864.0}
+{"ts": "2026-12-02T11:43:11.672358", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "NIFTY", "event": "PRE_MARKET_SET", "pdh": 26077.0, "pdl": 25864.0}
+{"ts": "2026-12-02T13:37:00.531254", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "FSL_0930", "level_price": 25648.2, "sweep_extreme": 25621.85}

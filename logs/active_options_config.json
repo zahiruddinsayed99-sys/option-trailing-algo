@@ -1,0 +1,19 @@
+{
+  "date": "2026-12-02",
+  "generated_at": "2026-12-02 09:58:19",
+  "index": "NIFTY",
+  "underlying": "NIFTY",
+  "exchange": "NFO",
+  "lot_size": 65,
+  "qty": 65,
+  "expiry": "08-DEC-26",
+  "dte": 6,
+  "direction": "PE",
+  "spot": 25635.5,
+  "candidate_strikes": [
+    "NIFTY08DEC2625300PE",
+    "NIFTY08DEC2625250PE",
+    "NIFTY08DEC2625200PE",
+    "NIFTY08DEC2625150PE"
+  ]
+}
