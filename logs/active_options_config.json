@@ -1,19 +1,19 @@
 {
-  "date": "2026-12-01",
-  "generated_at": "2026-12-01 10:45:37",
-  "index": "SENSEX",
-  "underlying": "SENSEX",
-  "exchange": "BFO",
-  "lot_size": 20,
-  "qty": 20,
-  "expiry": "03-DEC-26",
-  "dte": 2,
+  "date": "2026-12-02",
+  "generated_at": "2026-12-02 09:58:19",
+  "index": "NIFTY",
+  "underlying": "NIFTY",
+  "exchange": "NFO",
+  "lot_size": 65,
+  "qty": 65,
+  "expiry": "08-DEC-26",
+  "dte": 6,
   "direction": "PE",
-  "spot": 84433.96,
+  "spot": 25635.5,
   "candidate_strikes": [
-    "SENSEX03DEC2683800PE",
-    "SENSEX03DEC2683700PE",
-    "SENSEX03DEC2683600PE",
-    "SENSEX03DEC2683500PE"
+    "NIFTY08DEC2625300PE",
+    "NIFTY08DEC2625250PE",
+    "NIFTY08DEC2625200PE",
+    "NIFTY08DEC2625150PE"
   ]
 }
