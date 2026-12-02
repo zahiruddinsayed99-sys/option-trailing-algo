@@ -32,6 +32,9 @@ EXPECTED_HEADER = [
 ]
 CANDLE_SEC = 180             # Strict 3-minute wall-clock candles
 MAX_QUOTE_FAILURES = 10      # Circuit breaker threshold (~20-30s dead feed)
+MIDDAY_VOL_START = datetime.time(11, 0)
+MIDDAY_VOL_END = datetime.time(13, 30)
+MIDDAY_VOLUME_SURGE_MULT = 0.95
 
 
 def _parse_hhmm(hhmm_str, default_time):
@@ -284,6 +287,48 @@ def validate_order_capital_band(latest_valid_ltp, qty, min_cap=4000.0, max_cap=5
         f"Capital ₹{capital_required:.2f} (LTP ₹{float(latest_valid_ltp):.2f} * Qty {int(qty)}) outside [₹{float(min_cap):.0f}, ₹{float(max_cap):.0f}]",
     )
   return True, capital_required, "OK"
+
+
+def get_required_volume_multiplier(now_t: datetime.time, morning_mult: float = 1.3, midday_mult: float = MIDDAY_VOLUME_SURGE_MULT) -> float:
+  """Returns 1.3x Vol SMA20 during Morning (09:30-11:00 IST) and 0.95x during Midday (11:00-13:30 IST)."""
+  if MIDDAY_VOL_START <= now_t <= MIDDAY_VOL_END:
+    return float(midday_mult)
+  return float(morning_mult)
+
+
+def evaluate_confluence_conditions(
+    c_open: float,
+    c_close: float,
+    session_vwap: float,
+    ema9: float,
+    ema21: float,
+    closes_count: int,
+    c_volume: float,
+    vol_sma20: float,
+    now_t: datetime.time,
+    morning_vol_mult: float = 1.3,
+    midday_vol_mult: float = MIDDAY_VOLUME_SURGE_MULT,
+    max_ema_ext_pct: float = 0.08,
+) -> dict:
+  """Evaluates strike-chart VWAP, 9/21 EMA, Close > Open, extension, and session-calibrated Vol SMA20."""
+  eff_vol_mult = get_required_volume_multiplier(
+      now_t, morning_mult=morning_vol_mult, midday_mult=midday_vol_mult
+  )
+  cond_vwap = session_vwap > 0 and c_close > session_vwap
+  cond_ema = closes_count >= 21 and ema9 > ema21 and c_close > ema9
+  cond_bullish = c_close > c_open
+  cond_vol = vol_sma20 > 0 and c_volume >= (eff_vol_mult * vol_sma20)
+  cond_ext = ema9 > 0 and c_close <= (ema9 * (1.0 + max_ema_ext_pct))
+  cond_non_depth = cond_vwap and cond_ema and cond_bullish and cond_vol and cond_ext
+  return {
+      "cond_vwap": cond_vwap,
+      "cond_ema": cond_ema,
+      "cond_bullish": cond_bullish,
+      "cond_vol": cond_vol,
+      "cond_ext": cond_ext,
+      "cond_non_depth": cond_non_depth,
+      "eff_vol_mult": eff_vol_mult,
+  }
 
 
 def compute_initial_sl(entry_price, candles, ema21=0.0, max_sl_pct=0.25):
@@ -922,11 +967,28 @@ def run_v3_engine(auto_mode=False):
               f" | Vol:{vol_ratio:.2f}x | Spr:{sp_disp}"
           )
 
-          cond_vwap = session_vwap > 0 and c_close > session_vwap
-          cond_ema = len(closes) >= 21 and ema9 > ema21 and c_close > ema9
-          cond_vol = vol_sma20 > 0 and c_volume >= (vol_surge_mult * vol_sma20)
-          cond_ext = ema9 > 0 and c_close <= (ema9 * (1.0 + max_ema_ext_pct))
-          cond_non_depth = cond_vwap and cond_ema and cond_vol and cond_ext
+          midday_vol_mult = float(getattr(config, "MIDDAY_VOLUME_SURGE_MULT", MIDDAY_VOLUME_SURGE_MULT))
+          conf = evaluate_confluence_conditions(
+              c_open=c_open,
+              c_close=c_close,
+              session_vwap=session_vwap,
+              ema9=ema9,
+              ema21=ema21,
+              closes_count=len(closes),
+              c_volume=c_volume,
+              vol_sma20=vol_sma20,
+              now_t=now_t,
+              morning_vol_mult=vol_surge_mult,
+              midday_vol_mult=midday_vol_mult,
+              max_ema_ext_pct=max_ema_ext_pct,
+          )
+          cond_vwap = conf["cond_vwap"]
+          cond_ema = conf["cond_ema"]
+          cond_bullish = conf["cond_bullish"]
+          cond_vol = conf["cond_vol"]
+          cond_ext = conf["cond_ext"]
+          cond_non_depth = conf["cond_non_depth"]
+          eff_vol_mult = conf["eff_vol_mult"]
 
           cond_spread = False
           if cond_non_depth:
@@ -1000,8 +1062,10 @@ def run_v3_engine(auto_mode=False):
               )
           elif cond_vwap and cond_ema:
             reasons = []
+            if not cond_bullish:
+              reasons.append(f"Bearish/Doji C:{c_close:.2f} <= O:{c_open:.2f}")
             if not cond_vol:
-              reasons.append(f"Vol {vol_ratio:.2f}x < {vol_surge_mult}x")
+              reasons.append(f"Vol {vol_ratio:.2f}x < {eff_vol_mult:.2f}x")
             if not cond_ext:
               reasons.append(f"Ext {ext_pct:+.1f}% > +{max_ema_ext_pct*100:.0f}% (wait 9EMA pullback)")
             if not cond_spread:
