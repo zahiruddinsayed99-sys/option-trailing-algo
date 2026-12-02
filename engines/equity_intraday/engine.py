@@ -1,5 +1,6 @@
 import csv
 import datetime
+import math
 import os
 import sys
 import time
@@ -15,6 +16,15 @@ from engines.equity_intraday.screener import select_trending_sensex_stocks
 
 IST = ZoneInfo("Asia/Kolkata")
 MIN_FREEZE_BOX_BARS = 10     # Minimum finalized 3m bars in [10:15, 11:00) IST (15 full bars)
+
+FEED_LIVE = "FEED_LIVE"
+FEED_STALE = "FEED_STALE"
+FEED_RECOVERING = "FEED_RECOVERING"
+FEED_DEAD = "FEED_DEAD"
+FEED_STALE_THRESHOLD_SEC = 15.0
+FEED_DEAD_TIMEOUT_SEC = 35.0
+FEED_RECOVERY_COOLDOWN_SEC = 5.0
+FEED_MAX_RECOVERY_ATTEMPTS = 3
 
 LOG_FILE = os.path.join(REPO_ROOT, "equity_paper_trades_log.csv")
 EXPECTED_HEADER = [
@@ -300,6 +310,290 @@ class FreezeBoxManager:
     )
 
 
+def _parse_exchange_ts_ist(ts_val, ref_ist: datetime.datetime = None):
+  """Parses quote exchange timestamp (ISO, date+time, HH:MM:SS, or epoch) into IST datetime."""
+  if ts_val is None or ts_val == "":
+    return None
+  parsed = _parse_candle_ts_ist(ts_val)
+  if parsed is not None:
+    return parsed
+  s = str(ts_val).strip()
+  ref = ref_ist or _now_ist()
+  for fmt in ("%H:%M:%S", "%H:%M"):
+    try:
+      t = datetime.datetime.strptime(s[:8], fmt).time()
+      return datetime.datetime.combine(ref.date(), t, tzinfo=IST)
+    except ValueError:
+      continue
+  return None
+
+
+class EquityFeedHealthMachine:
+  """Per-symbol 4-state feed-health state machine (FEED_LIVE, FEED_STALE, FEED_RECOVERING, FEED_DEAD)."""
+
+  def __init__(
+      self,
+      symbols=None,
+      stale_threshold_sec: float = FEED_STALE_THRESHOLD_SEC,
+      dead_timeout_sec: float = FEED_DEAD_TIMEOUT_SEC,
+      recovery_cooldown_sec: float = FEED_RECOVERY_COOLDOWN_SEC,
+      max_recovery_attempts: int = FEED_MAX_RECOVERY_ATTEMPTS,
+  ):
+    self.stale_threshold_sec = float(stale_threshold_sec)
+    self.dead_timeout_sec = float(dead_timeout_sec)
+    self.recovery_cooldown_sec = float(recovery_cooldown_sec)
+    self.max_recovery_attempts = int(max_recovery_attempts)
+    self._symbols = {}
+    for sym in (symbols or []):
+      self._ensure(sym)
+
+  def _ensure(self, sym: str) -> dict:
+    if sym not in self._symbols:
+      self._symbols[sym] = {
+          "state": FEED_LIVE,
+          "last_exchange_ts": None,
+          "last_local_recv_ts": None,
+          "last_local_recv_mono": None,
+          "last_valid_ltp": None,
+          "stale_since_mono": None,
+          "recovery_attempts": 0,
+          "last_recovery_mono": None,
+          "last_reject_reason": None,
+      }
+    return self._symbols[sym]
+
+  def get_record(self, sym: str) -> dict:
+    return dict(self._ensure(sym))
+
+  def get_state(self, sym: str) -> str:
+    return self._ensure(sym)["state"]
+
+  def is_live(self, sym: str) -> bool:
+    rec = self._ensure(sym)
+    return rec["state"] == FEED_LIVE and rec["last_valid_ltp"] is not None
+
+  def validate_quote(self, sym: str, q, now_ist: datetime.datetime = None):
+    """Validates quote structure, LTP (>0 and finite), freshness, and exchange timestamp."""
+    ref_ist = now_ist or _now_ist()
+    if ref_ist.tzinfo is None:
+      ref_ist = ref_ist.replace(tzinfo=IST)
+    else:
+      ref_ist = ref_ist.astimezone(IST)
+
+    if not isinstance(q, dict):
+      return False, "empty_or_non_dict_quote", None
+    if q.get("stale_cache"):
+      return False, "stale_cache_flag", None
+
+    raw_ltp = q.get("ltp")
+    if isinstance(raw_ltp, bool) or raw_ltp is None:
+      return False, "missing_ltp", None
+    try:
+      ltp = float(raw_ltp)
+    except (TypeError, ValueError):
+      return False, "non_numeric_ltp", None
+    if math.isnan(ltp) or math.isinf(ltp) or ltp <= 0.0:
+      return False, f"invalid_ltp({ltp})", None
+
+    ex_raw = q.get("exchange_ts") or q.get("timestamp") or q.get("ltt")
+    ex_ts = _parse_exchange_ts_ist(ex_raw, ref_ist=ref_ist)
+    if ex_ts is not None:
+      ex_age = (ref_ist - ex_ts).total_seconds()
+      if ex_age > self.stale_threshold_sec:
+        return False, f"stale_exchange_ts({ex_age:.1f}s)", ex_ts
+      rec = self._ensure(sym)
+      if rec["last_exchange_ts"] is not None and ex_ts < rec["last_exchange_ts"]:
+        return False, "out_of_order_exchange_ts", ex_ts
+
+    return True, ltp, ex_ts
+
+  def process_quote(
+      self,
+      sym: str,
+      q,
+      now_ist: datetime.datetime = None,
+      now_mono: float = None,
+  ) -> str:
+    """Evaluates an incoming quote and transitions per-symbol feed state."""
+    ref_ist = now_ist or _now_ist()
+    if ref_ist.tzinfo is None:
+      ref_ist = ref_ist.replace(tzinfo=IST)
+    else:
+      ref_ist = ref_ist.astimezone(IST)
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    rec = self._ensure(sym)
+
+    ok, result, ex_ts = self.validate_quote(sym, q, now_ist=ref_ist)
+    if ok:
+      prev_state = rec["state"]
+      rec["state"] = FEED_LIVE
+      rec["last_local_recv_ts"] = ref_ist
+      rec["last_local_recv_mono"] = now_m
+      rec["last_valid_ltp"] = result
+      if ex_ts is not None:
+        rec["last_exchange_ts"] = ex_ts
+      rec["stale_since_mono"] = None
+      rec["recovery_attempts"] = 0
+      rec["last_reject_reason"] = None
+      if prev_state != FEED_LIVE:
+        print(f"\n[FEED RESUMED | {sym}] {prev_state} -> FEED_LIVE @ ₹{result:.2f}")
+      return FEED_LIVE
+
+    rec["last_reject_reason"] = str(result)
+    if rec["stale_since_mono"] is None:
+      rec["stale_since_mono"] = now_m
+    stale_age = now_m - rec["stale_since_mono"]
+
+    if rec["state"] == FEED_LIVE:
+      rec["state"] = FEED_STALE
+      print(f"\n[FEED STALE | {sym}] FEED_LIVE -> FEED_STALE (reason={result})")
+    elif rec["state"] in (FEED_STALE, FEED_RECOVERING):
+      if stale_age >= self.dead_timeout_sec and rec["recovery_attempts"] >= self.max_recovery_attempts:
+        rec["state"] = FEED_DEAD
+        print(
+            f"\n[FEED DEAD | {sym}] Persistent dead feed ({stale_age:.1f}s, "
+            f"{rec['recovery_attempts']} recovery attempts, last={result})"
+        )
+    return rec["state"]
+
+  def attempt_recovery(
+      self,
+      sym: str,
+      broker,
+      exchange: str,
+      now_ist: datetime.datetime = None,
+      now_mono: float = None,
+  ) -> str:
+    """Attempts controlled resubscription + cooldown-respecting REST fallback for stale/recovering feeds."""
+    rec = self._ensure(sym)
+    if rec["state"] in (FEED_LIVE, FEED_DEAD):
+      return rec["state"]
+
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    if rec["state"] == FEED_STALE:
+      rec["state"] = FEED_RECOVERING
+
+    if rec["last_recovery_mono"] is not None and (now_m - rec["last_recovery_mono"]) < self.recovery_cooldown_sec:
+      return rec["state"]
+
+    rec["last_recovery_mono"] = now_m
+    rec["recovery_attempts"] += 1
+
+    # 1. Approved WebSocket resubscription path
+    if getattr(broker, "ws_connected", False) and getattr(broker, "client", None):
+      try:
+        if hasattr(broker, "resubscribe_quote"):
+          broker.resubscribe_quote(sym, exchange)
+        else:
+          with getattr(broker, "_sub_lock", _NullLock()):
+            if hasattr(broker, "subscribed"):
+              broker.subscribed.discard((sym, exchange))
+          if hasattr(broker, "ensure_subscribed"):
+            broker.ensure_subscribed(sym, exchange)
+      except Exception:
+        pass
+
+    # 2. Controlled REST fallback strictly honoring rate-limit cooldown
+    rate_limited = bool(getattr(broker, "is_rate_limited", None) and broker.is_rate_limited())
+    if not rate_limited:
+      try:
+        probe_q = broker.get_quote(sym, exchange, advance_sim=False, allow_rest=True, for_order_entry=True)
+        if probe_q is not None:
+          new_state = self.process_quote(sym, probe_q, now_ist=now_ist, now_mono=now_m)
+          if new_state == FEED_LIVE:
+            return FEED_LIVE
+      except Exception:
+        pass
+
+    stale_age = now_m - (rec["stale_since_mono"] if rec["stale_since_mono"] is not None else now_m)
+    if stale_age >= self.dead_timeout_sec and rec["recovery_attempts"] >= self.max_recovery_attempts:
+      rec["state"] = FEED_DEAD
+      print(
+          f"\n[FEED DEAD | {sym}] Recovery failed after {rec['recovery_attempts']} attempts "
+          f"({stale_age:.1f}s stale)"
+      )
+    return rec["state"]
+
+
+class _NullLock:
+  def __enter__(self):
+    return self
+
+  def __exit__(self, exc_type, exc, tb):
+    return False
+
+
+def _verify_protective_exit(broker, sym: str, exchange: str, exit_resp, strategy: str = "V1_Equity_Intraday_Engine"):
+  """Verifies protective exit order response and broker position status before marking closed."""
+  if not isinstance(exit_resp, dict) or exit_resp.get("status") != "success":
+    return False, f"Exit order failed/rejected: {exit_resp}"
+
+  orderid = str(exit_resp.get("orderid") or "").strip()
+  if not orderid:
+    return False, "Missing orderid in exit response"
+
+  if getattr(broker, "mode", "").upper() == "SIMULATION" or orderid.startswith("SIM-"):
+    return True, f"SIM_VERIFIED:{orderid}"
+
+  client = getattr(broker, "client", None)
+  if client is None:
+    return False, "Broker client unavailable for exit verification"
+
+  # 1. Verify order status via orderstatus() or orderbook()
+  order_status = None
+  try:
+    if hasattr(client, "orderstatus"):
+      st_resp = client.orderstatus(order_id=orderid, strategy=strategy)
+      if isinstance(st_resp, dict):
+        data = st_resp.get("data", st_resp)
+        if isinstance(data, dict):
+          order_status = str(data.get("order_status") or data.get("status") or "").strip().lower()
+    if not order_status and hasattr(client, "orderbook"):
+      ob = client.orderbook()
+      orders = []
+      if isinstance(ob, dict):
+        d = ob.get("data", {})
+        orders = d.get("orders", []) if isinstance(d, dict) else (d if isinstance(d, list) else [])
+      for o in orders:
+        if isinstance(o, dict) and str(o.get("orderid", "")) == orderid:
+          order_status = str(o.get("order_status") or o.get("status") or "").strip().lower()
+          break
+  except Exception as exc:
+    return False, f"Order status verification error: {exc}"
+
+  if order_status in ("rejected", "cancelled", "canceled", "failed", "open", "pending", "trigger pending"):
+    return False, f"Order {orderid} not completed (status={order_status})"
+  if order_status and order_status not in ("complete", "completed", "filled", "executed", "success", "traded"):
+    return False, f"Unexpected order status for {orderid}: {order_status}"
+
+  # 2. Verify broker net position is 0 via openposition() or positionbook()
+  try:
+    if hasattr(client, "openposition"):
+      pos_resp = client.openposition(strategy=strategy, symbol=sym, exchange=exchange, product="MIS")
+      if isinstance(pos_resp, dict):
+        if pos_resp.get("status") == "error":
+          return False, f"openposition error: {pos_resp.get('message')}"
+        data = pos_resp.get("data", pos_resp)
+        if isinstance(data, dict):
+          net_qty = int(float(data.get("quantity") or data.get("netqty") or data.get("net_quantity") or 0))
+          if net_qty != 0:
+            return False, f"Broker openposition still open for {sym}: netqty={net_qty}"
+    elif hasattr(client, "positionbook"):
+      pb = client.positionbook()
+      if isinstance(pb, dict):
+        rows = pb.get("data", [])
+        if isinstance(rows, list):
+          for row in rows:
+            if isinstance(row, dict) and str(row.get("symbol", "")).upper() == sym.upper():
+              net_qty = int(float(row.get("quantity") or row.get("netqty") or row.get("net_quantity") or 0))
+              if net_qty != 0:
+                return False, f"Broker positionbook still open for {sym}: netqty={net_qty}"
+  except Exception as exc:
+    return False, f"Position verification error: {exc}"
+
+  return True, f"VERIFIED:{orderid}:{order_status or 'ok'}"
+
+
 def current_candle_bucket(now_ist=None):
   now = now_ist if now_ist is not None else _now_ist()
   return (now.hour * 3600 + now.minute * 60 + now.second) // CANDLE_SEC
@@ -466,8 +760,9 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
   hard_target = 0.0
   cost_buffer_pts = 0.0
 
-  consecutive_quote_failures = 0
+  feed_health = EquityFeedHealthMachine(symbols=watch_symbols)
   feed_paused_logged = False
+  last_failsafe_exit_mono = 0.0
   last_bucket = current_candle_bucket(startup_ist)
   bucket_start_ist = _floor_3m_ist(startup_ist)
   discard_first_partial_bucket = config.MODE != "SIMULATION"
@@ -513,17 +808,25 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
         print(f"\n[WINDOW CLOSED] Past {window_end.strftime('%H:%M')} entry cutoff with no active position.")
         break
 
-      # 6. Quote Polling & Depth Validation
+      # 6. Quote Polling & 4-State Feed-Health State Machine
       symbols_to_poll = [active_sym] if in_trade else watch_symbols
-      quote_received = False
+      any_live_quote = False
+      now_m = time.monotonic()
 
       for sym in symbols_to_poll:
         st = state[sym]
         q = broker.get_quote(sym, exchange)
-        if q and q.get("ltp", 0) > 0:
-          quote_received = True
+        f_state = feed_health.process_quote(sym, q, now_ist=now, now_mono=now_m)
+        if f_state != FEED_LIVE:
+          f_state = feed_health.attempt_recovery(sym, broker, exchange, now_ist=now, now_mono=now_m)
+          if f_state == FEED_LIVE:
+            rec = feed_health.get_record(sym)
+            q = {"ltp": rec["last_valid_ltp"], "valid_depth": False, "spread": 999.0}
+
+        if f_state == FEED_LIVE and isinstance(q, dict) and float(q.get("ltp", 0) or 0) > 0:
+          any_live_quote = True
           st["last_quote"] = q
-          ltp = q["ltp"]
+          ltp = float(q["ltp"])
           st["ticks"].append(ltp)
           if st["candle_start_vol"] == 0:
             st["candle_start_vol"] = q.get("volume", 0.0)
@@ -544,8 +847,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                 flush=True,
             )
 
-      if quote_received:
-        consecutive_quote_failures = 0
+      if any_live_quote:
         if feed_paused_logged:
           print("\n[FEED RESUMED] Live equity quotes restored.")
           feed_paused_logged = False
@@ -553,38 +855,42 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
         if not feed_paused_logged:
           print("\n[FEED PAUSED - 429 COOLDOWN] Waiting on passive WebSocket ticks (sleeping 5s)...")
           feed_paused_logged = True
-        time.sleep(5.0)
-        continue
+        if not (in_trade and feed_health.get_state(active_sym) == FEED_DEAD):
+          time.sleep(5.0)
+          continue
       else:
         feed_paused_logged = False
-        consecutive_quote_failures += 1
-        if consecutive_quote_failures >= MAX_QUOTE_FAILURES:
-          print(f"\n[CRITICAL FEED ALERT] {consecutive_quote_failures} consecutive quote failures!")
-          if in_trade:
-            print(f"[FAIL-SAFE EXIT] Attempting verified MARKET exit on {active_sym} due to dead feed...")
-            exit_action = "SELL" if direction == "LONG" else "BUY"
-            exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
-            if exit_resp and exit_resp.get("status") == "success":
-              last_ltp = state[active_sym]["last_quote"]["ltp"] if state[active_sym]["last_quote"] else entry_price
-              exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else last_ltp
-              if direction == "LONG":
-                gross = round((exit_px - entry_price) * qty, 2)
-              else:
-                gross = round((entry_price - exit_px) * qty, 2)
-              net = round(gross - charges_per_trade, 2)
-              daily_pnl = round(daily_pnl + net, 2)
-              trades_today += 1
-              ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-              log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, highest_stage, "FAILSAFE_DEAD_FEED", gross, net, daily_pnl])
-              print(f"[EXIT EXECUTED] Dead-feed emergency exit confirmed: {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
-              in_trade = False
-              active_sym = None
-              break
-            else:
-              print(f"[CRITICAL ERROR] Fail-safe exit order rejected or unreachable. Position remains active!")
 
-      # 7. In-Trade Live Tick Trailing & Exit Evaluation
-      if in_trade and state[active_sym]["last_quote"]:
+      if in_trade and feed_health.get_state(active_sym) == FEED_DEAD:
+        if (now_m - last_failsafe_exit_mono) >= FEED_RECOVERY_COOLDOWN_SEC:
+          last_failsafe_exit_mono = now_m
+          print(f"\n[FAIL-SAFE EXIT] Persistent FEED_DEAD on {active_sym}. Placing protective MARKET exit...")
+          exit_action = "SELL" if direction == "LONG" else "BUY"
+          exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
+          ok_verified, verify_msg = _verify_protective_exit(
+              broker, active_sym, exchange, exit_resp, strategy="V1_Equity_Intraday_Engine"
+          )
+          if ok_verified:
+            last_ltp = state[active_sym]["last_quote"]["ltp"] if state[active_sym]["last_quote"] else entry_price
+            exit_px = exit_resp["fill_price"] if exit_resp.get("fill_price", 0) > 0 else last_ltp
+            if direction == "LONG":
+              gross = round((exit_px - entry_price) * qty, 2)
+            else:
+              gross = round((entry_price - exit_px) * qty, 2)
+            net = round(gross - charges_per_trade, 2)
+            daily_pnl = round(daily_pnl + net, 2)
+            trades_today += 1
+            ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
+            log_trade([ts_str, active_sym, direction, qty, entry_price, exit_px, stop_loss, highest_stage, "FAILSAFE_DEAD_FEED", gross, net, daily_pnl])
+            print(f"[EXIT VERIFIED] Dead-feed protective exit confirmed ({verify_msg}): {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
+            in_trade = False
+            active_sym = None
+            break
+          else:
+            print(f"[CRITICAL FAILSAFE PENDING | {active_sym}] {verify_msg} — keeping in_trade=True and retrying!")
+
+      # 7. In-Trade Live Tick Trailing & Exit Evaluation (strictly blocked on non-LIVE feeds)
+      if in_trade and feed_health.is_live(active_sym) and state[active_sym]["last_quote"]:
         curr_ltp = state[active_sym]["last_quote"]["ltp"]
         exit_triggered = False
         exit_reason = None
@@ -760,7 +1066,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             )
 
           # In-Trade Stage 2 Trailing stop adjustments (Swing low/high & 9 EMA)
-          if in_trade and sym == active_sym and stage == "STAGE_2":
+          if in_trade and sym == active_sym and stage == "STAGE_2" and feed_health.is_live(sym):
             closes = [c["close"] for c in st["candles"]]
             ema9 = compute_ema(closes, period=9)
 
@@ -820,7 +1126,7 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
               and window_start <= now_t < window_end
               and (is_sim_mode or candle_ts_ist.time() >= fb.window_start)
           ):
-            if not fb.can_trade():
+            if not fb.can_trade() or not feed_health.is_live(sym):
               continue
 
             q = st["last_quote"]
