@@ -25,3 +25,5 @@
 {"ts": "2026-12-01T14:29:00.004703", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSH_1158"}
 {"ts": "2026-12-01T14:30:00.027921", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSH_1117", "level_price": 84443.0, "sweep_extreme": 84491.17}
 {"ts": "2026-12-02T09:58:29.386576", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "NIFTY", "event": "PRE_MARKET_SET", "pdh": 26077.0, "pdl": 25864.0}
+{"ts": "2026-12-02T11:43:11.672358", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "NIFTY", "event": "PRE_MARKET_SET", "pdh": 26077.0, "pdl": 25864.0}
+{"ts": "2026-12-02T13:37:00.531254", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "FSL_0930", "level_price": 25648.2, "sweep_extreme": 25621.85}
