@@ -27,6 +27,7 @@ def run_synthetic_forward_test() -> None:
         telemetry_log_path=forward_test_log,
     )
     broker = SharedBrokerBridge(cfg, offline_sim=True)
+    broker.sim_option_vwap = 68.0  # Strike-chart Option VWAP < entry premiums (75.0 / 78.0)
 
     today = date(2026, 11, 30)
     # Verify MIN_DTE=2 rotation: SENSEX has 1 DTE (blocked) -> rotates cleanly to NIFTY (3 DTE)
@@ -52,42 +53,45 @@ def run_synthetic_forward_test() -> None:
 
     # 09:15 - 09:29 Opening Cooldown (drifting near 25510)
     for i in range(15):
-        bars.append((Candle(t + timedelta(minutes=i), 25515, 25525, 25495, 25505, 12000), 140.0))
+        bars.append((Candle(t + timedelta(minutes=i), 25515, 25525, 25495, 25505, 0.0), 70.0))
 
-    # 09:30 - 09:34 Morning PDL Sweep at 25480 -> wick to 25468 -> Green candle breaks prior Red high & reclaims VWAP
+    # 09:30 - 09:34 Morning PDL Sweep at 25480 -> wick to 25468 (0.047%) -> Green candle breaks prior Red high & reclaims PDL
     bars.extend([
-        (Candle(datetime(2026, 11, 30, 9, 30), 25505, 25508, 25485, 25488, 15000), 132.0),
-        (Candle(datetime(2026, 11, 30, 9, 31), 25488, 25490, 25468, 25474, 22000), 124.0),  # PDL Swept (25468 < 25480)
-        (Candle(datetime(2026, 11, 30, 9, 32), 25474, 25492, 25472, 25486, 19000), 130.0),  # Green hold
-        (Candle(datetime(2026, 11, 30, 9, 33), 25486, 25488, 25478, 25480, 14000), 127.0),  # Prior Red candle (high=25488)
-        (Candle(datetime(2026, 11, 30, 9, 34), 25480, 25515, 25479, 25512, 28000), 145.0),  # Green close > 25488 & > VWAP -> CE BUY
+        (Candle(datetime(2026, 11, 30, 9, 30), 25505, 25508, 25485, 25488, 0.0), 66.0),
+        (Candle(datetime(2026, 11, 30, 9, 31), 25488, 25490, 25468, 25474, 0.0), 62.0),  # PDL Swept (25468 < 25480)
+        (Candle(datetime(2026, 11, 30, 9, 32), 25474, 25492, 25472, 25486, 0.0), 65.0),  # Green hold
+        (Candle(datetime(2026, 11, 30, 9, 33), 25486, 25488, 25478, 25480, 0.0), 64.0),  # Prior Red candle (high=25488)
+        (Candle(datetime(2026, 11, 30, 9, 34), 25480, 25494, 25479, 25492, 0.0), 75.0),  # Green close > 25488 & > PDL (opt_risk=13.5 <= 25%) -> CE BUY
     ])
 
     # 09:35 - 09:37 Rally to +1.5R breakeven and +3.0R target
     bars.extend([
-        (Candle(datetime(2026, 11, 30, 9, 35), 25512, 25535, 25510, 25532, 24000), 156.0),
-        (Candle(datetime(2026, 11, 30, 9, 36), 25532, 25560, 25530, 25558, 26000), 182.0),  # >= +1.5R (BE Armed)
-        (Candle(datetime(2026, 11, 30, 9, 37), 25558, 25595, 25555, 25592, 30000), 220.0),  # >= +3.0R (Target Hit)
+        (Candle(datetime(2026, 11, 30, 9, 35), 25492, 25515, 25490, 25512, 0.0), 86.0),
+        (Candle(datetime(2026, 11, 30, 9, 36), 25512, 25540, 25510, 25538, 0.0), 98.0),   # >= +1.5R (95.25 -> BE Armed)
+        (Candle(datetime(2026, 11, 30, 9, 37), 25538, 25575, 25535, 25572, 0.0), 118.0),  # >= +3.0R (115.50 -> Target Hit)
     ])
 
     # 12:00 - 12:11 Midday Fresh Swing High formation at 25600
     mid_t = datetime(2026, 11, 30, 12, 0)
     mid_prices = [25575, 25582, 25588, 25594, 25598, 25600, 25595, 25589, 25584, 25580, 25576, 25572]
     for i, p in enumerate(mid_prices):
-        bars.append((Candle(mid_t + timedelta(minutes=i), p - 2, p, p - 5, p - 1, 9000), 150.0))
+        bars.append((Candle(mid_t + timedelta(minutes=i), p - 2, p, p - 5, p - 1, 0.0), 72.0))
 
-    # 13:40 - 13:44 Afternoon Sweep of Fresh Swing High (25600) + VWAP breakdown -> PE Entry
+    # 13:40 - 13:45 Afternoon Sweep of Fresh Swing High (25600) + pure spot reclaim -> PE Entry
     bars.extend([
-        (Candle(datetime(2026, 11, 30, 13, 40), 25585, 25608, 25584, 25598, 21000), 135.0),  # FSH Swept (25608 > 25600)
-        (Candle(datetime(2026, 11, 30, 13, 41), 25598, 25602, 25590, 25596, 16000), 138.0),  # Red candle
-        (Candle(datetime(2026, 11, 30, 13, 42), 25596, 25599, 25592, 25598, 15000), 136.0),  # Green hold (low=25592)
-        (Candle(datetime(2026, 11, 30, 13, 43), 25598, 25599, 25522, 25525, 29000), 178.0),  # Red close < 25592 & < VWAP -> PE BUY
-        (Candle(datetime(2026, 11, 30, 13, 44), 25525, 25530, 25490, 25495, 25000), 248.0),  # +1.5R BE Armed
-        (Candle(datetime(2026, 11, 30, 13, 45), 25495, 25500, 25455, 25460, 27000), 315.0),  # +3.0R Target Hit
+        (Candle(datetime(2026, 11, 30, 13, 40), 25585, 25608, 25584, 25598, 0.0), 68.0),  # FSH Swept (25608 > 25600)
+        (Candle(datetime(2026, 11, 30, 13, 41), 25598, 25602, 25590, 25596, 0.0), 70.0),  # Red candle
+        (Candle(datetime(2026, 11, 30, 13, 42), 25596, 25599, 25592, 25595, 0.0), 69.0),  # Wait -> Green hold next:
+    ])
+    bars[-1] = (Candle(datetime(2026, 11, 30, 13, 42), 25592, 25599, 25590, 25597, 0.0), 69.0)  # Green hold (low=25590)
+    bars.extend([
+        (Candle(datetime(2026, 11, 30, 13, 43), 25597, 25598, 25580, 25582, 0.0), 78.0),  # Red close < 25590 & < FSH (opt_risk=14.5 <= 25%, loss=942.5 <= 1200) -> PE BUY
+        (Candle(datetime(2026, 11, 30, 13, 44), 25582, 25584, 25545, 25550, 0.0), 102.0),  # +1.5R BE Armed (99.75)
+        (Candle(datetime(2026, 11, 30, 13, 45), 25550, 25552, 25510, 25515, 0.0), 124.0),  # +3.0R Target Hit (121.50)
     ])
 
     # 15:15 Hard Square-off transition
-    bars.append((Candle(datetime(2026, 11, 30, 15, 15), 25470, 25475, 25465, 25472, 10000), 305.0))
+    bars.append((Candle(datetime(2026, 11, 30, 15, 15), 25470, 25475, 25465, 25472, 0.0), 120.0))
 
     observed_states = set()
     for idx_bar, (candle, opt_ltp) in enumerate(bars):

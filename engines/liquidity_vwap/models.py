@@ -80,11 +80,22 @@ class EngineConfig:
         default_factory=lambda: {"NIFTY": 45.0, "SENSEX": 130.0}
     )
     sweep_expiry_candles: int = 5
+    sweep_expiry_extended_candles: int = 7
+    sweep_penetration_pct_threshold: float = 0.0005  # 0.05% penetration extends reclaim to 6-7 bars
     sl_wick_buffer_points: Dict[str, float] = field(
         default_factory=lambda: {"NIFTY": 3.0, "SENSEX": 10.0}
     )
 
-    # Risk Management & Trailing
+    # Risk Management, Capital Band & Trailing
+    min_capital_per_lot: float = field(
+        default_factory=lambda: float(getattr(root_config, "MIN_CAPITAL_PER_LOT", 4000.0))
+    )
+    max_capital_per_lot: float = field(
+        default_factory=lambda: float(getattr(root_config, "MAX_CAPITAL_PER_LOT", 5500.0))
+    )
+    daily_max_loss: float = field(
+        default_factory=lambda: float(getattr(root_config, "OPTIONS_DAILY_MAX_LOSS", -1200.0))
+    )
     breakeven_trigger_r: float = 1.5
     target_r: float = 3.0
     max_daily_full_sls: int = 2

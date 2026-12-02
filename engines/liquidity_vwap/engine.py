@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 import sys
@@ -40,6 +40,9 @@ class SharedBrokerBridge:
         self.offline_sim = offline_sim
         self._rest_lock = threading.Lock()
         self._last_rest_ts: float = 0.0
+        self.sim_strike_quotes: Dict[str, float] = {}
+        self.sim_option_candles: Dict[str, List[Dict]] = {}
+        self.sim_option_vwap: Optional[float] = None
 
         if offline_sim:
             self.root_broker = None
@@ -157,6 +160,205 @@ class SharedBrokerBridge:
         except Exception:
             pass
         return candidate
+
+    def list_option_strikes_near_atm(
+        self,
+        index_name: str,
+        spot_price: float,
+        expiry_str: str,
+        option_type: str,
+        max_strikes: int = 12,
+    ) -> List[Tuple[float, str]]:
+        """Returns [(strike, symbol), ...] sorted closest-to-ATM first."""
+        step = self.cfg.strike_step[index_name]
+        atm_strike = int(round(spot_price / step) * step)
+        exchange = "BFO" if index_name == "SENSEX" else "NFO"
+
+        if not self.offline_sim and os.path.isfile(strike_screener.OPENALGO_DB_PATH):
+            try:
+                conn = strike_screener._open_symtoken_ro(strike_screener.OPENALGO_DB_PATH)
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT symbol, strike, expiry
+                        FROM symtoken
+                        WHERE exchange=? AND name=? AND instrumenttype=?
+                        """,
+                        (exchange, index_name, option_type),
+                    ).fetchall()
+                finally:
+                    conn.close()
+                matching = []
+                for sym, strike, exp_s in rows:
+                    exp_dt = strike_screener._parse_expiry_date(exp_s)
+                    if exp_dt and exp_dt.strftime("%d%b%y").upper() == expiry_str.upper() and strike is not None:
+                        matching.append((abs(float(strike) - spot_price), float(strike), sym))
+                if matching:
+                    matching.sort(key=lambda x: x[0])
+                    return [(st, sym) for _, st, sym in matching[:max_strikes]]
+            except Exception:
+                pass
+
+        # Fallback / offline_sim strike ladder around ATM sorted closest-to-ATM first
+        offsets = [0]
+        for k in range(1, max_strikes):
+            offsets.extend([k, -k])
+        candidates = []
+        seen = set()
+        for off in offsets:
+            st = float(atm_strike + off * step)
+            if st <= 0 or st in seen:
+                continue
+            seen.add(st)
+            sym = f"{index_name}{expiry_str}{int(st)}{option_type}"
+            candidates.append((abs(st - spot_price), st, sym))
+            if len(candidates) >= max_strikes:
+                break
+        candidates.sort(key=lambda x: x[0])
+        return [(st, sym) for _, st, sym in candidates]
+
+    def select_option_strike_in_capital_band(
+        self,
+        index_name: str,
+        spot_price: float,
+        expiry_str: str,
+        option_type: str,
+        qty: int,
+        min_cap: float = 4000.0,
+        max_cap: float = 5500.0,
+        sim_option_ltp: Optional[float] = None,
+    ) -> Optional[Tuple[str, float]]:
+        """
+        Selects the closest-to-ATM option strike whose capital/lot (`ltp * qty`)
+        lies strictly inside `[min_cap, max_cap]` (default ₹4,000-₹5,500/lot).
+        """
+        opt_exchange = "BFO" if index_name == "SENSEX" else "NFO"
+        candidates = self.list_option_strikes_near_atm(
+            index_name=index_name,
+            spot_price=spot_price,
+            expiry_str=expiry_str,
+            option_type=option_type,
+        )
+        if not candidates:
+            return None
+
+        if self.offline_sim or self.root_broker is None or self.root_broker.mode == "SIMULATION":
+            if self.sim_strike_quotes:
+                for _, sym in candidates:
+                    ltp = float(self.sim_strike_quotes.get(sym, 0.0) or 0.0)
+                    if ltp > 0.0 and float(min_cap) <= (ltp * qty) <= float(max_cap):
+                        return sym, ltp
+                return None
+            if sim_option_ltp is not None:
+                ltp = float(sim_option_ltp or 0.0)
+                if ltp > 0.0 and float(min_cap) <= (ltp * qty) <= float(max_cap):
+                    return candidates[0][1], ltp
+                return None
+            for _, sym in candidates:
+                try:
+                    ltp = self.fetch_live_ltp(sym, opt_exchange, for_order_entry=True)
+                    if float(min_cap) <= (ltp * qty) <= float(max_cap):
+                        return sym, ltp
+                except ValueError:
+                    continue
+            return None
+
+        # Live/Paper OpenAlgo mode: single batched multiquotes lookup (respecting cooldown & 429 guard)
+        sym_list = [sym for _, sym in candidates]
+        mq_map = {}
+        if not self.is_rate_limited():
+            with self._rest_lock:
+                self._respect_rest_cooldown()
+                mq_map = self.root_broker.get_multiquotes(sym_list, exchange=opt_exchange) or {}
+
+        is_analyze = bool(
+            getattr(self.root_broker, "is_analyze_or_paper_mode", None)
+            and self.root_broker.is_analyze_or_paper_mode(strategy=self.cfg.strategy_name)
+        )
+
+        for _, sym in candidates:
+            q = mq_map.get(sym)
+            if not q:
+                q = self.root_broker.get_quote(
+                    sym, opt_exchange, advance_sim=False, allow_rest=False, for_order_entry=True
+                )
+            if not isinstance(q, dict) or q.get("stale_cache"):
+                continue
+            ltp = float(q.get("ltp", 0.0) or 0.0)
+            if ltp <= 0.0:
+                continue
+            valid_depth = bool(q.get("valid_depth", False))
+            if not valid_depth and not is_analyze:
+                continue
+            cap_val = ltp * qty
+            if float(min_cap) <= cap_val <= float(max_cap):
+                return sym, ltp
+        return None
+
+    def fetch_option_vwap(
+        self,
+        symbol: str,
+        exchange: str,
+        today_date: date,
+        fallback_ltp: Optional[float] = None,
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """
+        Computes real volume-weighted Option VWAP on the chosen strike chart and returns (opt_close, opt_vwap).
+        """
+        candles = self.sim_option_candles.get(symbol)
+        if candles is None and self.offline_sim:
+            if self.sim_option_vwap is not None:
+                return fallback_ltp, float(self.sim_option_vwap)
+            return None, None
+
+        if candles is None:
+            today_str = today_date.strftime("%Y-%m-%d")
+            if self.is_rate_limited():
+                return None, None
+            candles = self.fetch_history_throttled(
+                symbol=symbol,
+                exchange=exchange,
+                interval="1m",
+                start_date=today_str,
+                end_date=today_str,
+            )
+            if not candles and not self.is_rate_limited():
+                candles = self.fetch_history_throttled(
+                    symbol=symbol,
+                    exchange=exchange,
+                    interval="3m",
+                    start_date=today_str,
+                    end_date=today_str,
+                )
+
+        if not candles:
+            return None, None
+
+        today_str = today_date.strftime("%Y-%m-%d")
+        sum_pv = 0.0
+        sum_vol = 0.0
+        last_close = None
+        for c in candles:
+            ts_s = str(c.get("timestamp", ""))
+            if ts_s and not (ts_s.startswith(today_str) or ts_s.startswith(today_date.strftime("%d-%m-%Y"))):
+                continue
+            h = float(c.get("high", 0.0) or 0.0)
+            l = float(c.get("low", 0.0) or 0.0)
+            cl = float(c.get("close", 0.0) or 0.0)
+            vol = float(c.get("volume", 0.0) or 0.0)
+            if cl <= 0.0:
+                continue
+            last_close = cl
+            if vol > 0.0 and h > 0.0 and l > 0.0:
+                typ_px = (h + l + cl) / 3.0
+                sum_pv += typ_px * vol
+                sum_vol += vol
+
+        if sum_vol <= 0.0 or last_close is None:
+            return None, None
+        opt_vwap = round(sum_pv / sum_vol, 2)
+        eff_close = float(fallback_ltp) if (fallback_ltp is not None and fallback_ltp > 0) else last_close
+        return eff_close, opt_vwap
 
     def is_rate_limited(self) -> bool:
         if self.offline_sim or self.root_broker is None:
@@ -311,6 +513,7 @@ class LiquidityVWAPEngine:
         self.position: Optional[Position] = None
         self.closed_positions: List[Position] = []
         self.daily_full_sls: int = 0
+        self.daily_realized_pnl: float = 0.0
         self.trade_counter: int = 0
 
         log_dir = os.path.dirname(cfg.telemetry_log_path)
@@ -367,13 +570,17 @@ class LiquidityVWAPEngine:
             self._manage_open_position(candle, sim_option_ltp)
             return
 
-        # Check daily circuit breakers
+        # Check daily circuit breakers (max full SLs, max trades, and ₹1,200 daily loss cap)
         if (
             self.daily_full_sls >= self.cfg.max_daily_full_sls
             or len(self.closed_positions) >= self.cfg.max_daily_trades
+            or self.daily_realized_pnl <= self.cfg.daily_max_loss
         ):
             self.state = EngineState.DAILY_HALT
-            self._log_event("CIRCUIT_BREAKER_HALT", {"full_sls": self.daily_full_sls})
+            self._log_event(
+                "CIRCUIT_BREAKER_HALT",
+                {"full_sls": self.daily_full_sls, "daily_pnl": self.daily_realized_pnl},
+            )
             return
 
         # Determine active session liquidity targets
@@ -428,6 +635,14 @@ class LiquidityVWAPEngine:
             return
         self._manage_open_position(tick_candle, sim_option_ltp)
 
+    def _effective_sweep_expiry_candles(self, sweep: ActiveSweep) -> int:
+        if sweep.level.price <= 0:
+            return self.cfg.sweep_expiry_candles
+        penetration_pct = abs(sweep.sweep_extreme - sweep.level.price) / sweep.level.price
+        if penetration_pct >= self.cfg.sweep_penetration_pct_threshold:
+            return self.cfg.sweep_expiry_extended_candles
+        return self.cfg.sweep_expiry_candles
+
     def _evaluate_1m_confirmation(self, candle: Candle, sim_option_ltp: Optional[float]) -> None:
         sweep = self.active_sweep
         assert sweep is not None
@@ -438,45 +653,85 @@ class LiquidityVWAPEngine:
             sweep.sweep_extreme = min(sweep.sweep_extreme, candle.low)
 
         sweep.candles_elapsed += 1
-        if sweep.candles_elapsed > self.cfg.sweep_expiry_candles:
+        max_bars = self._effective_sweep_expiry_candles(sweep)
+        if sweep.candles_elapsed > max_bars:
             sweep.level.used = True
             self.active_sweep = None
             self.state = EngineState.SCANNING_LIQUIDITY
-            self._log_event("SWEEP_EXPIRED", {"level_id": sweep.level.level_id})
+            self._log_event("SWEEP_EXPIRED", {"level_id": sweep.level.level_id, "bars": sweep.candles_elapsed})
             return
 
-        if len(self.tracker.candles_1m) < 2 or self.tracker.vwap is None:
+        if len(self.tracker.candles_1m) < 2:
             return
 
         prev_candle = self.tracker.candles_1m[-2]
-        vwap = self.tracker.vwap
 
-        # Bearish Reversal (Put Buy): High swept -> Red candle closes below prior Green candle low + Price < VWAP
+        # Pure spot liquidity reclaim on index chart (PDH/PDL/FSH/FSL — no synthetic equal-weight spot VWAP)
         if sweep.level.is_high:
-            if prev_candle.is_green and candle.is_red and candle.close < prev_candle.low and candle.close < vwap:
+            if prev_candle.is_green and candle.is_red and candle.close < prev_candle.low and candle.close < sweep.level.price:
                 self._enter_trade(candle, option_type="PE", sweep=sweep, sim_option_ltp=sim_option_ltp)
-        # Bullish Reversal (Call Buy): Low swept -> Green candle closes above prior Red candle high + Price > VWAP
         else:
-            if prev_candle.is_red and candle.is_green and candle.close > prev_candle.high and candle.close > vwap:
+            if prev_candle.is_red and candle.is_green and candle.close > prev_candle.high and candle.close > sweep.level.price:
                 self._enter_trade(candle, option_type="CE", sweep=sweep, sim_option_ltp=sim_option_ltp)
 
     def _enter_trade(
         self, candle: Candle, option_type: str, sweep: ActiveSweep, sim_option_ltp: Optional[float]
     ) -> None:
-        symbol = self.broker.build_atm_option_symbol(
-            self.index_name, candle.close, self.expiry_str, option_type
-        )
+        if self.daily_realized_pnl <= self.cfg.daily_max_loss:
+            self.state = EngineState.DAILY_HALT
+            self._log_event("CIRCUIT_BREAKER_HALT", {"daily_pnl": self.daily_realized_pnl})
+            return
+
         qty = self.cfg.lot_sizes[self.index_name] * self.cfg.lots_per_trade
 
-        try:
-            opt_ltp = self.broker.fetch_live_ltp(
-                symbol, self.opt_exchange, fallback_sim_ltp=sim_option_ltp, for_order_entry=True
-            )
-        except ValueError as exc:
+        selected = self.broker.select_option_strike_in_capital_band(
+            index_name=self.index_name,
+            spot_price=candle.close,
+            expiry_str=self.expiry_str,
+            option_type=option_type,
+            qty=qty,
+            min_cap=self.cfg.min_capital_per_lot,
+            max_cap=self.cfg.max_capital_per_lot,
+            sim_option_ltp=sim_option_ltp,
+        )
+        if selected is None:
             sweep.level.used = True
             self.active_sweep = None
             self.state = EngineState.SCANNING_LIQUIDITY
-            self._log_event("ABORT_ZERO_QUOTE", {"symbol": symbol, "error": str(exc)})
+            self._log_event(
+                "ABORT_CAPITAL_BAND",
+                {
+                    "spot": candle.close,
+                    "option_type": option_type,
+                    "qty": qty,
+                    "band": [self.cfg.min_capital_per_lot, self.cfg.max_capital_per_lot],
+                },
+            )
+            return
+
+        symbol, opt_ltp = selected
+        if opt_ltp <= 0.0:
+            sweep.level.used = True
+            self.active_sweep = None
+            self.state = EngineState.SCANNING_LIQUIDITY
+            self._log_event("ABORT_ZERO_QUOTE", {"symbol": symbol, "error": "Invalid LTP"})
+            return
+
+        # Strike-chart Option VWAP validation (Close > Option VWAP) before entry
+        opt_close, opt_vwap = self.broker.fetch_option_vwap(
+            symbol=symbol,
+            exchange=self.opt_exchange,
+            today_date=candle.timestamp.date(),
+            fallback_ltp=opt_ltp,
+        )
+        if opt_vwap is None or opt_vwap <= 0.0 or opt_close is None or opt_close <= opt_vwap:
+            sweep.level.used = True
+            self.active_sweep = None
+            self.state = EngineState.SCANNING_LIQUIDITY
+            self._log_event(
+                "ABORT_OPTION_VWAP",
+                {"symbol": symbol, "opt_close": opt_close, "opt_vwap": opt_vwap},
+            )
             return
 
         buf = self.cfg.sl_wick_buffer_points[self.index_name]
@@ -493,6 +748,23 @@ class LiquidityVWAPEngine:
             self.active_sweep = None
             self.state = EngineState.SCANNING_LIQUIDITY
             self._log_event("ABORT_CHASE_GUARD", {"symbol": symbol, "opt_risk": opt_risk, "opt_ltp": opt_ltp})
+            return
+
+        planned_loss = round(opt_risk * qty, 2)
+        remaining_headroom = round(abs(self.cfg.daily_max_loss) - max(0.0, -self.daily_realized_pnl), 2)
+        if remaining_headroom < planned_loss:
+            sweep.level.used = True
+            self.active_sweep = None
+            self.state = EngineState.SCANNING_LIQUIDITY
+            self._log_event(
+                "ABORT_DAILY_LOSS_CAP",
+                {
+                    "symbol": symbol,
+                    "remaining_headroom": remaining_headroom,
+                    "planned_loss": planned_loss,
+                    "daily_pnl": self.daily_realized_pnl,
+                },
+            )
             return
 
         order = self.broker.place_entry_order(symbol, self.opt_exchange, qty, opt_ltp)
@@ -595,6 +867,7 @@ class LiquidityVWAPEngine:
         pos.option_exit = fill_exit
         pos.exit_reason = reason
         pos.realized_pnl = round((fill_exit - pos.option_entry) * pos.qty, 2)
+        self.daily_realized_pnl = round(self.daily_realized_pnl + pos.realized_pnl, 2)
 
         if reason == "FULL_STOP_LOSS":
             self.daily_full_sls += 1
@@ -603,7 +876,10 @@ class LiquidityVWAPEngine:
         self.position = None
         self.state = (
             EngineState.DAILY_HALT
-            if self.daily_full_sls >= self.cfg.max_daily_full_sls
+            if (
+                self.daily_full_sls >= self.cfg.max_daily_full_sls
+                or self.daily_realized_pnl <= self.cfg.daily_max_loss
+            )
             else EngineState.SCANNING_LIQUIDITY
         )
         self._log_event(
@@ -615,6 +891,7 @@ class LiquidityVWAPEngine:
                 "entry": pos.option_entry,
                 "exit": fill_exit,
                 "pnl": pos.realized_pnl,
+                "daily_pnl": self.daily_realized_pnl,
                 "daily_full_sls": self.daily_full_sls,
             },
         )

@@ -290,6 +290,40 @@ def _save_pdh_pdl_cache(
     os.replace(tmp_path, cache_path)
 
 
+def _recover_daily_stats_from_telemetry(
+    today: date, telemetry_path: str
+) -> Tuple[float, int, int]:
+    """Recovers today's realized P&L, full SL count, and trade count from telemetry JSONL."""
+    if not os.path.isfile(telemetry_path):
+        return 0.0, 0, 0
+    today_str = today.strftime("%Y-%m-%d")
+    daily_pnl = 0.0
+    full_sls = 0
+    trade_count = 0
+    try:
+        with open(telemetry_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if (
+                    str(rec.get("ts", "")).startswith(today_str)
+                    and rec.get("mode") != "FORWARD_TEST"
+                    and rec.get("event") == "POSITION_CLOSED"
+                ):
+                    trade_count += 1
+                    daily_pnl += float(rec.get("pnl", 0.0) or 0.0)
+                    if rec.get("reason") == "FULL_STOP_LOSS":
+                        full_sls += 1
+    except Exception:
+        pass
+    return round(daily_pnl, 2), full_sls, trade_count
+
+
 def _load_pdh_pdl_from_telemetry(
     today: date, index_name: str, telemetry_path: str
 ) -> Optional[Tuple[float, float, str]]:
@@ -548,6 +582,16 @@ def run_live(
         )
 
         engine = LiquidityVWAPEngine(cfg=cfg, broker=bridge, index_name=idx, expiry_str=expiry_str)
+        rec_pnl, rec_sls, rec_trades = _recover_daily_stats_from_telemetry(today, cfg.telemetry_log_path)
+        engine.daily_realized_pnl = rec_pnl
+        engine.daily_full_sls = rec_sls
+        engine.trade_counter = rec_trades
+        if rec_pnl <= cfg.daily_max_loss or rec_sls >= cfg.max_daily_full_sls:
+            print(
+                f"[DAILY CAP REACHED] Recovered today P&L ₹{rec_pnl:.2f} (cap ₹{cfg.daily_max_loss:.2f}) "
+                f"| Full SLs: {rec_sls}/{cfg.max_daily_full_sls}. Halting."
+            )
+            return
 
         pdh, pdl, prev_ts, pdh_source = _resolve_pdh_pdl(
             bridge=bridge,
@@ -595,9 +639,9 @@ def run_live(
             engine.state = EngineState.OPENING_COOLDOWN
         elif now.time() >= engine.cfg.morning_window_start:
             engine.state = EngineState.SCANNING_LIQUIDITY
-        vwap_disp = f"{engine.tracker.vwap:.2f}" if engine.tracker.vwap else "N/A"
         print(
-            f"[HYDRATED] {hydrated} 1m bars | VWAP: {vwap_disp} | Levels: {list(engine.tracker.levels.keys())}"
+            f"[HYDRATED] {hydrated} 1m bars | Levels: {list(engine.tracker.levels.keys())} "
+            f"| Daily P&L: ₹{engine.daily_realized_pnl:.2f} (Cap: ₹{cfg.daily_max_loss:.0f})"
         )
 
         current_bar: Optional[Candle] = None
@@ -682,10 +726,9 @@ def run_live(
             if engine.position is not None:
                 engine.check_open_position_tick(now, spot_ltp)
 
-            vwap_s = f"{engine.tracker.vwap:.2f}" if engine.tracker.vwap else "N/A"
             pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
             print(
-                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | VWAP {vwap_s} | {engine.state.value}{pos_s}   ",
+                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | Levels {len(engine.tracker.levels)} | {engine.state.value}{pos_s}   ",
                 end="\r",
                 flush=True,
             )
