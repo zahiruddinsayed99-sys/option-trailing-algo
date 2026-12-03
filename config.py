@@ -40,17 +40,18 @@ CANDIDATE_STRIKES = [
 ]
 SYMBOL = CANDIDATE_STRIKES[0]
 EQUITY_WATCHLIST = ['BAJFINANCE', 'HINDUNILVR', 'BAJAJFINSV']
-EQUITY_DIRECTION = "SHORT" # "LONG" or "SHORT"
+EQUITY_DIRECTION = "BOTH" # Regime-agnostic bi-directional sweep ("LONG", "SHORT", or "BOTH")
+EQUITY_PAPER_MODE = os.getenv("EQUITY_PAPER_MODE", "TRUE").upper() == "TRUE"
 OPTIONS_OBSERVE_START = "09:15"   # Session VWAP/EMA hydration & tick collection start (IST)
 OPTIONS_WINDOW_START  = "09:30"   # Confluence entry window start (IST)
 OPTIONS_WINDOW_END    = "13:30"   # Entry window cutoff (IST)
 OPTIONS_EOD_EXIT      = "15:15"   # MIS square-off time (IST)
 
-EQUITY_OBSERVE_START = "10:15"   # Freeze Box start (IST)
-EQUITY_WINDOW_START  = "11:00"   # Freeze Box end & Entry window start (IST)
-EQUITY_WINDOW_END    = "13:30"   # Entry window cutoff (IST)
-EQUITY_EOD_EXIT      = "15:10"   # MIS square-off time (IST)
-EQUITY_HARD_EXIT = "13:30"
+EQUITY_OBSERVE_START = os.getenv("EQUITY_OBSERVE_START", "09:15")   # OR observe start (IST)
+EQUITY_WINDOW_START  = os.getenv("EQUITY_WINDOW_START", "10:15")    # OR lock & entry window start (IST)
+EQUITY_WINDOW_END    = os.getenv("EQUITY_WINDOW_END", "13:15")      # Entry window & pending-limit cutoff (IST)
+EQUITY_HARD_EXIT     = os.getenv("EQUITY_HARD_EXIT", "13:30")       # Hard flatten cutoff (IST)
+EQUITY_EOD_EXIT      = os.getenv("EQUITY_EOD_EXIT", EQUITY_HARD_EXIT)  # MIS square-off time (IST)
 
 # --- DAILY RISK & CONFLUENCE PARAMETERS ---
 MAX_TRADES_PER_DAY = 3
@@ -72,7 +73,7 @@ else:
   MIN_CAPITAL_PER_LOT = 4000.0
   MAX_CAPITAL_PER_LOT = 5500.0
 
-# --- NSE CASH EQUITY INTRADAY MOMENTUM ENGINE (V1.0) ---
+# --- NSE CASH EQUITY LIQUIDITY SWEEP ENGINE (V2.1) ---
 EQUITY_EXCHANGE = os.getenv("EQUITY_EXCHANGE", "NSE")
 SENSEX_30_SYMBOLS = [
     "HDFCBANK", "ICICIBANK", "RELIANCE", "BHARTIARTL", "LT",
@@ -88,6 +89,31 @@ EQUITY_MAX_NOTIONAL = float(os.getenv("EQUITY_MAX_NOTIONAL", "25000.0"))
 EQUITY_MAX_TRADES_PER_DAY = int(os.getenv("EQUITY_MAX_TRADES_PER_DAY", "2"))
 EQUITY_MAX_DAILY_LOSS = float(os.getenv("EQUITY_MAX_DAILY_LOSS", "-800.0"))
 EQUITY_ESTIMATED_CHARGES = float(os.getenv("EQUITY_ESTIMATED_CHARGES", "35.0"))
+EQUITY_COST_BUFFER_PCT = float(os.getenv("EQUITY_COST_BUFFER_PCT", "0.12"))  # 0.12% round-trip cost/slippage buffer
+EQUITY_WATCHLIST_SIZE = int(os.getenv("EQUITY_WATCHLIST_SIZE", "4"))
+EQUITY_MAX_LTP = float(os.getenv("EQUITY_MAX_LTP", "5000.0"))
+EQUITY_MAX_GAP_PCT = float(os.getenv("EQUITY_MAX_GAP_PCT", "1.50"))
+EQUITY_MAX_SPREAD_PCT = float(os.getenv("EQUITY_MAX_SPREAD_PCT", "0.10"))
+EQUITY_SWEEP_MIN_PCT = float(os.getenv("EQUITY_SWEEP_MIN_PCT", "0.10"))
+EQUITY_SWEEP_MAX_PCT = float(os.getenv("EQUITY_SWEEP_MAX_PCT", "0.60"))
+EQUITY_MSS_INVALIDATE_PCT = float(os.getenv("EQUITY_MSS_INVALIDATE_PCT", "0.60"))
+EQUITY_EQ_CLUSTER_PCT = float(os.getenv("EQUITY_EQ_CLUSTER_PCT", "0.05"))
+EQUITY_LEVEL_CLUSTER_PCT = float(os.getenv("EQUITY_LEVEL_CLUSTER_PCT", "0.08"))
+EQUITY_VOL_SMA_MULT = float(os.getenv("EQUITY_VOL_SMA_MULT", "1.0"))
+EQUITY_CLIMACTIC_VOL_MULT = float(os.getenv("EQUITY_CLIMACTIC_VOL_MULT", "2.5"))
+EQUITY_MIN_RR = float(os.getenv("EQUITY_MIN_RR", "1.5"))
+EQUITY_LIMIT_TTL_BARS = int(os.getenv("EQUITY_LIMIT_TTL_BARS", "2"))
+EQUITY_MIN_RS_PCT = float(os.getenv("EQUITY_MIN_RS_PCT", "0.0"))
+EQUITY_INDEX_SYMBOL = os.getenv("EQUITY_INDEX_SYMBOL", "SENSEX")
+EQUITY_INDEX_EXCHANGE = os.getenv("EQUITY_INDEX_EXCHANGE", "BSE_INDEX")
+
+_REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+EQUITY_ATR_CACHE_PATH = os.path.join(_REPO_DIR, "logs", "equity_atr_cache.json")
+EQUITY_PDH_PDL_CACHE_PATH = os.path.join(_REPO_DIR, "logs", "equity_pdh_pdl_cache.json")
+EQUITY_STATE_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_state.json")
+MARKET_REGIME_STATE_PATH = os.path.join(_REPO_DIR, "logs", "market_regime_state.json")
+EQUITY_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_telemetry.jsonl")
+
 MARKET_TREND_THRESHOLD_PCT = float(os.getenv("MARKET_TREND_THRESHOLD_PCT", "0.30"))
 STOCK_MIN_MOVE_PCT = float(os.getenv("STOCK_MIN_MOVE_PCT", "0.80"))
 
@@ -151,15 +177,17 @@ DAILY_TARGETS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "d
 DAILY_TARGETS_LOADED = False
 DAILY_OPTIONS_LOADED = False
 DAILY_EQUITY_LOADED = False
+DAILY_EQUITY_PDH_PDL = {}
 
 
 def load_daily_targets(path=DAILY_TARGETS_PATH):
   """Overrides daily strikes/watchlist/regime from daily_targets.json if dated for today."""
   global UNDERLYING, EXCHANGE, QTY, CANDIDATE_STRIKES, SYMBOL, EQUITY_WATCHLIST, EQUITY_DIRECTION
-  global DAILY_TARGETS_LOADED, DAILY_OPTIONS_LOADED, DAILY_EQUITY_LOADED
+  global DAILY_TARGETS_LOADED, DAILY_OPTIONS_LOADED, DAILY_EQUITY_LOADED, DAILY_EQUITY_PDH_PDL
   DAILY_TARGETS_LOADED = False
   DAILY_OPTIONS_LOADED = False
   DAILY_EQUITY_LOADED = False
+  DAILY_EQUITY_PDH_PDL = {}
   if not os.path.isfile(path):
     return False
   try:
@@ -203,8 +231,11 @@ def load_daily_targets(path=DAILY_TARGETS_PATH):
       EQUITY_WATCHLIST = [str(s).strip().upper() for s in wl if str(s).strip()]
       DAILY_EQUITY_LOADED = True
     eq_dir = str(eq.get("direction", "")).strip().upper()
-    if eq_dir in ("LONG", "SHORT"):
+    if eq_dir in ("LONG", "SHORT", "BOTH"):
       EQUITY_DIRECTION = eq_dir
+    pdh_pdl = eq.get("pdh_pdl")
+    if isinstance(pdh_pdl, dict):
+      DAILY_EQUITY_PDH_PDL = pdh_pdl
 
     DAILY_TARGETS_LOADED = DAILY_OPTIONS_LOADED or DAILY_EQUITY_LOADED
     return DAILY_TARGETS_LOADED

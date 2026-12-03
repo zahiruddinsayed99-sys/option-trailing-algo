@@ -3,6 +3,11 @@ import os
 import threading
 import time
 import config
+from engines.common.feed_health import (
+    REST_RATE_LIMIT_LOCK_PATH,
+    is_cross_process_rate_limited,
+    trigger_cross_process_rate_limit,
+)
 
 
 class BrokerAdapter:
@@ -15,14 +20,19 @@ class BrokerAdapter:
     self.subscribed = set()
     self._sub_lock = threading.Lock()
     self._quote_lock = threading.Lock()
+    self._order_lock = threading.Lock()
     self._quote_cache = {}
     self._ws_quotes = {}
     self._ws_last_valid_ts = {}
     self._last_resub_ts = {}
     self._last_rest_quote_ts = 0.0
     self._rate_limit_until = 0.0
+    self._rate_limit_lock_path = REST_RATE_LIMIT_LOCK_PATH
     self._analyze_mode_cache = None
     self._analyze_mode_checked_ts = 0.0
+    self._sim_orders = {}
+    self._sim_positions = {}
+    self._sim_order_seq = 0
     self.sim_step = 0
     self.sim_opt_vol = 0.0
     self.sim_regime = os.getenv("SIM_REGIME", "BULLISH").upper()
@@ -122,28 +132,44 @@ class BrokerAdapter:
       except Exception:
         pass
 
-  def subscribe_batch(self, symbols, exchange):
-    """Upfront batch WebSocket subscription so strike rotation incurs zero REST/429 delays."""
+  def subscribe_batch(self, symbols, exchange=None):
+    """Upfront batch WebSocket subscription supporting mixed-exchange (symbol, exchange) tuples."""
     if not symbols:
       return
+    pairs = []
+    for item in symbols:
+      if isinstance(item, (tuple, list)) and len(item) >= 2:
+        sym_s = str(item[0]).strip()
+        ex_s = str(item[1]).strip()
+      elif isinstance(item, dict):
+        sym_s = str(item.get("symbol", "")).strip()
+        ex_s = str(item.get("exchange") or exchange or "").strip()
+      else:
+        sym_s = str(item).strip()
+        ex_s = str(exchange or "").strip()
+      if sym_s and ex_s:
+        pairs.append((sym_s, ex_s))
+    if not pairs:
+      return
+
     if self.mode == "SIMULATION":
       with self._sub_lock:
-        for sym in symbols:
-          self.subscribed.add((sym, exchange))
+        for pair in pairs:
+          self.subscribed.add(pair)
       return
     if not self.ws_connected or not self.client:
       return
     with self._sub_lock:
-      pending = [sym for sym in symbols if (sym, exchange) not in self.subscribed]
+      pending = [pair for pair in pairs if pair not in self.subscribed]
       if not pending:
         return
       try:
-        payload = [{"symbol": sym, "exchange": exchange} for sym in pending]
+        payload = [{"symbol": sym, "exchange": ex} for sym, ex in pending]
         self.client.subscribe_quote(payload)
-        for sym in pending:
-          self.subscribed.add((sym, exchange))
-        time.sleep(0.8)  # Allow initial WebSocket snapshots to populate for all strikes
-        print(f"[WS BATCH] Subscribed upfront to {len(pending)} strikes on {exchange}.")
+        for pair in pending:
+          self.subscribed.add(pair)
+        time.sleep(0.8)  # Allow initial WebSocket snapshots to populate for all subscriptions
+        print(f"[WS BATCH] Subscribed upfront to {len(pending)} instruments.")
       except Exception as e:
         print(f"[WS BATCH WARNING] Batch subscription failed: {e}")
 
@@ -380,19 +406,20 @@ class BrokerAdapter:
 
       sig = (data.get("timestamp"), data.get("ltt"), data.get("ltp"), data.get("volume"))
       now_m = time.monotonic()
+      key = (symbol, exchange)
       with self._quote_lock:
         if not hasattr(self, "_ws_quotes"):
           self._ws_quotes = {}
         if not hasattr(self, "_ws_last_valid_ts"):
           self._ws_last_valid_ts = {}
-        prev = self._ws_quotes.get(symbol)
+        prev = self._ws_quotes.get(key)
         if prev and prev[1] == sig:
           tick_ts = prev[0]
         else:
           tick_ts = now_m
-        self._ws_quotes[symbol] = (tick_ts, sig, dict(parsed))
-        self._ws_last_valid_ts[(symbol, exchange)] = tick_ts
-        self._quote_cache[(symbol, exchange)] = (tick_ts, dict(parsed))
+        self._ws_quotes[key] = (tick_ts, sig, dict(parsed))
+        self._ws_last_valid_ts[key] = tick_ts
+        self._quote_cache[key] = (tick_ts, dict(parsed))
 
       if (now_m - tick_ts) <= max_age_sec:
         return dict(parsed)
@@ -406,7 +433,7 @@ class BrokerAdapter:
       ts = getattr(self, "_ws_last_valid_ts", {}).get((symbol, exchange))
       if ts is not None:
         return ts
-      entry = getattr(self, "_ws_quotes", {}).get(symbol)
+      entry = getattr(self, "_ws_quotes", {}).get((symbol, exchange))
       return entry[0] if entry else None
 
   def get_ws_tick_age(self, symbol, exchange, now_mono=None):
@@ -442,11 +469,16 @@ class BrokerAdapter:
       except Exception:
         return False
 
-  def _get_cached_ws_quote(self, symbol, max_age_sec=30.0):
-    """Returns latest cached WebSocket quote if <= max_age_sec old."""
+  def _get_cached_ws_quote(self, symbol, exchange=None, max_age_sec=30.0):
+    """Returns latest cached WebSocket quote for (symbol, exchange) if <= max_age_sec old."""
     with self._quote_lock:
       ws_map = getattr(self, "_ws_quotes", {})
-      entry = ws_map.get(symbol)
+      entry = ws_map.get((symbol, exchange)) if exchange is not None else None
+      if entry is None and exchange is None:
+        for k, v in ws_map.items():
+          if isinstance(k, tuple) and k[0] == symbol:
+            entry = v
+            break
       if entry:
         age = time.monotonic() - entry[0]
         if age <= max_age_sec:
@@ -463,13 +495,27 @@ class BrokerAdapter:
 
   def is_rate_limited(self) -> bool:
     with self._quote_lock:
-      return time.time() < getattr(self, "_rate_limit_until", 0.0)
+      local_active = time.time() < getattr(self, "_rate_limit_until", 0.0)
+    if local_active:
+      return True
+    lock_path = getattr(self, "_rate_limit_lock_path", None)
+    if lock_path and getattr(self, "mode", "").upper() != "SIMULATION":
+      return is_cross_process_rate_limited(lock_path=lock_path)
+    return False
 
   def _trigger_429_cooldown(self, cooldown_sec: float = 60.0) -> None:
     with self._quote_lock:
       now_t = time.time()
       already_active = now_t < getattr(self, "_rate_limit_until", 0.0)
       self._rate_limit_until = max(getattr(self, "_rate_limit_until", 0.0), now_t + cooldown_sec)
+    lock_path = getattr(self, "_rate_limit_lock_path", None)
+    if lock_path and getattr(self, "mode", "").upper() != "SIMULATION":
+      trigger_cross_process_rate_limit(
+          cooldown_sec=cooldown_sec,
+          reason="broker_429_cooldown",
+          source="BrokerAdapter",
+          lock_path=lock_path,
+      )
     if not already_active:
       print(f"[429 COOLDOWN] HTTP 429 detected — pausing all REST calls for {int(cooldown_sec)}s (passive WebSocket only).")
 
@@ -593,10 +639,10 @@ class BrokerAdapter:
       if parsed_ws:
         return parsed_ws
 
-      # If WS ticks exist for this symbol, serve <=30s stale cache only for non-order monitoring;
+      # If WS ticks exist for this (symbol, exchange), serve <=30s stale cache only for non-order monitoring;
       # once >30s stale (or for_order_entry=True), fall through to REST ONLY when allow_rest=True and not rate-limited.
-      if symbol in getattr(self, "_ws_quotes", {}):
-        cached_ws = None if for_order_entry else self._get_cached_ws_quote(symbol, max_age_sec=30.0)
+      if (symbol, exchange) in getattr(self, "_ws_quotes", {}):
+        cached_ws = None if for_order_entry else self._get_cached_ws_quote(symbol, exchange, max_age_sec=30.0)
         if cached_ws:
           return cached_ws
         if not allow_rest or self.is_rate_limited():
@@ -962,6 +1008,8 @@ class BrokerAdapter:
       return True
     if strategy == "Liquidity_VWAP_1Lot_V1" and getattr(config, "LIQUIDITY_VWAP_PAPER_MODE", False):
       return True
+    if strategy == "Equity_Liquidity_Sweep_V2_1" and getattr(config, "EQUITY_PAPER_MODE", True):
+      return True
 
     now_m = time.monotonic()
     if self.client and hasattr(self.client, "analyzerstatus"):
@@ -983,6 +1031,13 @@ class BrokerAdapter:
     return bool(getattr(config, "LIQUIDITY_VWAP_PAPER_MODE", False))
 
   @staticmethod
+  def _round_to_tick(price, tick_size=0.05):
+    px = float(price or 0.0)
+    if px <= 0.0:
+      return 0.0
+    return round(round(px / tick_size) * tick_size, 2)
+
+  @staticmethod
   def _compute_marketable_limit_price(ltp, action, buffer_pct=0.002, tick_size=0.05):
     """Computes a 0.05-tick-aligned marketable LIMIT price (+0.2% BUY, -0.2% SELL)."""
     px = float(ltp or 0.0)
@@ -998,12 +1053,70 @@ class BrokerAdapter:
     ticks = min(round(buffered / tick_size), base_ticks - 1)
     return round(max(tick_size, ticks * tick_size), 2)
 
+  def _next_sim_orderid(self, prefix="SIM"):
+    with self._order_lock:
+      self._sim_order_seq = getattr(self, "_sim_order_seq", 0) + 1
+      return f"{prefix}-{int(time.time())}-{self._sim_order_seq}"
+
+  def _record_sim_position_fill(self, symbol, exchange, action, qty, fill_price, product="MIS"):
+    """Updates simulated net position ledger for a fill delta."""
+    qty_i = int(qty or 0)
+    if qty_i <= 0:
+      return
+    signed_delta = qty_i if str(action).strip().upper() == "BUY" else -qty_i
+    key = (str(symbol).upper(), str(exchange).upper(), str(product).upper())
+    with self._order_lock:
+      pos = self._sim_positions.get(key)
+      if not pos:
+        self._sim_positions[key] = {
+            "symbol": str(symbol).upper(),
+            "exchange": str(exchange).upper(),
+            "product": str(product).upper(),
+            "quantity": signed_delta,
+            "average_price": round(float(fill_price), 4),
+        }
+        return
+
+      old_qty = int(pos["quantity"])
+      old_avg = float(pos["average_price"])
+      new_qty = old_qty + signed_delta
+      if new_qty == 0:
+        pos["quantity"] = 0
+        pos["average_price"] = 0.0
+      elif (old_qty >= 0 and signed_delta > 0) or (old_qty <= 0 and signed_delta < 0):
+        total_abs = abs(old_qty) + abs(signed_delta)
+        pos["average_price"] = round(((abs(old_qty) * old_avg) + (abs(signed_delta) * float(fill_price))) / total_abs, 4)
+        pos["quantity"] = new_qty
+      elif (old_qty > 0 and new_qty < 0) or (old_qty < 0 and new_qty > 0):
+        pos["quantity"] = new_qty
+        pos["average_price"] = round(float(fill_price), 4)
+      else:
+        pos["quantity"] = new_qty
+
   def place_market_order(self, symbol, exchange, action, qty, strategy="V3_Momentum_Engine", ltp=None):
     if self.mode == "SIMULATION":
       q = self.get_quote(symbol, exchange, advance_sim=False)
       fill = q["ask"] if action == "BUY" else q["bid"]
+      oid = self._next_sim_orderid("SIM")
+      with self._order_lock:
+        self._sim_orders[oid] = {
+            "orderid": oid,
+            "symbol": symbol,
+            "exchange": exchange,
+            "action": str(action).strip().upper(),
+            "product": "MIS",
+            "pricetype": "MARKET",
+            "price": float(fill),
+            "average_price": float(fill),
+            "quantity": int(qty),
+            "filled_quantity": int(qty),
+            "pending_quantity": 0,
+            "order_status": "complete",
+            "manual_only": False,
+        }
+      self._record_sim_position_fill(symbol, exchange, action, int(qty), float(fill), product="MIS")
       print(f"[SIM ORDER] {action} {qty} {symbol} @ {fill:.2f}")
-      return {"status": "success", "orderid": f"SIM-{int(time.time())}", "fill_price": fill}
+      return {"status": "success", "orderid": oid, "fill_price": fill}
 
     try:
       use_limit = self._is_analyze_or_paper_mode(strategy=strategy)
@@ -1037,6 +1150,9 @@ class BrokerAdapter:
             quantity=str(qty),
         )
 
+      if isinstance(resp, dict) and self._is_429_error(resp.get("message", "")):
+        self._trigger_429_cooldown(60.0)
+        return None
       if not isinstance(resp, dict) or resp.get("status") != "success":
         print(f"[ORDER REJECTED] {action} {qty} {symbol} -> {resp}")
         return None
@@ -1055,7 +1171,283 @@ class BrokerAdapter:
           "fill_price": fill_exact,
       }
     except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
       print(f"[ORDER ERROR] {action} {symbol} failed: {e}")
+      return None
+
+  def place_limit_order(
+      self,
+      symbol,
+      exchange,
+      action,
+      qty,
+      price,
+      strategy="Equity_Liquidity_Sweep_V2_1",
+      product="MIS",
+      force_pending=False,
+  ):
+    """Places a 0.05-tick-aligned LIMIT order with SIMULATION resting/partial/fill tracking."""
+    act = str(action or "").strip().upper()
+    qty_i = int(qty or 0)
+    limit_px = self._round_to_tick(price, tick_size=0.05)
+    if act not in ("BUY", "SELL") or qty_i <= 0 or limit_px <= 0.0:
+      return None
+
+    if self.mode == "SIMULATION":
+      q = self.get_quote(symbol, exchange, advance_sim=False)
+      curr_ltp = float(q.get("ltp", 0.0) or 0.0) if isinstance(q, dict) else 0.0
+      marketable = (
+          not force_pending
+          and curr_ltp > 0.0
+          and ((act == "BUY" and curr_ltp <= limit_px) or (act == "SELL" and curr_ltp >= limit_px))
+      )
+      oid = self._next_sim_orderid("SIM-LMT")
+      filled_qty = qty_i if marketable else 0
+      status = "complete" if marketable else "open"
+      fill_px = limit_px if marketable else 0.0
+      with self._order_lock:
+        self._sim_orders[oid] = {
+            "orderid": oid,
+            "symbol": symbol,
+            "exchange": exchange,
+            "action": act,
+            "product": product,
+            "pricetype": "LIMIT",
+            "price": limit_px,
+            "average_price": fill_px,
+            "quantity": qty_i,
+            "filled_quantity": filled_qty,
+            "pending_quantity": qty_i - filled_qty,
+            "order_status": status,
+            "manual_only": bool(force_pending),
+        }
+      if marketable:
+        self._record_sim_position_fill(symbol, exchange, act, qty_i, fill_px, product=product)
+      print(f"[SIM LIMIT ORDER] {act} {qty_i} {symbol} @ {limit_px:.2f} -> {status} ({oid})")
+      return {
+          "status": "success",
+          "orderid": oid,
+          "order_status": status,
+          "price": limit_px,
+          "fill_price": fill_px,
+          "filled_quantity": filled_qty,
+          "quantity": qty_i,
+      }
+
+    if self.is_rate_limited() or not self.client:
+      return None
+    try:
+      resp = self.client.placeorder(
+          strategy=strategy,
+          symbol=symbol,
+          action=act,
+          exchange=exchange,
+          price_type="LIMIT",
+          price=f"{limit_px:.2f}",
+          product=product,
+          quantity=str(qty_i),
+      )
+      if isinstance(resp, dict) and self._is_429_error(resp.get("message", "")):
+        self._trigger_429_cooldown(60.0)
+        return None
+      if not isinstance(resp, dict) or resp.get("status") != "success":
+        print(f"[LIMIT ORDER REJECTED] {act} {qty_i} {symbol} @ ₹{limit_px:.2f} -> {resp}")
+        return None
+      orderid = str(resp.get("orderid", "UNKNOWN"))
+      print(f"[OPENALGO LIMIT ORDER] {act} {qty_i} {symbol} @ ₹{limit_px:.2f} -> {orderid}")
+      return {
+          "status": "success",
+          "orderid": orderid,
+          "order_status": "open",
+          "price": limit_px,
+          "fill_price": 0.0,
+          "filled_quantity": 0,
+          "quantity": qty_i,
+      }
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+      print(f"[LIMIT ORDER ERROR] {act} {symbol} failed: {e}")
+      return None
+
+  def simulate_limit_fill(self, orderid, filled_qty, fill_price=None):
+    """Test/SIMULATION helper to simulate full or partial fills on a pending LIMIT order."""
+    if self.mode != "SIMULATION":
+      return None
+    with self._order_lock:
+      o = self._sim_orders.get(str(orderid))
+      if not o or o["order_status"] in ("cancelled", "rejected", "complete"):
+        return None
+      target_filled = min(int(o["quantity"]), max(0, int(filled_qty)))
+      delta = target_filled - int(o["filled_quantity"])
+      if delta <= 0:
+        return dict(o)
+      px = float(fill_price if fill_price is not None else o["price"])
+      prev_filled = int(o["filled_quantity"])
+      prev_avg = float(o["average_price"])
+      new_avg = ((prev_filled * prev_avg) + (delta * px)) / target_filled
+      o["filled_quantity"] = target_filled
+      o["pending_quantity"] = int(o["quantity"]) - target_filled
+      o["average_price"] = round(new_avg, 4)
+      o["order_status"] = "complete" if target_filled >= int(o["quantity"]) else "partial"
+      sym = o["symbol"]
+      exch = o["exchange"]
+      act = o["action"]
+      prod = o.get("product", "MIS")
+      snapshot = dict(o)
+    self._record_sim_position_fill(sym, exch, act, delta, px, product=prod)
+    return snapshot
+
+  def cancel_order(self, orderid, strategy="Equity_Liquidity_Sweep_V2_1"):
+    """Cancels an open or partially filled order safely."""
+    oid = str(orderid or "").strip()
+    if not oid:
+      return {"status": "error", "message": "Missing orderid"}
+
+    if self.mode == "SIMULATION":
+      with self._order_lock:
+        o = self._sim_orders.get(oid)
+        if not o:
+          return {"status": "error", "message": f"Order {oid} not found"}
+        if o["order_status"] == "complete":
+          return {
+              "status": "error",
+              "message": "Order already complete",
+              "orderid": oid,
+              "order_status": "complete",
+              "filled_quantity": int(o["filled_quantity"]),
+              "average_price": float(o["average_price"]),
+          }
+        o["order_status"] = "cancelled"
+        cancelled_qty = max(0, int(o["quantity"]) - int(o["filled_quantity"]))
+        o["pending_quantity"] = 0
+        return {
+            "status": "success",
+            "orderid": oid,
+            "order_status": "cancelled",
+            "filled_quantity": int(o["filled_quantity"]),
+            "average_price": float(o["average_price"]),
+            "cancelled_quantity": cancelled_qty,
+        }
+
+    if self.is_rate_limited() or not self.client:
+      return {"status": "error", "message": "429 cooldown active or client unavailable"}
+    try:
+      resp = self.client.cancelorder(order_id=oid, strategy=strategy)
+      if isinstance(resp, dict) and self._is_429_error(resp.get("message", "")):
+        self._trigger_429_cooldown(60.0)
+        return {"status": "error", "message": resp.get("message", "429 rate limited")}
+      return resp if isinstance(resp, dict) else {"status": "error", "message": str(resp)}
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+      return {"status": "error", "message": str(e)}
+
+  @staticmethod
+  def _normalize_order_row(row):
+    qty = int(float(row.get("quantity") or 0))
+    raw_status = str(row.get("order_status") or row.get("status") or "").strip().lower()
+    filled_raw = row.get("filled_quantity", row.get("filledqty", row.get("tradedqty")))
+    if filled_raw is not None:
+      filled_qty = int(float(filled_raw or 0))
+    elif raw_status in ("complete", "completed", "filled", "executed", "traded"):
+      filled_qty = qty
+    else:
+      filled_qty = 0
+    avg_px = float(row.get("average_price") or row.get("avg_price") or row.get("price") or 0.0)
+    limit_px = float(row.get("price") or 0.0)
+    out = dict(row)
+    out.update({
+        "orderid": str(row.get("orderid") or row.get("order_id") or ""),
+        "symbol": str(row.get("symbol") or ""),
+        "exchange": str(row.get("exchange") or ""),
+        "action": str(row.get("action") or "").upper(),
+        "product": str(row.get("product") or "MIS").upper(),
+        "pricetype": str(row.get("pricetype") or row.get("price_type") or "").upper(),
+        "price": limit_px,
+        "average_price": avg_px,
+        "quantity": qty,
+        "filled_quantity": filled_qty,
+        "pending_quantity": max(0, qty - filled_qty),
+        "order_status": raw_status,
+    })
+    return out
+
+  def get_orderbook(self):
+    """Returns normalized list of orders, or None on error / 429 cooldown."""
+    if self.mode == "SIMULATION":
+      to_fill = []
+      with self._order_lock:
+        for oid, o in self._sim_orders.items():
+          if o["order_status"] in ("open", "partial") and not o.get("manual_only", False):
+            to_fill.append((oid, o["symbol"], o["exchange"], o["action"], o["price"], o["quantity"]))
+      for oid, sym, exch, act, lim_px, qty_i in to_fill:
+        q = self.get_quote(sym, exch, advance_sim=False)
+        ltp = float(q.get("ltp", 0.0) or 0.0) if isinstance(q, dict) else 0.0
+        if ltp > 0.0 and ((act == "BUY" and ltp <= lim_px) or (act == "SELL" and ltp >= lim_px)):
+          self.simulate_limit_fill(oid, qty_i, fill_price=lim_px)
+      with self._order_lock:
+        return [dict(o) for o in self._sim_orders.values()]
+
+    if self.is_rate_limited() or not self.client or not hasattr(self.client, "orderbook"):
+      return None
+    try:
+      ob = self.client.orderbook()
+      if isinstance(ob, dict) and ob.get("status") == "error":
+        if self._is_429_error(ob.get("message", "")):
+          self._trigger_429_cooldown(60.0)
+        return None
+      orders = []
+      if isinstance(ob, dict):
+        d = ob.get("data", {})
+        orders = d.get("orders", []) if isinstance(d, dict) else (d if isinstance(d, list) else [])
+      elif isinstance(ob, list):
+        orders = ob
+      return [self._normalize_order_row(r) for r in orders if isinstance(r, dict)]
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+      return None
+
+  def get_positions(self):
+    """Returns normalized list of broker positions, or None on error / 429 cooldown."""
+    if self.mode == "SIMULATION":
+      with self._order_lock:
+        return [dict(p) for p in self._sim_positions.values()]
+
+    if self.is_rate_limited() or not self.client or not hasattr(self.client, "positionbook"):
+      return None
+    try:
+      pb = self.client.positionbook()
+      if isinstance(pb, dict) and pb.get("status") == "error":
+        if self._is_429_error(pb.get("message", "")):
+          self._trigger_429_cooldown(60.0)
+        return None
+      rows = []
+      if isinstance(pb, dict):
+        d = pb.get("data", [])
+        rows = d if isinstance(d, list) else []
+      elif isinstance(pb, list):
+        rows = pb
+      normalized = []
+      for r in rows:
+        if not isinstance(r, dict):
+          continue
+        qty_val = int(float(r.get("quantity") or r.get("netqty") or r.get("net_quantity") or 0))
+        out = dict(r)
+        out.update({
+            "symbol": str(r.get("symbol") or "").upper(),
+            "exchange": str(r.get("exchange") or "").upper(),
+            "product": str(r.get("product") or "MIS").upper(),
+            "quantity": qty_val,
+            "average_price": float(r.get("average_price") or r.get("avg_price") or 0.0),
+        })
+        normalized.append(out)
+      return normalized
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
       return None
 
   def shutdown(self):

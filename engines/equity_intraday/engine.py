@@ -1,9 +1,14 @@
+"""NSE Cash Equity Liquidity Sweep V2.1 Engine (Paper / Analyze Mode ONLY)."""
+
+from __future__ import annotations
+
 import csv
 import datetime
-import math
+import json
 import os
 import sys
 import time
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -12,20 +17,49 @@ if REPO_ROOT not in sys.path:
 
 from broker_adapter import BrokerAdapter
 import config
-from engines.equity_intraday.screener import select_trending_sensex_stocks
+from engines.common.feed_health import (
+    FEED_DEAD,
+    FEED_DEAD_TIMEOUT_SEC,
+    FEED_LIVE,
+    FEED_RECOVERING,
+    FEED_RECOVERY_COOLDOWN_SEC,
+    FEED_STALE,
+    FEED_STALE_THRESHOLD_SEC,
+    EquityFeedHealthMachine,
+    FeedHealthMachine,
+    _verify_protective_exit,
+)
+from engines.common.lifecycle import (
+    EnginePhase,
+    EngineSubstate,
+    TelemetryWriter,
+    recover_daily_stats_from_telemetry,
+)
+from engines.equity_intraday.levels import (
+    Candle3m,
+    EquityLevel,
+    LevelType,
+    MarketRegimePublisher,
+    SymbolLevelEngine,
+)
+from engines.equity_intraday.screener import (
+    load_equity_pdh_pdl_cache,
+    select_trending_sensex_stocks,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
-MIN_FREEZE_BOX_BARS = 10     # Minimum finalized 3m bars in [10:15, 11:00) IST (15 full bars)
+MIN_FREEZE_BOX_BARS = 10
+CANDLE_SEC = 180
+CHASE_GUARD_LONG = 1.015
+CHASE_GUARD_SHORT = 0.985
+MAX_STRUCTURAL_STOP_PCT = 0.008
+MAX_SPREAD_PCT = 0.10
+VOLUME_SURGE_MULTIPLIER = 1.2
+VOLUME_SMA_PERIOD = 20
+MAX_QUOTE_FAILURES = 10
 
-FEED_LIVE = "FEED_LIVE"
-FEED_STALE = "FEED_STALE"
-FEED_RECOVERING = "FEED_RECOVERING"
-FEED_DEAD = "FEED_DEAD"
-FEED_STALE_THRESHOLD_SEC = 15.0
-FEED_DEAD_TIMEOUT_SEC = 35.0
-FEED_RECOVERY_COOLDOWN_SEC = 5.0
-FEED_MAX_RECOVERY_ATTEMPTS = 3
-
+STRATEGY_NAME = "Equity_Liquidity_Sweep_V2_1"
+ENGINE_NAME = "equity_sweep_v2_1"
 LOG_FILE = os.path.join(REPO_ROOT, "equity_paper_trades_log.csv")
 EXPECTED_HEADER = [
     "Timestamp",
@@ -41,574 +75,138 @@ EXPECTED_HEADER = [
     "Net_PnL",
     "Cumulative_Daily_PnL",
 ]
-CANDLE_SEC = 180              # Strict 3-minute wall-clock candles
-CHASE_GUARD_LONG = 1.015     # Max 1.5% breakout extension above Base High
-CHASE_GUARD_SHORT = 0.985    # Max 1.5% breakdown extension below Base Low
-MAX_STRUCTURAL_STOP_PCT = 0.008  # Max 0.8% structural stop distance
-MAX_SPREAD_PCT = 0.10        # Max 0.10% bid-ask spread
-VOLUME_SURGE_MULTIPLIER = 1.2  # Min 1.2x rolling 20-bar Vol SMA on 3m breakout close
-VOLUME_SMA_PERIOD = 20       # 20-bar volume SMA lookback
-MAX_QUOTE_FAILURES = 10      # Stale-feed circuit breaker threshold (~20-30s dead feed)
 
 
 def _parse_hhmm(hhmm_str, default_time):
-  """Safely parses 'HH:MM' config strings into datetime.time objects."""
-  try:
-    h, m = map(int, str(hhmm_str).strip().split(":"))
-    return datetime.time(h, m)
-  except Exception:
-    return default_time
-
-
-def init_csv():
-  """Ensures 12-column schema compliance and loads today's realized P&L/trades on restart."""
-  needs_header = True
-  if os.path.isfile(LOG_FILE):
     try:
-      with open(LOG_FILE, mode="r", newline="") as f:
-        first_line = f.readline().strip()
-        if first_line == ",".join(EXPECTED_HEADER):
-          needs_header = False
-        else:
-          backup_file = f"{LOG_FILE}.legacy.{int(time.time())}.bak"
-          print(f"[CSV NOTICE] Legacy header detected. Archiving old log to {backup_file}")
-          os.rename(LOG_FILE, backup_file)
-    except Exception as e:
-      print(f"[CSV WARNING] Could not inspect {LOG_FILE}: {e}")
-
-  if needs_header:
-    with open(LOG_FILE, mode="w", newline="") as f:
-      writer = csv.writer(f)
-      writer.writerow(EXPECTED_HEADER)
-      f.flush()
-      os.fsync(f.fileno())
-
-  # Recover today's cumulative P&L and trade count so restarts never bypass daily kill-switches
-  today_prefix = datetime.date.today().strftime("%Y-%m-%d")
-  recovered_pnl = 0.0
-  recovered_trades = 0
-  try:
-    with open(LOG_FILE, mode="r", newline="") as f:
-      reader = csv.DictReader(f)
-      for row in reader:
-        ts = str(row.get("Timestamp", ""))
-        if ts.startswith(today_prefix):
-          recovered_trades += 1
-          recovered_pnl += float(row.get("Net_PnL", 0) or 0)
-  except Exception:
-    pass
-  return round(recovered_pnl, 2), recovered_trades
-
-
-def log_trade(row):
-  """Atomic CSV append with retry protection against Windows/Excel file locks."""
-  for attempt in range(3):
-    try:
-      with open(LOG_FILE, mode="a", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(row)
-        f.flush()
-        os.fsync(f.fileno())
-      return
-    except PermissionError:
-      print(f"[CSV RETRY] {LOG_FILE} locked by another process (e.g. Excel). Retrying in 1s...")
-      time.sleep(1.0)
-  print(f"[CRITICAL CSV ERROR] Failed to write trade row after 3 attempts: {row}")
-
-
-def compute_ema(closes, period=9):
-  """Computes Exponential Moving Average over closed prices."""
-  if not closes:
-    return 0.0
-  k = 2.0 / (period + 1)
-  ema = closes[0]
-  for c in closes[1:]:
-    ema = (c * k) + (ema * (1.0 - k))
-  return ema
+        h, m = map(int, str(hhmm_str).strip().split(":"))
+        return datetime.time(h, m)
+    except Exception:
+        return default_time
 
 
 def _now_ist() -> datetime.datetime:
-  """Returns current timezone-aware datetime in Asia/Kolkata (IST)."""
-  return datetime.datetime.now(IST)
+    return datetime.datetime.now(IST)
+
+
+def round_to_tick(price: float, tick_size: float = 0.05) -> float:
+    px = float(price or 0.0)
+    if px <= 0.0:
+        return 0.0
+    return round(round(px / tick_size) * tick_size, 2)
 
 
 def _parse_candle_ts_ist(ts_val):
-  """Parses candle timestamp (str/datetime/epoch) into timezone-aware Asia/Kolkata datetime."""
-  if ts_val is None or ts_val == "":
-    return None
-  if isinstance(ts_val, datetime.datetime):
-    if ts_val.tzinfo is None:
-      return ts_val.replace(tzinfo=IST)
-    return ts_val.astimezone(IST)
-  if isinstance(ts_val, (int, float)):
+    if ts_val is None or ts_val == "":
+        return None
+    if isinstance(ts_val, datetime.datetime):
+        return ts_val.replace(tzinfo=IST) if ts_val.tzinfo is None else ts_val.astimezone(IST)
+    if isinstance(ts_val, (int, float)):
+        try:
+            return datetime.datetime.fromtimestamp(float(ts_val), tz=IST)
+        except Exception:
+            return None
+    s = str(ts_val).strip()
+    if not s:
+        return None
     try:
-      return datetime.datetime.fromtimestamp(float(ts_val), tz=IST)
-    except Exception:
-      return None
-
-  s = str(ts_val).strip()
-  if not s:
-    return None
-  try:
-    iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
-    dt = datetime.datetime.fromisoformat(iso_s)
-    if dt.tzinfo is None:
-      return dt.replace(tzinfo=IST)
-    return dt.astimezone(IST)
-  except ValueError:
-    pass
-
-  for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M"):
-    try:
-      dt = datetime.datetime.strptime(s[:19], fmt)
-      return dt.replace(tzinfo=IST)
+        iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.datetime.fromisoformat(iso_s)
+        return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
     except ValueError:
-      continue
-  return None
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M"):
+        try:
+            return datetime.datetime.strptime(s[:19], fmt).replace(tzinfo=IST)
+        except ValueError:
+            continue
+    return None
 
 
 def _floor_3m_ist(dt: datetime.datetime) -> datetime.datetime:
-  """Floors an IST datetime to the start of its 3-minute candle bucket."""
-  dt_ist = dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
-  floored_min = (dt_ist.minute // 3) * 3
-  return dt_ist.replace(minute=floored_min, second=0, microsecond=0)
-
-
-class FreezeBoxManager:
-  """Manages strict 10:15:00-11:00:00 IST Freeze Box construction, locking, and restart recovery."""
-
-  def __init__(
-      self,
-      symbol: str,
-      observe_start: datetime.time = datetime.time(10, 15, 0),
-      window_start: datetime.time = datetime.time(11, 0, 0),
-      min_bars: int = MIN_FREEZE_BOX_BARS,
-  ):
-    self.symbol = symbol
-    self.observe_start = observe_start
-    self.window_start = window_start
-    self.min_bars = int(min_bars)
-    self.base_high = None
-    self.base_low = None
-    self.locked = False
-    self.blocked = False
-    self.block_reason = None
-    self.seen_candle_ts = set()
-    self.freeze_candle_ts = set()
-
-  def lock(self, reason: str = "11:00:00_IST") -> bool:
-    """Locks Base High/Low at 11:00:00 IST and blocks dependent entries if bars are insufficient."""
-    if self.locked:
-      return not self.blocked
-    self.locked = True
-    bar_count = len(self.freeze_candle_ts)
-    has_bounds = (
-        self.base_high is not None
-        and self.base_low is not None
-        and self.base_high > 0
-        and self.base_low > 0
-        and self.base_high >= self.base_low
-    )
-    if not has_bounds or bar_count < self.min_bars:
-      self.blocked = True
-      self.block_reason = (
-          f"Insufficient Freeze Box history ({bar_count}/{self.min_bars} bars in "
-          f"[{self.observe_start.strftime('%H:%M:%S')}, {self.window_start.strftime('%H:%M:%S')}) IST) [{reason}]"
-      )
-      print(f"\n[FREEZE BOX BLOCKED | {self.symbol}] {self.block_reason} — entries blocked.")
-      return False
-
-    self.blocked = False
-    self.block_reason = None
-    print(
-        f"\n[FREEZE BOX LOCKED | {self.symbol}] Base [{self.base_low:.2f} - {self.base_high:.2f}] "
-        f"locked from {bar_count} finalized 3m bars ({reason})."
-    )
-    return True
-
-  def process_candle(self, candle: dict, allow_auto_lock: bool = True) -> str:
-    """
-    Processes a finalized 3m candle using its IST candle timestamp.
-    Returns status: 'ADDED_TO_BOX', 'DUPLICATE', 'IGNORED_LOCKED', 'POST_LOCK', 'PRE_BOX', or 'INVALID'.
-    """
-    candle_ts = _parse_candle_ts_ist(candle.get("timestamp"))
-    if candle_ts is None:
-      return "INVALID"
-
-    if candle_ts in self.seen_candle_ts:
-      return "DUPLICATE"
-
-    h = float(candle.get("high", 0.0) or 0.0)
-    l = float(candle.get("low", 0.0) or 0.0)
-    if h <= 0 or l <= 0 or h < l:
-      return "INVALID"
-
-    self.seen_candle_ts.add(candle_ts)
-    c_time = candle_ts.time()
-
-    if self.locked:
-      if c_time < self.window_start:
-        return "IGNORED_LOCKED"
-      return "POST_LOCK"
-
-    if self.observe_start <= c_time < self.window_start:
-      self.base_high = h if self.base_high is None else max(self.base_high, h)
-      self.base_low = l if self.base_low is None else min(self.base_low, l)
-      self.freeze_candle_ts.add(candle_ts)
-      return "ADDED_TO_BOX"
-
-    if c_time >= self.window_start:
-      if allow_auto_lock:
-        self.lock(reason="11:00:00_IST_BOUNDARY")
-      return "POST_LOCK"
-
-    return "PRE_BOX"
-
-  def reconstruct_from_history(
-      self,
-      hist_candles: list,
-      now_ist: datetime.datetime = None,
-      simulation_mode: bool = False,
-  ) -> list:
-    """Reconstructs today's Session VWAP bars and Freeze Box from historical 3m bars."""
-    ref_ist = now_ist if now_ist is not None else _now_ist()
-    if ref_ist.tzinfo is None:
-      ref_ist = ref_ist.replace(tzinfo=IST)
-    else:
-      ref_ist = ref_ist.astimezone(IST)
-
-    parsed_bars = []
-    seen_hist = set()
-    for c in hist_candles or []:
-      c_ts = _parse_candle_ts_ist(c.get("timestamp"))
-      if c_ts is None or c_ts.date() != ref_ist.date():
-        continue
-      if c_ts in seen_hist:
-        continue
-      seen_hist.add(c_ts)
-      parsed_bars.append((c_ts, c))
-
-    parsed_bars.sort(key=lambda item: item[0])
-    dedup_candles = []
-    for c_ts, c in parsed_bars:
-      c_copy = dict(c)
-      c_copy["timestamp"] = c_ts.strftime("%Y-%m-%d %H:%M:%S")
-      self.process_candle(c_copy, allow_auto_lock=False)
-      dedup_candles.append(c_copy)
-
-    if ref_ist.time() >= self.window_start or simulation_mode:
-      reason = "SIMULATION_INIT" if simulation_mode else "POST_1100_RESTART"
-      self.lock(reason=reason)
-
-    return dedup_candles
-
-  def can_trade(self) -> bool:
-    return (
-        self.locked
-        and not self.blocked
-        and self.base_high is not None
-        and self.base_low is not None
-    )
-
-
-def _parse_exchange_ts_ist(ts_val, ref_ist: datetime.datetime = None):
-  """Parses quote exchange timestamp (ISO, date+time, HH:MM:SS, or epoch) into IST datetime."""
-  if ts_val is None or ts_val == "":
-    return None
-  parsed = _parse_candle_ts_ist(ts_val)
-  if parsed is not None:
-    return parsed
-  s = str(ts_val).strip()
-  ref = ref_ist or _now_ist()
-  for fmt in ("%H:%M:%S", "%H:%M"):
-    try:
-      t = datetime.datetime.strptime(s[:8], fmt).time()
-      return datetime.datetime.combine(ref.date(), t, tzinfo=IST)
-    except ValueError:
-      continue
-  return None
-
-
-class EquityFeedHealthMachine:
-  """Per-symbol 4-state feed-health state machine (FEED_LIVE, FEED_STALE, FEED_RECOVERING, FEED_DEAD)."""
-
-  def __init__(
-      self,
-      symbols=None,
-      stale_threshold_sec: float = FEED_STALE_THRESHOLD_SEC,
-      dead_timeout_sec: float = FEED_DEAD_TIMEOUT_SEC,
-      recovery_cooldown_sec: float = FEED_RECOVERY_COOLDOWN_SEC,
-      max_recovery_attempts: int = FEED_MAX_RECOVERY_ATTEMPTS,
-  ):
-    self.stale_threshold_sec = float(stale_threshold_sec)
-    self.dead_timeout_sec = float(dead_timeout_sec)
-    self.recovery_cooldown_sec = float(recovery_cooldown_sec)
-    self.max_recovery_attempts = int(max_recovery_attempts)
-    self._symbols = {}
-    for sym in (symbols or []):
-      self._ensure(sym)
-
-  def _ensure(self, sym: str) -> dict:
-    if sym not in self._symbols:
-      self._symbols[sym] = {
-          "state": FEED_LIVE,
-          "last_exchange_ts": None,
-          "last_local_recv_ts": None,
-          "last_local_recv_mono": None,
-          "last_valid_ltp": None,
-          "stale_since_mono": None,
-          "recovery_attempts": 0,
-          "last_recovery_mono": None,
-          "last_reject_reason": None,
-      }
-    return self._symbols[sym]
-
-  def get_record(self, sym: str) -> dict:
-    return dict(self._ensure(sym))
-
-  def get_state(self, sym: str) -> str:
-    return self._ensure(sym)["state"]
-
-  def is_live(self, sym: str) -> bool:
-    rec = self._ensure(sym)
-    return rec["state"] == FEED_LIVE and rec["last_valid_ltp"] is not None
-
-  def validate_quote(self, sym: str, q, now_ist: datetime.datetime = None):
-    """Validates quote structure, LTP (>0 and finite), freshness, and exchange timestamp."""
-    ref_ist = now_ist or _now_ist()
-    if ref_ist.tzinfo is None:
-      ref_ist = ref_ist.replace(tzinfo=IST)
-    else:
-      ref_ist = ref_ist.astimezone(IST)
-
-    if not isinstance(q, dict):
-      return False, "empty_or_non_dict_quote", None
-    if q.get("stale_cache"):
-      return False, "stale_cache_flag", None
-
-    raw_ltp = q.get("ltp")
-    if isinstance(raw_ltp, bool) or raw_ltp is None:
-      return False, "missing_ltp", None
-    try:
-      ltp = float(raw_ltp)
-    except (TypeError, ValueError):
-      return False, "non_numeric_ltp", None
-    if math.isnan(ltp) or math.isinf(ltp) or ltp <= 0.0:
-      return False, f"invalid_ltp({ltp})", None
-
-    ex_raw = q.get("exchange_ts") or q.get("timestamp") or q.get("ltt")
-    ex_ts = _parse_exchange_ts_ist(ex_raw, ref_ist=ref_ist)
-    if ex_ts is not None:
-      ex_age = (ref_ist - ex_ts).total_seconds()
-      if ex_age > self.stale_threshold_sec:
-        return False, f"stale_exchange_ts({ex_age:.1f}s)", ex_ts
-      rec = self._ensure(sym)
-      if rec["last_exchange_ts"] is not None and ex_ts < rec["last_exchange_ts"]:
-        return False, "out_of_order_exchange_ts", ex_ts
-
-    return True, ltp, ex_ts
-
-  def process_quote(
-      self,
-      sym: str,
-      q,
-      now_ist: datetime.datetime = None,
-      now_mono: float = None,
-  ) -> str:
-    """Evaluates an incoming quote and transitions per-symbol feed state."""
-    ref_ist = now_ist or _now_ist()
-    if ref_ist.tzinfo is None:
-      ref_ist = ref_ist.replace(tzinfo=IST)
-    else:
-      ref_ist = ref_ist.astimezone(IST)
-    now_m = time.monotonic() if now_mono is None else float(now_mono)
-    rec = self._ensure(sym)
-
-    ok, result, ex_ts = self.validate_quote(sym, q, now_ist=ref_ist)
-    if ok:
-      prev_state = rec["state"]
-      rec["state"] = FEED_LIVE
-      rec["last_local_recv_ts"] = ref_ist
-      rec["last_local_recv_mono"] = now_m
-      rec["last_valid_ltp"] = result
-      if ex_ts is not None:
-        rec["last_exchange_ts"] = ex_ts
-      rec["stale_since_mono"] = None
-      rec["recovery_attempts"] = 0
-      rec["last_reject_reason"] = None
-      if prev_state != FEED_LIVE:
-        print(f"\n[FEED RESUMED | {sym}] {prev_state} -> FEED_LIVE @ ₹{result:.2f}")
-      return FEED_LIVE
-
-    rec["last_reject_reason"] = str(result)
-    if rec["stale_since_mono"] is None:
-      rec["stale_since_mono"] = now_m
-    stale_age = now_m - rec["stale_since_mono"]
-
-    if rec["state"] == FEED_LIVE:
-      rec["state"] = FEED_STALE
-      print(f"\n[FEED STALE | {sym}] FEED_LIVE -> FEED_STALE (reason={result})")
-    elif rec["state"] in (FEED_STALE, FEED_RECOVERING):
-      if stale_age >= self.dead_timeout_sec and rec["recovery_attempts"] >= self.max_recovery_attempts:
-        rec["state"] = FEED_DEAD
-        print(
-            f"\n[FEED DEAD | {sym}] Persistent dead feed ({stale_age:.1f}s, "
-            f"{rec['recovery_attempts']} recovery attempts, last={result})"
-        )
-    return rec["state"]
-
-  def attempt_recovery(
-      self,
-      sym: str,
-      broker,
-      exchange: str,
-      now_ist: datetime.datetime = None,
-      now_mono: float = None,
-  ) -> str:
-    """Attempts controlled resubscription + cooldown-respecting REST fallback for stale/recovering feeds."""
-    rec = self._ensure(sym)
-    if rec["state"] in (FEED_LIVE, FEED_DEAD):
-      return rec["state"]
-
-    now_m = time.monotonic() if now_mono is None else float(now_mono)
-    if rec["state"] == FEED_STALE:
-      rec["state"] = FEED_RECOVERING
-
-    if rec["last_recovery_mono"] is not None and (now_m - rec["last_recovery_mono"]) < self.recovery_cooldown_sec:
-      return rec["state"]
-
-    rec["last_recovery_mono"] = now_m
-    rec["recovery_attempts"] += 1
-
-    # 1. Approved WebSocket resubscription path
-    if getattr(broker, "ws_connected", False) and getattr(broker, "client", None):
-      try:
-        if hasattr(broker, "resubscribe_quote"):
-          broker.resubscribe_quote(sym, exchange)
-        else:
-          with getattr(broker, "_sub_lock", _NullLock()):
-            if hasattr(broker, "subscribed"):
-              broker.subscribed.discard((sym, exchange))
-          if hasattr(broker, "ensure_subscribed"):
-            broker.ensure_subscribed(sym, exchange)
-      except Exception:
-        pass
-
-    # 2. Controlled REST fallback strictly honoring rate-limit cooldown
-    rate_limited = bool(getattr(broker, "is_rate_limited", None) and broker.is_rate_limited())
-    if not rate_limited:
-      try:
-        probe_q = broker.get_quote(sym, exchange, advance_sim=False, allow_rest=True, for_order_entry=True)
-        if probe_q is not None:
-          new_state = self.process_quote(sym, probe_q, now_ist=now_ist, now_mono=now_m)
-          if new_state == FEED_LIVE:
-            return FEED_LIVE
-      except Exception:
-        pass
-
-    stale_age = now_m - (rec["stale_since_mono"] if rec["stale_since_mono"] is not None else now_m)
-    if stale_age >= self.dead_timeout_sec and rec["recovery_attempts"] >= self.max_recovery_attempts:
-      rec["state"] = FEED_DEAD
-      print(
-          f"\n[FEED DEAD | {sym}] Recovery failed after {rec['recovery_attempts']} attempts "
-          f"({stale_age:.1f}s stale)"
-      )
-    return rec["state"]
-
-
-class _NullLock:
-  def __enter__(self):
-    return self
-
-  def __exit__(self, exc_type, exc, tb):
-    return False
-
-
-def _verify_protective_exit(broker, sym: str, exchange: str, exit_resp, strategy: str = "V1_Equity_Intraday_Engine"):
-  """Verifies protective exit order response and broker position status before marking closed."""
-  if not isinstance(exit_resp, dict) or exit_resp.get("status") != "success":
-    return False, f"Exit order failed/rejected: {exit_resp}"
-
-  orderid = str(exit_resp.get("orderid") or "").strip()
-  if not orderid:
-    return False, "Missing orderid in exit response"
-
-  if getattr(broker, "mode", "").upper() == "SIMULATION" or orderid.startswith("SIM-"):
-    return True, f"SIM_VERIFIED:{orderid}"
-
-  client = getattr(broker, "client", None)
-  if client is None:
-    return False, "Broker client unavailable for exit verification"
-
-  # 1. Verify order status via orderstatus() or orderbook()
-  order_status = None
-  try:
-    if hasattr(client, "orderstatus"):
-      st_resp = client.orderstatus(order_id=orderid, strategy=strategy)
-      if isinstance(st_resp, dict):
-        data = st_resp.get("data", st_resp)
-        if isinstance(data, dict):
-          order_status = str(data.get("order_status") or data.get("status") or "").strip().lower()
-    if not order_status and hasattr(client, "orderbook"):
-      ob = client.orderbook()
-      orders = []
-      if isinstance(ob, dict):
-        d = ob.get("data", {})
-        orders = d.get("orders", []) if isinstance(d, dict) else (d if isinstance(d, list) else [])
-      for o in orders:
-        if isinstance(o, dict) and str(o.get("orderid", "")) == orderid:
-          order_status = str(o.get("order_status") or o.get("status") or "").strip().lower()
-          break
-  except Exception as exc:
-    return False, f"Order status verification error: {exc}"
-
-  if order_status in ("rejected", "cancelled", "canceled", "failed", "open", "pending", "trigger pending"):
-    return False, f"Order {orderid} not completed (status={order_status})"
-  if order_status and order_status not in ("complete", "completed", "filled", "executed", "success", "traded"):
-    return False, f"Unexpected order status for {orderid}: {order_status}"
-
-  # 2. Verify broker net position is 0 via openposition() or positionbook()
-  try:
-    if hasattr(client, "openposition"):
-      pos_resp = client.openposition(strategy=strategy, symbol=sym, exchange=exchange, product="MIS")
-      if isinstance(pos_resp, dict):
-        if pos_resp.get("status") == "error":
-          return False, f"openposition error: {pos_resp.get('message')}"
-        data = pos_resp.get("data", pos_resp)
-        if isinstance(data, dict):
-          net_qty = int(float(data.get("quantity") or data.get("netqty") or data.get("net_quantity") or 0))
-          if net_qty != 0:
-            return False, f"Broker openposition still open for {sym}: netqty={net_qty}"
-    elif hasattr(client, "positionbook"):
-      pb = client.positionbook()
-      if isinstance(pb, dict):
-        rows = pb.get("data", [])
-        if isinstance(rows, list):
-          for row in rows:
-            if isinstance(row, dict) and str(row.get("symbol", "")).upper() == sym.upper():
-              net_qty = int(float(row.get("quantity") or row.get("netqty") or row.get("net_quantity") or 0))
-              if net_qty != 0:
-                return False, f"Broker positionbook still open for {sym}: netqty={net_qty}"
-  except Exception as exc:
-    return False, f"Position verification error: {exc}"
-
-  return True, f"VERIFIED:{orderid}:{order_status or 'ok'}"
+    dt_ist = dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+    floored_min = (dt_ist.minute // 3) * 3
+    return dt_ist.replace(minute=floored_min, second=0, microsecond=0)
 
 
 def current_candle_bucket(now_ist=None):
-  now = now_ist if now_ist is not None else _now_ist()
-  return (now.hour * 3600 + now.minute * 60 + now.second) // CANDLE_SEC
+    now = now_ist if now_ist is not None else _now_ist()
+    return (now.hour * 3600 + now.minute * 60 + now.second) // CANDLE_SEC
+
+
+def init_csv():
+    """Ensures 12-column schema compliance and loads today's realized P&L/trades on restart."""
+    needs_header = True
+    if os.path.isfile(LOG_FILE):
+        try:
+            with open(LOG_FILE, mode="r", newline="") as f:
+                first_line = f.readline().strip()
+                if first_line == ",".join(EXPECTED_HEADER):
+                    needs_header = False
+                else:
+                    backup_file = f"{LOG_FILE}.legacy.{int(time.time())}.bak"
+                    print(f"[CSV NOTICE] Legacy header detected. Archiving old log to {backup_file}")
+                    os.rename(LOG_FILE, backup_file)
+        except Exception as e:
+            print(f"[CSV WARNING] Could not inspect {LOG_FILE}: {e}")
+
+    if needs_header:
+        with open(LOG_FILE, mode="w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(EXPECTED_HEADER)
+            f.flush()
+            os.fsync(f.fileno())
+
+    today_prefix = _now_ist().date().strftime("%Y-%m-%d")
+    recovered_pnl = 0.0
+    recovered_trades = 0
+    try:
+        with open(LOG_FILE, mode="r", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                ts = str(row.get("Timestamp", ""))
+                if ts.startswith(today_prefix):
+                    recovered_trades += 1
+                    recovered_pnl += float(row.get("Net_PnL", 0) or 0)
+    except Exception:
+        pass
+    return round(recovered_pnl, 2), recovered_trades
+
+
+def log_trade(row):
+    """Atomic CSV append with retry protection against file locks."""
+    for _ in range(3):
+        try:
+            with open(LOG_FILE, mode="a", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(row)
+                f.flush()
+                os.fsync(f.fileno())
+            return
+        except PermissionError:
+            time.sleep(1.0)
+    print(f"[CRITICAL CSV ERROR] Failed to write trade row after 3 attempts: {row}")
+
+
+def compute_ema(closes, period=9):
+    if not closes:
+        return 0.0
+    k = 2.0 / (period + 1)
+    ema = closes[0]
+    for c in closes[1:]:
+        ema = (c * k) + (ema * (1.0 - k))
+    return ema
 
 
 def check_volume_surge(candles, current_vol, multiplier=VOLUME_SURGE_MULTIPLIER, period=VOLUME_SMA_PERIOD):
-  """Checks if breakout candle volume >= 1.2x rolling 20-bar Volume SMA."""
-  if not candles:
-    return False
-  prior = candles[-int(period):]
-  avg_vol = sum(float(c.get("volume", 0.0) or 0.0) for c in prior) / len(prior) if prior else 0.0
-  if avg_vol <= 0:
-    return False
-  return float(current_vol) >= (float(multiplier) * avg_vol)
+    """Checks if candle volume >= multiplier * rolling N-bar Volume SMA."""
+    if not candles:
+        return False
+    prior = candles[-int(period):]
+    avg_vol = sum(float(c.get("volume", 0.0) or 0.0) for c in prior) / len(prior) if prior else 0.0
+    if avg_vol <= 0:
+        return False
+    return float(current_vol) >= (float(multiplier) * avg_vol)
 
 
 def evaluate_breakout_signal(
@@ -623,636 +221,1565 @@ def evaluate_breakout_signal(
     vol_mult: float = VOLUME_SURGE_MULTIPLIER,
     vol_period: int = VOLUME_SMA_PERIOD,
 ):
-  """Evaluates bi-directional 3m breakout close: LONG (> Base High & > VWAP) or SHORT (< Base Low & < VWAP)."""
-  if base_high is None or base_low is None or session_vwap <= 0:
+    """Legacy V1 helper retained for regression test compatibility."""
+    if base_high is None or base_low is None or session_vwap <= 0:
+        return None
+    if not check_volume_surge(prior_candles, c_volume, multiplier=vol_mult, period=vol_period):
+        return None
+    if c_close > base_high and c_close > session_vwap and c_close <= (base_high * chase_long):
+        return "LONG"
+    if c_close < base_low and c_close < session_vwap and c_close >= (base_low * chase_short):
+        return "SHORT"
     return None
-  if not check_volume_surge(prior_candles, c_volume, multiplier=vol_mult, period=vol_period):
-    return None
-  if c_close > base_high and c_close > session_vwap and c_close <= (base_high * chase_long):
-    return "LONG"
-  if c_close < base_low and c_close < session_vwap and c_close >= (base_low * chase_short):
-    return "SHORT"
-  return None
+
+
+class FreezeBoxManager:
+    """Legacy Freeze Box manager retained for WS-1 test compatibility."""
+
+    def __init__(
+        self,
+        symbol: str,
+        observe_start: datetime.time = datetime.time(10, 15, 0),
+        window_start: datetime.time = datetime.time(11, 0, 0),
+        min_bars: int = MIN_FREEZE_BOX_BARS,
+    ):
+        self.symbol = symbol
+        self.observe_start = observe_start
+        self.window_start = window_start
+        self.min_bars = int(min_bars)
+        self.base_high = None
+        self.base_low = None
+        self.locked = False
+        self.blocked = False
+        self.block_reason = None
+        self.seen_candle_ts = set()
+        self.freeze_candle_ts = set()
+
+    def lock(self, reason: str = "11:00:00_IST") -> bool:
+        if self.locked:
+            return not self.blocked
+        self.locked = True
+        bar_count = len(self.freeze_candle_ts)
+        has_bounds = (
+            self.base_high is not None
+            and self.base_low is not None
+            and self.base_high > 0
+            and self.base_low > 0
+            and self.base_high >= self.base_low
+        )
+        if not has_bounds or bar_count < self.min_bars:
+            self.blocked = True
+            self.block_reason = (
+                f"Insufficient Freeze Box history ({bar_count}/{self.min_bars} bars in "
+                f"[{self.observe_start.strftime('%H:%M:%S')}, {self.window_start.strftime('%H:%M:%S')}) IST) [{reason}]"
+            )
+            print(f"\n[FREEZE BOX BLOCKED | {self.symbol}] {self.block_reason} — entries blocked.")
+            return False
+        self.blocked = False
+        self.block_reason = None
+        print(
+            f"\n[FREEZE BOX LOCKED | {self.symbol}] Base [{self.base_low:.2f} - {self.base_high:.2f}] "
+            f"locked from {bar_count} finalized 3m bars ({reason})."
+        )
+        return True
+
+    def process_candle(self, candle: dict, allow_auto_lock: bool = True) -> str:
+        candle_ts = _parse_candle_ts_ist(candle.get("timestamp"))
+        if candle_ts is None:
+            return "INVALID"
+        if candle_ts in self.seen_candle_ts:
+            return "DUPLICATE"
+        h = float(candle.get("high", 0.0) or 0.0)
+        l = float(candle.get("low", 0.0) or 0.0)
+        if h <= 0 or l <= 0 or h < l:
+            return "INVALID"
+        self.seen_candle_ts.add(candle_ts)
+        c_time = candle_ts.time()
+        if self.locked:
+            return "IGNORED_LOCKED" if c_time < self.window_start else "POST_LOCK"
+        if self.observe_start <= c_time < self.window_start:
+            self.base_high = h if self.base_high is None else max(self.base_high, h)
+            self.base_low = l if self.base_low is None else min(self.base_low, l)
+            self.freeze_candle_ts.add(candle_ts)
+            return "ADDED_TO_BOX"
+        if c_time >= self.window_start:
+            if allow_auto_lock:
+                self.lock(reason="11:00:00_IST_BOUNDARY")
+            return "POST_LOCK"
+        return "PRE_BOX"
+
+    def reconstruct_from_history(self, hist_candles: list, now_ist=None, simulation_mode: bool = False) -> list:
+        ref_ist = now_ist if now_ist is not None else _now_ist()
+        ref_ist = ref_ist.replace(tzinfo=IST) if ref_ist.tzinfo is None else ref_ist.astimezone(IST)
+        parsed_bars = []
+        seen_hist = set()
+        for c in hist_candles or []:
+            c_ts = _parse_candle_ts_ist(c.get("timestamp"))
+            if c_ts is None or c_ts.date() != ref_ist.date() or c_ts in seen_hist:
+                continue
+            seen_hist.add(c_ts)
+            parsed_bars.append((c_ts, c))
+        parsed_bars.sort(key=lambda item: item[0])
+        dedup_candles = []
+        for c_ts, c in parsed_bars:
+            c_copy = dict(c)
+            c_copy["timestamp"] = c_ts.strftime("%Y-%m-%d %H:%M:%S")
+            self.process_candle(c_copy, allow_auto_lock=False)
+            dedup_candles.append(c_copy)
+        if ref_ist.time() >= self.window_start or simulation_mode:
+            self.lock(reason="SIMULATION_INIT" if simulation_mode else "POST_1100_RESTART")
+        return dedup_candles
+
+    def can_trade(self) -> bool:
+        return self.locked and not self.blocked and self.base_high is not None and self.base_low is not None
 
 
 def hydrate_symbol_history(broker, sym, exchange, now_ist=None, freeze_box=None, simulation_mode=False):
-  """Hydrates morning 3m candles from 09:15 AM, computing cumulative Session VWAP and IST Freeze Box boundaries."""
-  hist_candles = broker.fetch_intraday_history(sym, exchange, interval="3m")
-  obs_t = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "10:15"), datetime.time(10, 15))
-  win_t = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "11:00"), datetime.time(11, 0))
+    """Legacy V1.0 Freeze Box hydration retained for WS-1 regression test compatibility."""
+    hist_candles = broker.fetch_intraday_history(sym, exchange, interval="3m")
+    obs_t = datetime.time(10, 15)
+    win_t = datetime.time(11, 0)
 
-  fb = freeze_box or FreezeBoxManager(symbol=sym, observe_start=obs_t, window_start=win_t)
-  dedup_candles = fb.reconstruct_from_history(
-      hist_candles,
-      now_ist=now_ist,
-      simulation_mode=simulation_mode,
-  )
+    fb = freeze_box or FreezeBoxManager(symbol=sym, observe_start=obs_t, window_start=win_t)
+    dedup_candles = fb.reconstruct_from_history(hist_candles, now_ist=now_ist, simulation_mode=simulation_mode)
 
-  sum_pv = 0.0
-  sum_vol = 0.0
-  for c in dedup_candles:
-    h = c["high"]
-    l = c["low"]
-    cl = c["close"]
-    vol = c.get("volume", 0.0)
-    typ_px = (h + l + cl) / 3.0
-    sum_pv += typ_px * vol
-    sum_vol += vol
-
-  session_vwap = round(sum_pv / sum_vol, 2) if sum_vol > 0 else (dedup_candles[-1]["close"] if dedup_candles else 0.0)
-  return dedup_candles, sum_pv, sum_vol, session_vwap, fb.base_high, fb.base_low, fb
+    sum_pv = 0.0
+    sum_vol = 0.0
+    for c in dedup_candles:
+        typ_px = (c["high"] + c["low"] + c["close"]) / 3.0
+        vol = c.get("volume", 0.0)
+        sum_pv += typ_px * vol
+        sum_vol += vol
+    session_vwap = round(sum_pv / sum_vol, 2) if sum_vol > 0 else (dedup_candles[-1]["close"] if dedup_candles else 0.0)
+    return dedup_candles, sum_pv, sum_vol, session_vwap, fb.base_high, fb.base_low, fb
 
 
-def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False):
-  daily_pnl, trades_today = init_csv()
-  broker = BrokerAdapter()
+# --- V2.1 Pure Gate & Execution Helpers ---
 
-  max_trades = getattr(config, "EQUITY_MAX_TRADES_PER_DAY", 2)
-  max_daily_loss = getattr(config, "EQUITY_MAX_DAILY_LOSS", -800.0)
-  max_risk_trade = getattr(config, "EQUITY_MAX_RISK_PER_TRADE", 400.0)
-  max_notional = getattr(config, "EQUITY_MAX_NOTIONAL", 25000.0)
-  charges_per_trade = getattr(config, "EQUITY_ESTIMATED_CHARGES", 35.0)
-  exchange = getattr(config, "EQUITY_EXCHANGE", "NSE")
 
-  # Configurable Session Time Windows (IST)
-  if config.MODE == "SIMULATION":
-    observe_start = datetime.time(0, 0)
-    window_start = datetime.time(0, 0)
-    window_end = datetime.time(23, 59)
-    eod_exit_time = datetime.time(23, 59)
-  else:
-    observe_start = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "10:15"), datetime.time(10, 15))
-    window_start = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "11:00"), datetime.time(11, 0))
-    window_end = _parse_hhmm(getattr(config, "EQUITY_WINDOW_END", "13:30"), datetime.time(13, 30))
-    eod_exit_time = _parse_hhmm(getattr(config, "EQUITY_EOD_EXIT", "15:10"), datetime.time(15, 10))
+def assert_paper_or_analyze_mode(broker: Any) -> str:
+    """Enforces Phase 1 Paper / Analyze Mode ONLY (MODE != LIVE)."""
+    cfg_mode = str(getattr(config, "MODE", "OPENALGO")).strip().upper()
+    if cfg_mode == "LIVE":
+        raise RuntimeError("Phase 1 Equity Liquidity Sweep V2.1 is blocked in LIVE mode (MODE != LIVE).")
 
-  # 1. Startup Guardrail Check
-  if trades_today >= max_trades:
-    print(f"\n[DAILY LIMIT REACHED] {trades_today}/{max_trades} trades executed today. Halting.")
-    return
-  if daily_pnl <= max_daily_loss:
-    print(f"\n[KILL SWITCH TRIGGERED] Daily P&L ₹{daily_pnl:.2f} <= ₹{max_daily_loss:.2f}. Halting.")
-    return
+    broker_mode = str(getattr(broker, "mode", cfg_mode)).strip().upper()
+    if broker_mode == "SIMULATION" or cfg_mode == "SIMULATION":
+        return "SIMULATION"
 
-  # 2. Screener Execution & Candidate Selection
-  if custom_symbols and custom_direction:
-    direction = custom_direction.upper()
-    watch_symbols = custom_symbols
-    regime = "BULLISH" if direction == "LONG" else "BEARISH"
-  else:
-    regime, direction, screened_symbols = select_trending_sensex_stocks(broker)
-    if regime == "SIDEWAYS" or not screened_symbols:
-      if not headless and config.MODE != "SIMULATION":
-        override = input("Market is SIDEWAYS. Manually override candidates? [y/N]: ").strip().lower()
-        if override != "y":
-          print("[ENGINE] Exiting per market regime standing-down protocol.")
-          return
-        dir_in = input("Direction [LONG/SHORT]: ").strip().upper()
-        sym_in = input("Symbols (comma-separated): ").strip().upper()
-        direction = dir_in if dir_in in ("LONG", "SHORT") else "LONG"
-        watch_symbols = [s.strip() for s in sym_in.split(",") if s.strip()]
-      else:
-        print("[ENGINE] Standing down per market regime protocol.")
-        return
-    else:
-      watch_symbols = screened_symbols
+    client = getattr(broker, "client", None)
+    if client is not None and hasattr(client, "analyzerstatus"):
+        try:
+            st = client.analyzerstatus()
+            if isinstance(st, dict) and st.get("status") == "success":
+                data = st.get("data", {}) if isinstance(st.get("data"), dict) else {}
+                if "analyze_mode" in data and not bool(data["analyze_mode"]):
+                    raise RuntimeError("OpenAlgo reports LIVE mode (analyze_mode=False); Phase 1 equity engine aborted.")
+                if "mode" in data and str(data["mode"]).strip().lower() == "live":
+                    raise RuntimeError("OpenAlgo reports LIVE mode; Phase 1 equity engine aborted.")
+                return "ANALYZE"
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
 
-  if not headless and config.MODE != "SIMULATION":
-    default_str = ",".join(watch_symbols)
-    sym_in = input(f"Watchlist [{default_str}]: ").strip().upper()
-    if sym_in:
-      watch_symbols = [s.strip() for s in sym_in.split(",") if s.strip()]
+    if getattr(broker, "is_analyze_or_paper_mode", None) and broker.is_analyze_or_paper_mode(strategy=STRATEGY_NAME):
+        return "PAPER"
 
-  print("\n" + "=" * 80)
-  print(f"   V1.0 NSE CASH EQUITY INTRADAY ENGINE [{config.MODE}]")
-  print(f"   Direction: {direction} | Watchlist: {watch_symbols}")
-  print(
-      f"   Session Windows: Freeze Box [{observe_start.strftime('%H:%M')} - {window_start.strftime('%H:%M')}]"
-      f" | Trade [{window_start.strftime('%H:%M')} - {window_end.strftime('%H:%M')}]"
-  )
-  print(f"   Max Risk/Trade: ₹{max_risk_trade:.2f} | Max Notional: ₹{max_notional:.2f} | Daily Loss Cap: ₹{max_daily_loss:.2f}")
-  print(f"   Resume State: {trades_today}/{max_trades} trades executed today (P&L: ₹{daily_pnl:.2f})")
-  print("=" * 80 + "\n")
+    raise RuntimeError("Unable to verify Paper/Analyze mode; refusing live execution in Phase 1.")
 
-  # 3. State Initialization & History Hydration (IST Freeze Box)
-  startup_ist = _now_ist()
-  fb_obs_start = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "10:15"), datetime.time(10, 15))
-  fb_win_start = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "11:00"), datetime.time(11, 0))
-  is_sim_mode = config.MODE == "SIMULATION"
 
-  state = {}
-  for sym in watch_symbols:
-    fb = FreezeBoxManager(symbol=sym, observe_start=fb_obs_start, window_start=fb_win_start)
-    hist_c, sum_pv, sum_vol, vwap, bh, bl, fb = hydrate_symbol_history(
-        broker,
-        sym,
-        exchange,
-        now_ist=startup_ist,
-        freeze_box=fb,
-        simulation_mode=is_sim_mode,
-    )
-    state[sym] = {
-        "ticks": [],
-        "candles": hist_c,
-        "sum_pv": sum_pv,
-        "sum_vol": sum_vol,
-        "session_vwap": vwap,
-        "base_high": bh,
-        "base_low": bl,
-        "freeze_box": fb,
-        "candle_start_vol": 0.0,
-        "last_quote": None,
+def check_index_rs_gate(
+    direction: str,
+    stock_quote: Optional[dict],
+    index_quote: Optional[dict],
+    min_rs_pct: float = 0.0,
+    index_live: bool = True,
+) -> Tuple[bool, str, float]:
+    """
+    Index Relative Strength gate with SHORT inversion and stale-index fallback.
+    LONG: stock_pct - index_pct >= min_rs_pct
+    SHORT: index_pct - stock_pct >= min_rs_pct
+    If index quote is missing/stale/non-live, falls back cleanly (neutral allow).
+    """
+    if not isinstance(stock_quote, dict):
+        return False, "MISSING_STOCK_QUOTE", 0.0
+    s_ltp = float(stock_quote.get("ltp", 0.0) or 0.0)
+    s_prev = float(stock_quote.get("prev_close") or stock_quote.get("prevclose") or 0.0)
+    if s_ltp <= 0.0 or s_prev <= 0.0:
+        return True, "STOCK_PREV_CLOSE_UNAVAILABLE_FALLBACK", 0.0
+
+    if (
+        not index_live
+        or not isinstance(index_quote, dict)
+        or index_quote.get("stale_cache")
+    ):
+        return True, "INDEX_RS_STALE_FALLBACK", 0.0
+
+    i_ltp = float(index_quote.get("ltp", 0.0) or 0.0)
+    i_prev = float(index_quote.get("prev_close") or index_quote.get("prevclose") or 0.0)
+    if i_ltp <= 0.0 or i_prev <= 0.0:
+        return True, "INDEX_RS_STALE_FALLBACK", 0.0
+
+    stock_pct = ((s_ltp - s_prev) / s_prev) * 100.0
+    index_pct = ((i_ltp - i_prev) / i_prev) * 100.0
+    dir_u = str(direction).strip().upper()
+    signed_rs = (stock_pct - index_pct) if dir_u == "LONG" else (index_pct - stock_pct)
+
+    if signed_rs < float(min_rs_pct):
+        return False, f"INDEX_RS_REJECT({dir_u}:rs={signed_rs:+.2f}%<min={min_rs_pct:.2f}%)", round(signed_rs, 4)
+    return True, f"OK(rs={signed_rs:+.2f}%)", round(signed_rs, 4)
+
+
+def compute_structural_target(
+    direction: str,
+    planned_entry: float,
+    active_levels: List[EquityLevel],
+) -> Optional[float]:
+    """
+    Symmetrical structural target selection:
+      LONG  -> min(opposing HIGH levels strictly above entry)
+      SHORT -> max(opposing LOW levels strictly below entry)
+    """
+    dir_u = str(direction).strip().upper()
+    if dir_u == "LONG":
+        candidates = [
+            lvl.price for lvl in active_levels
+            if lvl.is_high and not lvl.used and lvl.price > planned_entry
+        ]
+        return min(candidates) if candidates else None
+    candidates = [
+        lvl.price for lvl in active_levels
+        if not lvl.is_high and not lvl.used and lvl.price < planned_entry
+    ]
+    return max(candidates) if candidates else None
+
+
+def compute_cost_adjusted_sizing(
+    planned_entry: float,
+    initial_sl: float,
+    direction: str,
+    daily_pnl: float,
+    max_risk_per_trade: float = 400.0,
+    max_notional: float = 25000.0,
+    max_daily_loss: float = -800.0,
+    cost_buffer_pct: float = 0.12,
+) -> dict:
+    """Computes cost-adjusted (0.12% buffer) position size and remaining daily-loss headroom."""
+    dir_u = str(direction).strip().upper()
+    risk_per_share = (planned_entry - initial_sl) if dir_u == "LONG" else (initial_sl - planned_entry)
+    if planned_entry <= 0.0 or initial_sl <= 0.0 or risk_per_share <= 0.0:
+        return {"ok": False, "reason": "INVALID_SL_DISTANCE", "qty": 0}
+
+    cost_rate = float(cost_buffer_pct) / 100.0
+    cost_per_share = planned_entry * cost_rate
+    effective_risk_per_share = risk_per_share + cost_per_share
+
+    # Positive daily P&L never expands daily loss cap beyond |max_daily_loss|
+    remaining_headroom = max(0.0, abs(float(max_daily_loss)) + min(0.0, float(daily_pnl)))
+    if remaining_headroom < effective_risk_per_share:
+        return {
+            "ok": False,
+            "reason": f"RISK_HEADROOM_REJECT(rem=₹{remaining_headroom:.2f}<1sh=₹{effective_risk_per_share:.2f})",
+            "qty": 0,
+            "remaining_headroom": round(remaining_headroom, 2),
+        }
+
+    risk_budget = min(float(max_risk_per_trade), remaining_headroom)
+    risk_qty = int(risk_budget // effective_risk_per_share)
+    notional_qty = int(float(max_notional) // planned_entry)
+    qty = min(risk_qty, notional_qty)
+    if qty < 1:
+        return {
+            "ok": False,
+            "reason": f"INSUFFICIENT_BUDGET(risk_q={risk_qty},notional_q={notional_qty})",
+            "qty": 0,
+            "remaining_headroom": round(remaining_headroom, 2),
+        }
+
+    planned_risk = round(qty * effective_risk_per_share, 2)
+    if planned_risk > remaining_headroom + 1e-6:
+        return {
+            "ok": False,
+            "reason": f"RISK_HEADROOM_REJECT(risk=₹{planned_risk:.2f}>rem=₹{remaining_headroom:.2f})",
+            "qty": 0,
+            "remaining_headroom": round(remaining_headroom, 2),
+        }
+
+    return {
+        "ok": True,
+        "qty": qty,
+        "risk_per_share": round(risk_per_share, 4),
+        "cost_per_share": round(cost_per_share, 4),
+        "effective_risk_per_share": round(effective_risk_per_share, 4),
+        "planned_risk": planned_risk,
+        "planned_notional": round(qty * planned_entry, 2),
+        "remaining_headroom": round(remaining_headroom, 2),
     }
-    bh_str = f"₹{bh:.2f}" if bh is not None else "PENDING"
-    bl_str = f"₹{bl:.2f}" if bl is not None else "PENDING"
-    fb_status = "BLOCKED" if fb.blocked else ("LOCKED" if fb.locked else "OPEN")
-    print(f"[{sym}] Hydrated {len(hist_c)} 3m candles | Session VWAP: ₹{vwap:.2f} | Base: [{bl_str} - {bh_str}] ({fb_status})")
 
-  # Position & Execution tracking variables
-  in_trade = False
-  active_sym = None
-  active_direction = direction
-  entry_price = 0.0
-  stop_loss = 0.0
-  initial_sl = 0.0
-  risk_per_share = 0.0
-  qty = 0
-  stage = "IDLE"
-  highest_stage = "IDLE"
-  highest_price = 0.0
-  lowest_price = 999999.0
-  stage1_trigger = 0.0
-  stage2_trigger = 0.0
-  hard_target = 0.0
-  cost_buffer_pts = 0.0
 
-  feed_health = EquityFeedHealthMachine(symbols=watch_symbols)
-  feed_paused_logged = False
-  last_failsafe_exit_mono = 0.0
-  last_bucket = current_candle_bucket(startup_ist)
-  bucket_start_ist = _floor_3m_ist(startup_ist)
-  discard_first_partial_bucket = config.MODE != "SIMULATION"
-  sim_ticks_in_bucket = 0
+class EquitySweepEngine:
+    """V2.1 Institutional-Grade Cash Equity Liquidity Sweep Engine."""
 
-  try:
-    while True:
-      now = _now_ist()
-      now_t = now.time()
+    def __init__(
+        self,
+        broker: Any,
+        watchlist: List[str],
+        exchange: str = "NSE",
+        index_symbol: str = "SENSEX",
+        index_exchange: str = "BSE_INDEX",
+        state_path: Optional[str] = None,
+        regime_path: Optional[str] = None,
+        telemetry_path: Optional[str] = None,
+        pdh_pdl_cache_path: Optional[str] = None,
+        simulation_clock: Optional[bool] = None,
+    ):
+        self.broker = broker
+        self.mode_tag = assert_paper_or_analyze_mode(broker)
+        self.watchlist = [str(s).strip().upper() for s in watchlist if str(s).strip()][:4]
+        self.exchange = str(exchange).upper()
+        self.index_symbol = str(index_symbol).upper()
+        self.index_exchange = str(index_exchange).upper()
+        self.simulation_clock = (self.mode_tag == "SIMULATION") if simulation_clock is None else bool(simulation_clock)
 
-      # 4. Daily Kill-Switch Guard
-      if trades_today >= max_trades:
-        print(f"\n[DAILY LIMIT REACHED] {trades_today}/{max_trades} trades completed today. Stopping.")
-        break
-      if daily_pnl <= max_daily_loss:
-        print(f"\n[KILL SWITCH TRIGGERED] Daily P&L ₹{daily_pnl:.2f} <= ₹{max_daily_loss:.2f}. Halting.")
-        break
+        self.state_path = state_path or getattr(
+            config, "EQUITY_STATE_PATH", os.path.join(REPO_ROOT, "logs", "equity_sweep_state.json")
+        )
+        self.regime_path = regime_path or getattr(
+            config, "MARKET_REGIME_STATE_PATH", os.path.join(REPO_ROOT, "logs", "market_regime_state.json")
+        )
+        self.telemetry_path = telemetry_path or getattr(
+            config, "EQUITY_TELEMETRY_PATH", os.path.join(REPO_ROOT, "logs", "equity_sweep_telemetry.jsonl")
+        )
+        self.pdh_pdl_cache_path = pdh_pdl_cache_path or getattr(
+            config, "EQUITY_PDH_PDL_CACHE_PATH", os.path.join(REPO_ROOT, "logs", "equity_pdh_pdl_cache.json")
+        )
 
-      # 5. EOD MIS Square-Off check
-      if in_trade and now_t >= eod_exit_time:
-        print(f"\n[EOD MIS SQUARE-OFF] {eod_exit_time.strftime('%H:%M')} IST cutoff reached. Closing active {active_direction} position...")
-        exit_action = "SELL" if active_direction == "LONG" else "BUY"
-        exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
-        if exit_resp and exit_resp.get("status") == "success":
-          last_ltp = state[active_sym]["last_quote"]["ltp"] if state[active_sym]["last_quote"] else entry_price
-          exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else last_ltp
-          if active_direction == "LONG":
-            gross = round((exit_px - entry_price) * qty, 2)
-          else:
-            gross = round((entry_price - exit_px) * qty, 2)
-          net = round(gross - charges_per_trade, 2)
-          daily_pnl = round(daily_pnl + net, 2)
-          trades_today += 1
-          ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-          log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, highest_stage, "EOD_SQUAREOFF", gross, net, daily_pnl])
-          print(f"[EXIT EXECUTED] EOD MIS Square-off: {active_sym} @ ₹{exit_px:.2f} | Net P&L: ₹{net:.2f}")
-          in_trade = False
-          active_sym = None
-          break
+        # V2.1 Parameters from config.py
+        self.or_start = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "09:15"), datetime.time(9, 15))
+        self.window_start = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "10:15"), datetime.time(10, 15))
+        self.window_end = _parse_hhmm(getattr(config, "EQUITY_WINDOW_END", "13:15"), datetime.time(13, 15))
+        self.hard_exit_time = _parse_hhmm(getattr(config, "EQUITY_HARD_EXIT", "13:30"), datetime.time(13, 30))
 
-      # Hunting window closure check
-      if not in_trade and now_t >= window_end:
-        print(f"\n[WINDOW CLOSED] Past {window_end.strftime('%H:%M')} entry cutoff with no active position.")
-        break
+        self.max_trades = int(getattr(config, "EQUITY_MAX_TRADES_PER_DAY", 2))
+        self.max_daily_loss = float(getattr(config, "EQUITY_MAX_DAILY_LOSS", -800.0))
+        self.max_risk_per_trade = float(getattr(config, "EQUITY_MAX_RISK_PER_TRADE", 400.0))
+        self.max_notional = float(getattr(config, "EQUITY_MAX_NOTIONAL", 25000.0))
+        self.cost_buffer_pct = float(getattr(config, "EQUITY_COST_BUFFER_PCT", 0.12))
+        self.max_spread_pct = float(getattr(config, "EQUITY_MAX_SPREAD_PCT", 0.10))
+        self.sweep_min_pct = float(getattr(config, "EQUITY_SWEEP_MIN_PCT", 0.10))
+        self.sweep_max_pct = float(getattr(config, "EQUITY_SWEEP_MAX_PCT", 0.60))
+        self.mss_invalidate_pct = float(getattr(config, "EQUITY_MSS_INVALIDATE_PCT", 0.60))
+        self.eq_cluster_pct = float(getattr(config, "EQUITY_EQ_CLUSTER_PCT", 0.05))
+        self.level_cluster_pct = float(getattr(config, "EQUITY_LEVEL_CLUSTER_PCT", 0.08))
+        self.vol_sma_mult = float(getattr(config, "EQUITY_VOL_SMA_MULT", 1.0))
+        self.climactic_vol_mult = float(getattr(config, "EQUITY_CLIMACTIC_VOL_MULT", 2.5))
+        self.min_rr = float(getattr(config, "EQUITY_MIN_RR", 1.5))
+        self.limit_ttl_bars = int(getattr(config, "EQUITY_LIMIT_TTL_BARS", 2))
+        self.min_rs_pct = float(getattr(config, "EQUITY_MIN_RS_PCT", 0.0))
 
-      # 6. Quote Polling & 4-State Feed-Health State Machine
-      symbols_to_poll = [active_sym] if in_trade else watch_symbols
-      any_live_quote = False
-      now_m = time.monotonic()
+        self.telemetry = TelemetryWriter(
+            log_path=self.telemetry_path,
+            engine=ENGINE_NAME,
+            mode=self.mode_tag,
+        )
+        self.regime_publisher = MarketRegimePublisher(path=self.regime_path)
+        self.feed_health = FeedHealthMachine(symbols=self.watchlist + [self.index_symbol])
 
-      for sym in symbols_to_poll:
-        st = state[sym]
-        q = broker.get_quote(sym, exchange)
-        f_state = feed_health.process_quote(sym, q, now_ist=now, now_mono=now_m)
-        if f_state != FEED_LIVE:
-          f_state = feed_health.attempt_recovery(sym, broker, exchange, now_ist=now, now_mono=now_m)
-          if f_state == FEED_LIVE:
-            rec = feed_health.get_record(sym)
-            q = {"ltp": rec["last_valid_ltp"], "valid_depth": False, "spread": 999.0}
+        self.phase: EnginePhase = EnginePhase.PRE_MARKET_INIT
+        self.substate: Optional[EngineSubstate] = None
+        self.daily_pnl: float = 0.0
+        self.trades_today: int = 0
 
-        if f_state == FEED_LIVE and isinstance(q, dict) and float(q.get("ltp", 0) or 0) > 0:
-          any_live_quote = True
-          st["last_quote"] = q
-          ltp = float(q["ltp"])
-          st["ticks"].append(ltp)
-          if st["candle_start_vol"] == 0:
-            st["candle_start_vol"] = q.get("volume", 0.0)
+        self.level_engines: Dict[str, SymbolLevelEngine] = {}
+        self.candles_by_sym: Dict[str, List[dict]] = {}
+        self.last_quotes: Dict[str, dict] = {}
+        self.armed_setups: Dict[str, dict] = {}
+        self.pending_limit: Optional[dict] = None
+        self.active_position: Optional[dict] = None
 
-          if in_trade and sym == active_sym:
-            highest_price = max(highest_price, ltp)
-            lowest_price = min(lowest_price, ltp)
-            dist_sl = abs(ltp - stop_loss)
-            print(
-                f"  [{active_direction} {active_sym}] LTP: ₹{ltp:.2f} | SL: ₹{stop_loss:.2f} (Dist: ₹{dist_sl:.2f}) | Stage: {stage} | Trailing Peak: ₹{highest_price:.2f}   ",
-                end="\r",
-                flush=True,
+        for sym in self.watchlist:
+            self.level_engines[sym] = SymbolLevelEngine(
+                symbol=sym,
+                or_start=self.or_start,
+                or_end=self.window_start,
+                eq_cluster_pct=self.eq_cluster_pct,
+                level_cluster_pct=self.level_cluster_pct,
+                mss_invalidate_pct=self.mss_invalidate_pct,
+                regime_publisher=self.regime_publisher,
             )
-          elif not in_trade:
-            print(
-                f"  [HUNTING BI-DIR ({direction})] {sym} LTP: ₹{ltp:.2f} | VWAP: ₹{st['session_vwap']:.2f} | Base High: ₹{st['base_high'] or 0:.2f} | Base Low: ₹{st['base_low'] or 0:.2f}   ",
-                end="\r",
-                flush=True,
-            )
+            self.candles_by_sym[sym] = []
 
-      if any_live_quote:
-        if feed_paused_logged:
-          print("\n[FEED RESUMED] Live equity quotes restored.")
-          feed_paused_logged = False
-      elif getattr(broker, "is_rate_limited", None) and broker.is_rate_limited():
-        if not feed_paused_logged:
-          print("\n[FEED PAUSED - 429 COOLDOWN] Waiting on passive WebSocket ticks (sleeping 5s)...")
-          feed_paused_logged = True
-        if not (in_trade and feed_health.get_state(active_sym) == FEED_DEAD):
-          time.sleep(5.0)
-          continue
-      else:
-        feed_paused_logged = False
+    def _emit(
+        self,
+        event: str,
+        *,
+        symbol: Optional[str] = None,
+        direction: Optional[str] = None,
+        reject_reason: Optional[str] = None,
+        mfe_r: float = 0.0,
+        mae_r: float = 0.0,
+        pnl_net: float = 0.0,
+        ts: Optional[datetime.datetime] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> dict:
+        return self.telemetry.emit(
+            state=self.phase,
+            substate=self.substate,
+            event=event,
+            symbol=symbol,
+            direction=direction,
+            daily_pnl=self.daily_pnl,
+            reject_reason=reject_reason,
+            mfe_r=mfe_r,
+            mae_r=mae_r,
+            pnl_net=pnl_net,
+            ts=ts,
+            extra=extra,
+        )
 
-      if in_trade and feed_health.get_state(active_sym) == FEED_DEAD:
-        if (now_m - last_failsafe_exit_mono) >= FEED_RECOVERY_COOLDOWN_SEC:
-          last_failsafe_exit_mono = now_m
-          print(f"\n[FAIL-SAFE EXIT] Persistent FEED_DEAD on {active_sym}. Placing protective MARKET exit...")
-          exit_action = "SELL" if active_direction == "LONG" else "BUY"
-          exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
-          ok_verified, verify_msg = _verify_protective_exit(
-              broker, active_sym, exchange, exit_resp, strategy="V1_Equity_Intraday_Engine"
-          )
-          if ok_verified:
-            last_ltp = state[active_sym]["last_quote"]["ltp"] if state[active_sym]["last_quote"] else entry_price
-            exit_px = exit_resp["fill_price"] if exit_resp.get("fill_price", 0) > 0 else last_ltp
-            if active_direction == "LONG":
-              gross = round((exit_px - entry_price) * qty, 2)
+    def save_state(self, now_dt: Optional[datetime.datetime] = None) -> None:
+        ref = now_dt or _now_ist()
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=IST)
+        else:
+            ref = ref.astimezone(IST)
+
+        used_levels = {}
+        or_levels = {}
+        for sym, le in self.level_engines.items():
+            used_levels[sym] = sorted(lid for lid, lvl in le.levels.items() if lvl.used)
+            or_levels[sym] = {
+                "orh": le.orh,
+                "orl": le.orl,
+                "or_locked": le.or_locked,
+                "or_bar_count": le.or_bar_count,
+            }
+
+        payload = {
+            "date": ref.date().strftime("%Y-%m-%d"),
+            "updated_at": ref.isoformat(),
+            "engine": ENGINE_NAME,
+            "mode": self.mode_tag,
+            "phase": self.phase.value,
+            "substate": self.substate.value if self.substate else None,
+            "daily_pnl": round(self.daily_pnl, 2),
+            "trades_today": int(self.trades_today),
+            "watchlist": self.watchlist,
+            "pending_limit": self.pending_limit,
+            "active_position": self.active_position,
+            "used_levels": used_levels,
+            "or_levels": or_levels,
+        }
+        parent = os.path.dirname(self.state_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{self.state_path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, self.state_path)
+
+    def load_and_reconcile_state(self, now_dt: Optional[datetime.datetime] = None) -> None:
+        """Restores state from logs/equity_sweep_state.json and reconciles with broker books."""
+        ref = now_dt or _now_ist()
+        today_str = ref.date().strftime("%Y-%m-%d")
+
+        # Recover authoritative daily stats from CSV + JSONL telemetry
+        csv_pnl, csv_trades = init_csv()
+        tel_pnl, tel_trades = recover_daily_stats_from_telemetry(
+            self.telemetry_path,
+            ref.date(),
+            engine=ENGINE_NAME,
+            allowed_modes=(self.mode_tag,),
+        )
+        if tel_trades >= csv_trades:
+            self.daily_pnl = tel_pnl
+            self.trades_today = tel_trades
+        else:
+            self.daily_pnl = csv_pnl
+            self.trades_today = csv_trades
+
+        saved = {}
+        if self.state_path and os.path.isfile(self.state_path):
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and loaded.get("date") == today_str:
+                    saved = loaded
+            except Exception:
+                saved = {}
+
+        if saved:
+            if int(saved.get("trades_today", 0) or 0) > self.trades_today:
+                self.trades_today = int(saved["trades_today"])
+                self.daily_pnl = float(saved.get("daily_pnl", self.daily_pnl) or self.daily_pnl)
+            for sym, used_ids in (saved.get("used_levels") or {}).items():
+                le = self.level_engines.get(sym)
+                if le and isinstance(used_ids, list):
+                    for lid in used_ids:
+                        le.mark_level_used(lid)
+
+        positions = self.broker.get_positions() if hasattr(self.broker, "get_positions") else None
+        orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+
+        saved_pos = saved.get("active_position") if saved else None
+        saved_pending = saved.get("pending_limit") if saved else None
+
+        pos_map = {}
+        if isinstance(positions, list):
+            for p in positions:
+                if str(p.get("exchange", self.exchange)).upper() == self.exchange and str(p.get("product", "MIS")).upper() == "MIS":
+                    qty_val = int(p.get("quantity", 0) or 0)
+                    if qty_val != 0:
+                        pos_map[str(p.get("symbol", "")).upper()] = p
+
+        # 1. Reconcile saved pending LIMIT order
+        if isinstance(saved_pending, dict) and saved_pending.get("orderid"):
+            oid = str(saved_pending["orderid"])
+            sym = str(saved_pending["symbol"]).upper()
+            matched_order = None
+            if isinstance(orders, list):
+                for o in orders:
+                    if str(o.get("orderid", "")) == oid:
+                        matched_order = o
+                        break
+            if matched_order:
+                st = matched_order.get("order_status", "")
+                filled_qty = int(matched_order.get("filled_quantity", 0) or 0)
+                if st in ("complete", "completed", "filled", "executed", "traded") or (
+                    st in ("cancelled", "canceled", "rejected") and filled_qty > 0
+                ):
+                    fill_px = float(matched_order.get("average_price") or saved_pending["limit_price"])
+                    self._activate_position_from_fill(
+                        symbol=sym,
+                        direction=saved_pending["direction"],
+                        qty=filled_qty or int(saved_pending["qty"]),
+                        entry_price=fill_px,
+                        initial_sl=float(saved_pending["initial_sl"]),
+                        target_price=saved_pending.get("target_price"),
+                        level_id=saved_pending.get("level_id", ""),
+                        level_tier=int(saved_pending.get("level_tier", 1)),
+                        orderid=oid,
+                        ts=ref,
+                    )
+                elif st in ("open", "pending", "partial", "trigger pending"):
+                    self.pending_limit = saved_pending
+                    self.phase = EnginePhase.SETUP_ARMED
+                    self.substate = EngineSubstate.PENDING_LIMIT
+                    self._emit("RESTART_RECONCILED_PENDING_LIMIT", symbol=sym, direction=saved_pending["direction"], ts=ref)
             else:
-              gross = round((entry_price - exit_px) * qty, 2)
-            net = round(gross - charges_per_trade, 2)
-            daily_pnl = round(daily_pnl + net, 2)
-            trades_today += 1
-            ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-            log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, highest_stage, "FAILSAFE_DEAD_FEED", gross, net, daily_pnl])
-            print(f"[EXIT VERIFIED] Dead-feed protective exit confirmed ({verify_msg}): {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
-            in_trade = False
-            active_sym = None
-            break
-          else:
-            print(f"[CRITICAL FAILSAFE PENDING | {active_sym}] {verify_msg} — keeping in_trade=True and retrying!")
+                # Could not inspect orderbook (e.g. rate-limited) -> keep pending safely
+                if orders is None:
+                    self.pending_limit = saved_pending
+                    self.phase = EnginePhase.SETUP_ARMED
+                    self.substate = EngineSubstate.PENDING_LIMIT
 
-      # 7. In-Trade Live Tick Trailing & Exit Evaluation (strictly blocked on non-LIVE feeds)
-      if in_trade and feed_health.is_live(active_sym) and state[active_sym]["last_quote"]:
-        curr_ltp = state[active_sym]["last_quote"]["ltp"]
-        exit_triggered = False
-        exit_reason = None
-
-        if active_direction == "LONG":
-          # Stage 1: Breakeven Lock at +1.5R
-          if curr_ltp >= stage1_trigger and stage == "ENTRY":
-            stage = "STAGE_1"
-            highest_stage = "STAGE_1"
-            stop_loss = max(stop_loss, entry_price + cost_buffer_pts)
-            print(f"\n[STAGE 1 HIT | {active_sym}] +1.5R achieved. Stop loss moved to cost-adjusted breakeven: ₹{stop_loss:.2f}")
-
-          # Stage 2: Profit Lock (+1.0R) at +2.5R & Activate 2-Candle Swing / 9 EMA Trail
-          if curr_ltp >= stage2_trigger and stage != "STAGE_2":
-            stage = "STAGE_2"
-            highest_stage = "STAGE_2"
-            stop_loss = max(stop_loss, entry_price + risk_per_share)
-            print(f"\n[STAGE 2 HIT | {active_sym}] +2.5R achieved. Locked +1.0R floor: ₹{stop_loss:.2f}. Swing trailing & 9 EMA active.")
-
-          # Hard Target: 1:4.0 R:R
-          if curr_ltp >= hard_target:
-            exit_triggered = True
-            exit_reason = "HARD_TARGET_4R"
-            highest_stage = "HARD_TARGET_4R"
-
-          # Stop Loss / Trailing Stop Trigger
-          if curr_ltp <= stop_loss:
-            exit_triggered = True
-            if stage == "STAGE_2":
-              exit_reason = "PROFIT_LOCK_1R"
-            elif stage == "STAGE_1":
-              exit_reason = "BREAKEVEN_STOP"
-            else:
-              exit_reason = "STOP_LOSS"
-
-        elif active_direction == "SHORT":
-          # Stage 1: Breakeven Lock at +1.5R (Price drops)
-          if curr_ltp <= stage1_trigger and stage == "ENTRY":
-            stage = "STAGE_1"
-            highest_stage = "STAGE_1"
-            stop_loss = min(stop_loss, entry_price - cost_buffer_pts)
-            print(f"\n[STAGE 1 HIT | {active_sym}] +1.5R achieved. Stop loss moved to cost-adjusted breakeven: ₹{stop_loss:.2f}")
-
-          # Stage 2: Profit Lock (+1.0R) at +2.5R & Activate 2-Candle Swing / 9 EMA Trail
-          if curr_ltp <= stage2_trigger and stage != "STAGE_2":
-            stage = "STAGE_2"
-            highest_stage = "STAGE_2"
-            stop_loss = min(stop_loss, entry_price - risk_per_share)
-            print(f"\n[STAGE 2 HIT | {active_sym}] +2.5R achieved. Locked +1.0R floor: ₹{stop_loss:.2f}. Swing trailing & 9 EMA active.")
-
-          # Hard Target: 1:4.0 R:R
-          if curr_ltp <= hard_target:
-            exit_triggered = True
-            exit_reason = "HARD_TARGET_4R"
-            highest_stage = "HARD_TARGET_4R"
-
-          # Stop Loss / Trailing Stop Trigger
-          if curr_ltp >= stop_loss:
-            exit_triggered = True
-            if stage == "STAGE_2":
-              exit_reason = "PROFIT_LOCK_1R"
-            elif stage == "STAGE_1":
-              exit_reason = "BREAKEVEN_STOP"
-            else:
-              exit_reason = "STOP_LOSS"
-
-        if exit_triggered:
-          exit_action = "SELL" if active_direction == "LONG" else "BUY"
-          print(f"\n[TRIGGER: {exit_reason}] Executing {exit_action} {qty} {active_sym} @ Market (LTP: ₹{curr_ltp:.2f})...")
-          exit_resp = broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
-          if exit_resp and exit_resp.get("status") == "success":
-            exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else curr_ltp
-            if active_direction == "LONG":
-              gross = round((exit_px - entry_price) * qty, 2)
-            else:
-              gross = round((entry_price - exit_px) * qty, 2)
-            net = round(gross - charges_per_trade, 2)
-            daily_pnl = round(daily_pnl + net, 2)
-            trades_today += 1
-            ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-            log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, highest_stage, exit_reason, gross, net, daily_pnl])
-            print(f"[EXIT CONFIRMED] {active_sym} exited @ ₹{exit_px:.2f} | Gross: ₹{gross:.2f} | Net: ₹{net:.2f} | Daily: ₹{daily_pnl:.2f}")
-            in_trade = False
-            active_sym = None
-            if config.MODE == "SIMULATION" or trades_today >= max_trades or daily_pnl <= max_daily_loss:
-              break
-            continue
-
-      # 8. 3-Minute Wall-Clock Candle Completion State Machine (Asia/Kolkata candle timestamps)
-      curr_bucket = current_candle_bucket(now)
-      candle_closed = False
-      closed_candle_ist = None
-
-      if config.MODE == "SIMULATION":
-        sim_ticks_in_bucket += 1
-        if sim_ticks_in_bucket >= 4:
-          candle_closed = True
-          sim_ticks_in_bucket = 0
-          closed_candle_ist = _floor_3m_ist(now)
-      else:
-        if curr_bucket != last_bucket:
-          last_bucket = curr_bucket
-          closed_candle_ist = bucket_start_ist
-          bucket_start_ist = _floor_3m_ist(now)
-          if discard_first_partial_bucket:
-            discard_first_partial_bucket = False
-            for s in watch_symbols:
-              state[s]["ticks"] = []
-            print(f"\n[CANDLE SYNC] First truncated startup bucket discarded. Clean 3m aggregation engaged.")
-            if now_t >= fb_win_start:
-              for s in watch_symbols:
-                fb_s = state[s]["freeze_box"]
-                if not fb_s.locked:
-                  fb_s.lock(reason="11:00:00_IST")
-            continue
-          candle_closed = True
-
-      if candle_closed:
-        for sym in symbols_to_poll:
-          st = state[sym]
-          fb = st["freeze_box"]
-          if not st["ticks"]:
-            if not is_sim_mode and now_t >= fb.window_start and not fb.locked:
-              fb.lock(reason="11:00:00_IST")
-            continue
-
-          c_open = st["ticks"][0]
-          c_close = st["ticks"][-1]
-          c_high = max(st["ticks"])
-          c_low = min(st["ticks"])
-          st["ticks"] = []
-
-          # Compute candle volume
-          cur_vol = st["last_quote"].get("volume", 0.0) if st["last_quote"] else 0.0
-          if config.MODE == "SIMULATION" and not in_trade:
-            c_volume = 75000.0
-          else:
-            c_volume = max(100.0, float(cur_vol - st["candle_start_vol"])) if cur_vol > st["candle_start_vol"] else 30000.0
-          st["candle_start_vol"] = cur_vol
-
-          candle_ts_ist = closed_candle_ist or _floor_3m_ist(now)
-          new_candle = {
-              "timestamp": candle_ts_ist.strftime("%Y-%m-%d %H:%M:%S"),
-              "open": c_open,
-              "high": c_high,
-              "low": c_low,
-              "close": c_close,
-              "volume": c_volume,
-          }
-
-          fb_status = fb.process_candle(new_candle, allow_auto_lock=not is_sim_mode)
-          if fb_status == "DUPLICATE":
-            continue
-          if not is_sim_mode and now_t >= fb.window_start and not fb.locked:
-            fb.lock(reason="11:00:00_IST")
-
-          st["base_high"] = fb.base_high
-          st["base_low"] = fb.base_low
-          st["candles"].append(new_candle)
-
-          # Update cumulative intraday Session VWAP
-          typ_px = (c_high + c_low + c_close) / 3.0
-          st["sum_pv"] += typ_px * c_volume
-          st["sum_vol"] += c_volume
-          if st["sum_vol"] > 0:
-            st["session_vwap"] = round(st["sum_pv"] / st["sum_vol"], 2)
-
-          if fb_status == "ADDED_TO_BOX":
-            print(
-                f"\n[CANDLE CLOSE | {sym}] 3m ({candle_ts_ist.strftime('%H:%M:%S')} IST): "
-                f"O:{c_open:.2f} H:{c_high:.2f} L:{c_low:.2f} C:{c_close:.2f} (Vol: {int(c_volume)})"
-                f" | Freeze Box: [{st['base_low']:.2f} - {st['base_high']:.2f}] | VWAP: ₹{st['session_vwap']:.2f}"
-            )
-
-          # In-Trade Stage 2 Trailing stop adjustments (Swing low/high & 9 EMA)
-          if in_trade and sym == active_sym and stage == "STAGE_2" and feed_health.is_live(sym):
-            closes = [c["close"] for c in st["candles"]]
-            ema9 = compute_ema(closes, period=9)
-
-            if active_direction == "LONG":
-              if len(st["candles"]) >= 2:
-                swing_low = min(st["candles"][-1]["low"], st["candles"][-2]["low"])
-                if swing_low > stop_loss:
-                  stop_loss = round(swing_low, 2)
-                  print(f"\n[SWING TRAIL | {sym}] Trailing SL tightened to 2-candle low: ₹{stop_loss:.2f}")
-
-              if c_close < ema9:
-                print(f"\n[9 EMA EXIT] Candle close ₹{c_close:.2f} broke below 9 EMA ₹{ema9:.2f}. Executing exit...")
-                exit_resp = broker.place_market_order(active_sym, exchange, "SELL", qty, strategy="V1_Equity_Intraday_Engine")
-                if exit_resp and exit_resp.get("status") == "success":
-                  exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else c_close
-                  gross = round((exit_px - entry_price) * qty, 2)
-                  net = round(gross - charges_per_trade, 2)
-                  daily_pnl = round(daily_pnl + net, 2)
-                  trades_today += 1
-                  ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-                  log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, "STAGE_2", "9EMA_BREAK", gross, net, daily_pnl])
-                  print(f"[EXIT CONFIRMED] 9 EMA break exit: {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
-                  in_trade = False
-                  active_sym = None
-                  if trades_today >= max_trades or daily_pnl <= max_daily_loss:
-                    break
-                  continue
-
-            elif active_direction == "SHORT":
-              if len(st["candles"]) >= 2:
-                swing_high = max(st["candles"][-1]["high"], st["candles"][-2]["high"])
-                if swing_high < stop_loss:
-                  stop_loss = round(swing_high, 2)
-                  print(f"\n[SWING TRAIL | {sym}] Trailing SL tightened to 2-candle high: ₹{stop_loss:.2f}")
-
-              if c_close > ema9:
-                print(f"\n[9 EMA EXIT] Candle close ₹{c_close:.2f} broke above 9 EMA ₹{ema9:.2f}. Executing exit...")
-                exit_resp = broker.place_market_order(active_sym, exchange, "BUY", qty, strategy="V1_Equity_Intraday_Engine")
-                if exit_resp and exit_resp.get("status") == "success":
-                  exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else c_close
-                  gross = round((entry_price - exit_px) * qty, 2)
-                  net = round(gross - charges_per_trade, 2)
-                  daily_pnl = round(daily_pnl + net, 2)
-                  trades_today += 1
-                  ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
-                  log_trade([ts_str, active_sym, active_direction, qty, entry_price, exit_px, stop_loss, "STAGE_2", "9EMA_BREAK", gross, net, daily_pnl])
-                  print(f"[EXIT CONFIRMED] 9 EMA break exit: {active_sym} @ ₹{exit_px:.2f} | Net: ₹{net:.2f}")
-                  in_trade = False
-                  active_sym = None
-                  if trades_today >= max_trades or daily_pnl <= max_daily_loss:
-                    break
-                  continue
-
-          # Hunting Window Entry Signals: bi-directional LONG/SHORT evaluation after 11:00 IST
-          if (
-              not in_trade
-              and window_start <= now_t < window_end
-              and (is_sim_mode or candle_ts_ist.time() >= fb.window_start)
-          ):
-            if not fb.can_trade() or not feed_health.is_live(sym):
-              continue
-
-            q = st["last_quote"]
-            if not q or not q.get("valid_depth", False):
-              continue
-
-            spread_pct = (q["spread"] / q["ltp"]) * 100.0 if q["ltp"] > 0 else 999.0
-            if spread_pct > MAX_SPREAD_PCT:
-              continue
-
-            signal_dir = evaluate_breakout_signal(
-                c_close=c_close,
-                base_high=st["base_high"],
-                base_low=st["base_low"],
-                session_vwap=st["session_vwap"],
-                c_volume=c_volume,
-                prior_candles=st["candles"][:-1],
-            )
-            if signal_dir in ("LONG", "SHORT"):
-              is_long = signal_dir == "LONG"
-              boundary_label = "Base High" if is_long else "Base Low"
-              boundary_px = st["base_high"] if is_long else st["base_low"]
-              action_word = "Breakout above" if is_long else "Breakdown below"
-              print(f"\n[{signal_dir} SIGNAL DETECTED | {sym}] {action_word} {boundary_label} ₹{boundary_px:.2f} & VWAP ₹{st['session_vwap']:.2f}")
-              print(f"  Close: ₹{c_close:.2f} | Vol >= 1.2x SMA20 (Candle Vol: {int(c_volume)}) | Spread: {spread_pct:.4f}%")
-
-              entry_action = "BUY" if is_long else "SELL"
-              if is_long:
-                pre_sl = max(st["base_low"], c_close * (1.0 - MAX_STRUCTURAL_STOP_PCT))
-                pre_risk_share = max(0.50, c_close - pre_sl)
-              else:
-                pre_sl = min(st["base_high"], c_close * (1.0 + MAX_STRUCTURAL_STOP_PCT))
-                pre_risk_share = max(0.50, pre_sl - c_close)
-
-              raw_q = int(max_risk_trade // pre_risk_share)
-              notional_q = int(max_notional // c_close)
-              trade_qty = max(1, min(raw_q, notional_q))
-
-              print(f"  Sizing: Qty={trade_qty} | Notional=₹{trade_qty * c_close:.2f} | Planned Risk=₹{trade_qty * pre_risk_share:.2f}")
-              order_resp = broker.place_market_order(sym, exchange, entry_action, trade_qty, strategy="V1_Equity_Intraday_Engine")
-
-              if order_resp and order_resp.get("status") == "success":
-                in_trade = True
-                active_sym = sym
-                active_direction = signal_dir
-                qty = trade_qty
-                entry_price = order_resp["fill_price"] if order_resp["fill_price"] > 0 else c_close
-                if is_long:
-                  initial_sl = max(st["base_low"], entry_price * (1.0 - MAX_STRUCTURAL_STOP_PCT))
-                  risk_per_share = max(0.50, entry_price - initial_sl)
-                  highest_price = entry_price
-                  stage1_trigger = round(entry_price + (1.5 * risk_per_share), 2)
-                  stage2_trigger = round(entry_price + (2.5 * risk_per_share), 2)
-                  hard_target = round(entry_price + (4.0 * risk_per_share), 2)
+        # 2. Reconcile saved active position
+        if self.active_position is None and isinstance(saved_pos, dict) and saved_pos.get("symbol"):
+            sym = str(saved_pos["symbol"]).upper()
+            if isinstance(positions, list):
+                broker_pos = pos_map.get(sym)
+                if broker_pos and int(broker_pos.get("quantity", 0)) != 0:
+                    restored = dict(saved_pos)
+                    restored["qty"] = abs(int(broker_pos["quantity"]))
+                    self.active_position = restored
+                    self.phase = EnginePhase.IN_POSITION
+                    self.substate = EngineSubstate(restored.get("substate", EngineSubstate.INITIAL_SL.value))
+                    self._emit("RESTART_RECONCILED_POSITION", symbol=sym, direction=restored["direction"], ts=ref)
                 else:
-                  initial_sl = min(st["base_high"], entry_price * (1.0 + MAX_STRUCTURAL_STOP_PCT))
-                  risk_per_share = max(0.50, initial_sl - entry_price)
-                  lowest_price = entry_price
-                  stage1_trigger = round(entry_price - (1.5 * risk_per_share), 2)
-                  stage2_trigger = round(entry_price - (2.5 * risk_per_share), 2)
-                  hard_target = round(entry_price - (4.0 * risk_per_share), 2)
+                    self._emit(
+                        "RESTART_POSITION_CLOSED_EXTERNALLY",
+                        symbol=sym,
+                        direction=saved_pos.get("direction"),
+                        ts=ref,
+                    )
+            else:
+                self.active_position = dict(saved_pos)
+                self.phase = EnginePhase.IN_POSITION
+                self.substate = EngineSubstate(saved_pos.get("substate", EngineSubstate.INITIAL_SL.value))
 
-                stop_loss = initial_sl
-                stage = "ENTRY"
-                highest_stage = "ENTRY"
-                cost_buffer_pts = round((charges_per_trade / qty) + 0.05, 2)
+        # 3. Reconcile orphan open MIS position on watchlist symbols
+        if self.active_position is None and pos_map:
+            for sym in self.watchlist:
+                if sym in pos_map:
+                    bp = pos_map[sym]
+                    raw_qty = int(bp["quantity"])
+                    dir_u = "LONG" if raw_qty > 0 else "SHORT"
+                    avg_px = float(bp.get("average_price") or 0.0)
+                    if avg_px > 0.0:
+                        sl_px = round_to_tick(avg_px * (0.994 if dir_u == "LONG" else 1.006))
+                        self._activate_position_from_fill(
+                            symbol=sym,
+                            direction=dir_u,
+                            qty=abs(raw_qty),
+                            entry_price=avg_px,
+                            initial_sl=sl_px,
+                            target_price=None,
+                            level_id="ORPHAN_RECONCILED",
+                            level_tier=1,
+                            orderid="RECONCILED",
+                            ts=ref,
+                        )
+                        self._emit("RESTART_ADOPTED_ORPHAN_POSITION", symbol=sym, direction=dir_u, ts=ref)
+                    break
 
-                print(f"[ENTRY CONFIRMED] {active_direction} {qty} {sym} @ ₹{entry_price:.2f}")
-                print(f"  SL: ₹{stop_loss:.2f} (Risk: ₹{risk_per_share:.2f}/sh) | Stage 1 (+1.5R): ₹{stage1_trigger:.2f} | Stage 2 (+2.5R): ₹{stage2_trigger:.2f} | 4R Target: ₹{hard_target:.2f}")
+        self.save_state(now_dt=ref)
+
+    def initialize_session(
+        self,
+        pdh_pdl_override: Optional[Dict[str, dict]] = None,
+        now_dt: Optional[datetime.datetime] = None,
+        hydrate_history: bool = True,
+    ) -> bool:
+        """PRE_MARKET_INIT: reconciles restart state, seeds PDH/PDL, subscribes WS, hydrates history."""
+        ref = now_dt or _now_ist()
+        self.phase = EnginePhase.PRE_MARKET_INIT
+        self.load_and_reconcile_state(now_dt=ref)
+
+        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = EngineSubstate.DAILY_HALT
+            self._emit("DAILY_HALT_ON_INIT", reject_reason="DAILY_LIMIT_OR_LOSS_CAP", ts=ref)
+            self.save_state(now_dt=ref)
+            return False
+
+        # Load PDH/PDL from override or disk cache (zero extra REST burst)
+        pd_map = dict(pdh_pdl_override or {})
+        if not pd_map:
+            pd_map = load_equity_pdh_pdl_cache(ref.date(), cache_path=self.pdh_pdl_cache_path)
+        for sym, le in self.level_engines.items():
+            entry = pd_map.get(sym)
+            if isinstance(entry, dict):
+                pdh = float(entry.get("pdh", 0.0) or 0.0)
+                pdl = float(entry.get("pdl", 0.0) or 0.0)
+                if pdh > 0.0 and pdl > 0.0:
+                    le.set_pdh_pdl(pdh, pdl, ts=ref)
+
+        # Upfront mixed-exchange WebSocket batch subscription
+        sub_tuples = [(sym, self.exchange) for sym in self.watchlist]
+        if self.index_symbol and self.index_exchange:
+            sub_tuples.append((self.index_symbol, self.index_exchange))
+        if hasattr(self.broker, "subscribe_batch"):
+            self.broker.subscribe_batch(sub_tuples)
+
+        # Hydrate 3m candles if requested and not rate-limited
+        if hydrate_history and not (getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()):
+            for sym in self.watchlist:
+                raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
+                self._replay_historical_bars(sym, raw_bars, ref)
+
+        # Transition to appropriate operational phase if not already restoring an open position/order
+        if self.active_position is None and self.pending_limit is None:
+            if not self.simulation_clock and ref.time() < self.window_start:
+                self.phase = EnginePhase.STRUCTURE_OBSERVE
+            else:
+                for le in self.level_engines.values():
+                    if not le.or_locked and (self.simulation_clock or ref.time() >= self.window_start):
+                        le.lock_opening_range(reason="INIT_BOUNDARY")
+                self.phase = EnginePhase.HUNTING_SETUP
+
+        self._emit("PRE_MARKET_INITIALIZED", ts=ref)
+        self.save_state(now_dt=ref)
+        return True
+
+    def _replay_historical_bars(self, sym: str, raw_bars: list, ref_dt: datetime.datetime) -> None:
+        parsed = []
+        seen = set()
+        for b in raw_bars or []:
+            ts = _parse_candle_ts_ist(b.get("timestamp"))
+            if ts is None or ts.date() != ref_dt.date() or ts in seen:
+                continue
+            seen.add(ts)
+            parsed.append((ts, b))
+        parsed.sort(key=lambda x: x[0])
+        le = self.level_engines[sym]
+        for ts, b in parsed:
+            c3 = Candle3m(
+                timestamp=ts,
+                open=float(b["open"]),
+                high=float(b["high"]),
+                low=float(b["low"]),
+                close=float(b["close"]),
+                volume=float(b.get("volume", 0.0) or 0.0),
+            )
+            le.on_3m_candle(c3, allow_auto_lock=not self.simulation_clock, publish_regime=False)
+            self.candles_by_sym[sym].append({
+                "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "open": c3.open,
+                "high": c3.high,
+                "low": c3.low,
+                "close": c3.close,
+                "volume": c3.volume,
+            })
+        if self.simulation_clock and not le.or_locked and le.or_bar_count > 0:
+            le.lock_opening_range(reason="SIMULATION_INIT")
+        le.publish_regime_state(write=True)
+
+    def _check_reclaim_candle(self, direction: str, bar: Candle3m, level_price: float, prior_candles: list) -> Tuple[bool, str]:
+        if not check_volume_surge(prior_candles, bar.volume, multiplier=self.vol_sma_mult, period=VOLUME_SMA_PERIOD):
+            return False, "VOLUME_BELOW_1X_SMA20"
+        if direction == "SHORT":
+            if bar.close < level_price:
+                return True, "RECLAIM_CONFIRMED"
+            return False, "CLOSE_NOT_BELOW_LEVEL"
+        if bar.close > level_price:
+            return True, "RECLAIM_CONFIRMED"
+        return False, "CLOSE_NOT_ABOVE_LEVEL"
+
+    def _plan_execution_and_gates(
+        self,
+        sym: str,
+        direction: str,
+        lvl: EquityLevel,
+        sweep_extreme: float,
+        reclaim_bar: Candle3m,
+        now_dt: datetime.datetime,
+    ) -> Tuple[bool, Optional[dict], str]:
+        """Runs PRE_TRADE_GATE: RS gate, smart MARKET vs LIMIT pricing, 1.5R target room, cost-adjusted sizing."""
+        prev_phase = self.phase
+        self.phase = EnginePhase.PRE_TRADE_GATE
+
+        # Window gate
+        if not self.simulation_clock:
+            if not (self.window_start <= now_dt.time() < self.window_end):
+                self.phase = prev_phase
+                return False, None, "OUTSIDE_ENTRY_WINDOW"
+
+        # Daily caps
+        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = EngineSubstate.DAILY_HALT
+            return False, None, "DAILY_LIMIT_OR_LOSS_CAP"
+
+        # Feed health & depth/spread check
+        if not self.feed_health.is_live(sym):
+            return False, None, "FEED_NOT_LIVE"
+        q = self.last_quotes.get(sym)
+        if not isinstance(q, dict) or not q.get("valid_depth", False):
+            if hasattr(self.broker, "fetch_on_demand_depth") and not (
+                getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()
+            ):
+                dq = self.broker.fetch_on_demand_depth(sym, self.exchange)
+                if isinstance(dq, dict) and dq.get("valid_depth", False):
+                    q = dq
+                    self.last_quotes[sym] = dq
+        if not isinstance(q, dict) or not q.get("valid_depth", False):
+            return False, None, "INVALID_OR_MISSING_DEPTH"
+
+        ltp = float(q.get("ltp", 0.0) or 0.0)
+        spread_pct = (float(q.get("spread", 999.0)) / ltp) * 100.0 if ltp > 0.0 else 999.0
+        if ltp <= 0.0 or spread_pct > self.max_spread_pct:
+            return False, None, f"SPREAD_REJECT({spread_pct:.3f}%)"
+
+        # Index RS Gate (with SHORT inversion and stale-index fallback)
+        idx_q = self.last_quotes.get(self.index_symbol)
+        idx_live = self.feed_health.is_live(self.index_symbol)
+        rs_ok, rs_reason, _ = check_index_rs_gate(
+            direction=direction,
+            stock_quote=q,
+            index_quote=idx_q,
+            min_rs_pct=self.min_rs_pct,
+            index_live=idx_live,
+        )
+        if not rs_ok:
+            return False, None, rs_reason
+
+        is_long = direction == "LONG"
+        initial_sl = round_to_tick(sweep_extreme - 0.05) if is_long else round_to_tick(sweep_extreme + 0.05)
+
+        # Decide MARKET vs tick-clamped body midpoint (Open + Close)/2 LIMIT
+        raw_mid = (reclaim_bar.open + reclaim_bar.close) / 2.0
+        mid_px = round_to_tick(raw_mid)
+        body_pct = (abs(reclaim_bar.close - reclaim_bar.open) / reclaim_bar.close) * 100.0 if reclaim_bar.close > 0 else 0.0
+        ext_pct = (abs(reclaim_bar.close - lvl.price) / lvl.price) * 100.0 if lvl.price > 0 else 0.0
+
+        active_levels = self.level_engines[sym].get_active_clustered_levels()
+        target_at_mkt = compute_structural_target(direction, ltp, active_levels)
+        risk_at_mkt = (ltp - initial_sl) if is_long else (initial_sl - ltp)
+        room_r_mkt = (abs(target_at_mkt - ltp) / risk_at_mkt) if (target_at_mkt and risk_at_mkt > 0) else 0.0
+
+        use_limit = False
+        limit_px = mid_px
+        if is_long and mid_px < ltp and (body_pct > 0.15 or ext_pct > 0.20 or room_r_mkt < self.min_rr):
+            use_limit = True
+            limit_px = min(mid_px, round_to_tick(ltp - 0.05))
+        elif (not is_long) and mid_px > ltp and (body_pct > 0.15 or ext_pct > 0.20 or room_r_mkt < self.min_rr):
+            use_limit = True
+            limit_px = max(mid_px, round_to_tick(ltp + 0.05))
+
+        planned_entry = limit_px if use_limit else ltp
+        target_px = compute_structural_target(direction, planned_entry, active_levels)
+        if target_px is None:
+            return False, None, "NO_STRUCTURAL_TARGET"
+
+        risk_per_share = (planned_entry - initial_sl) if is_long else (initial_sl - planned_entry)
+        if risk_per_share <= 0.0:
+            return False, None, "INVALID_SL_BEYOND_ENTRY"
+
+        target_room = abs(target_px - planned_entry)
+        room_r = target_room / risk_per_share
+        if room_r < self.min_rr:
+            return False, None, f"INSUFFICIENT_TARGET_ROOM({room_r:.2f}R<{self.min_rr:.2f}R)"
+
+        sizing = compute_cost_adjusted_sizing(
+            planned_entry=planned_entry,
+            initial_sl=initial_sl,
+            direction=direction,
+            daily_pnl=self.daily_pnl,
+            max_risk_per_trade=self.max_risk_per_trade,
+            max_notional=self.max_notional,
+            max_daily_loss=self.max_daily_loss,
+            cost_buffer_pct=self.cost_buffer_pct,
+        )
+        if not sizing["ok"]:
+            return False, None, sizing["reason"]
+
+        plan = {
+            "symbol": sym,
+            "direction": direction,
+            "order_type": "LIMIT" if use_limit else "MARKET",
+            "planned_entry": planned_entry,
+            "limit_price": limit_px if use_limit else None,
+            "initial_sl": initial_sl,
+            "target_price": target_px,
+            "qty": sizing["qty"],
+            "risk_per_share": sizing["risk_per_share"],
+            "level_id": lvl.level_id,
+            "level_tier": lvl.tier,
+            "rs_note": rs_reason,
+            "room_r": round(room_r, 2),
+        }
+        return True, plan, "APPROVED"
+
+    def _activate_position_from_fill(
+        self,
+        *,
+        symbol: str,
+        direction: str,
+        qty: int,
+        entry_price: float,
+        initial_sl: float,
+        target_price: Optional[float],
+        level_id: str,
+        level_tier: int,
+        orderid: str,
+        ts: datetime.datetime,
+    ) -> None:
+        is_long = direction == "LONG"
+        risk_sh = max(0.05, (entry_price - initial_sl) if is_long else (initial_sl - entry_price))
+        self.active_position = {
+            "symbol": symbol,
+            "direction": direction,
+            "qty": int(qty),
+            "entry_price": round(float(entry_price), 2),
+            "initial_sl": round(float(initial_sl), 2),
+            "stop_loss": round(float(initial_sl), 2),
+            "risk_per_share": round(risk_sh, 4),
+            "target_price": round(float(target_price), 2) if target_price else None,
+            "level_id": level_id,
+            "level_tier": int(level_tier),
+            "substate": EngineSubstate.INITIAL_SL.value,
+            "mfe_r": 0.0,
+            "mae_r": 0.0,
+            "entry_ts": ts.isoformat(),
+            "orderid": orderid,
+        }
+        self.pending_limit = None
+        self.armed_setups.clear()
+        self.phase = EnginePhase.IN_POSITION
+        self.substate = EngineSubstate.INITIAL_SL
+        if symbol in self.level_engines and level_id:
+            self.level_engines[symbol].mark_level_used(level_id)
+        self._emit("ENTRY_CONFIRMED", symbol=symbol, direction=direction, ts=ts)
+        self.save_state(now_dt=ts)
+
+    def _execute_entry_plan(self, plan: dict, now_dt: datetime.datetime) -> bool:
+        sym = plan["symbol"]
+        direction = plan["direction"]
+        action = "BUY" if direction == "LONG" else "SELL"
+        qty = int(plan["qty"])
+
+        if plan["order_type"] == "LIMIT":
+            resp = self.broker.place_limit_order(
+                sym,
+                self.exchange,
+                action,
+                qty,
+                plan["limit_price"],
+                strategy=STRATEGY_NAME,
+            )
+            if not resp or resp.get("status") != "success":
+                self.phase = EnginePhase.HUNTING_SETUP
+                self.substate = None
+                self._emit("ENTRY_ORDER_REJECTED", symbol=sym, direction=direction, reject_reason="LIMIT_ORDER_REJECTED", ts=now_dt)
+                return False
+
+            filled_qty = int(resp.get("filled_quantity", 0) or 0)
+            if resp.get("order_status") == "complete" or filled_qty >= qty:
+                fill_px = float(resp.get("fill_price") or plan["limit_price"])
+                self._activate_position_from_fill(
+                    symbol=sym,
+                    direction=direction,
+                    qty=filled_qty or qty,
+                    entry_price=fill_px,
+                    initial_sl=plan["initial_sl"],
+                    target_price=plan["target_price"],
+                    level_id=plan["level_id"],
+                    level_tier=plan["level_tier"],
+                    orderid=str(resp.get("orderid", "")),
+                    ts=now_dt,
+                )
+                return True
+
+            self.pending_limit = {
+                "orderid": str(resp.get("orderid", "")),
+                "symbol": sym,
+                "direction": direction,
+                "qty": qty,
+                "limit_price": float(plan["limit_price"]),
+                "initial_sl": float(plan["initial_sl"]),
+                "target_price": plan["target_price"],
+                "level_id": plan["level_id"],
+                "level_tier": int(plan["level_tier"]),
+                "bars_elapsed": 0,
+                "ttl_bars": self.limit_ttl_bars,
+                "created_ts": now_dt.isoformat(),
+            }
+            self.phase = EnginePhase.SETUP_ARMED
+            self.substate = EngineSubstate.PENDING_LIMIT
+            self._emit("PENDING_LIMIT_PLACED", symbol=sym, direction=direction, ts=now_dt)
+            self.save_state(now_dt=now_dt)
+            return True
+
+        resp = self.broker.place_market_order(
+            sym,
+            self.exchange,
+            action,
+            qty,
+            strategy=STRATEGY_NAME,
+            ltp=plan["planned_entry"],
+        )
+        if not resp or resp.get("status") != "success":
+            self.phase = EnginePhase.HUNTING_SETUP
+            self.substate = None
+            self._emit("ENTRY_ORDER_REJECTED", symbol=sym, direction=direction, reject_reason="MARKET_ORDER_REJECTED", ts=now_dt)
+            return False
+
+        fill_px = float(resp.get("fill_price") or plan["planned_entry"])
+        self._activate_position_from_fill(
+            symbol=sym,
+            direction=direction,
+            qty=qty,
+            entry_price=fill_px,
+            initial_sl=plan["initial_sl"],
+            target_price=plan["target_price"],
+            level_id=plan["level_id"],
+            level_tier=plan["level_tier"],
+            orderid=str(resp.get("orderid", "")),
+            ts=now_dt,
+        )
+        return True
+
+    def _close_active_position(self, reason: str, exit_ltp: float, now_dt: datetime.datetime) -> bool:
+        pos = self.active_position
+        if not pos:
+            return False
+        sym = pos["symbol"]
+        direction = pos["direction"]
+        qty = int(pos["qty"])
+        entry_px = float(pos["entry_price"])
+        exit_action = "SELL" if direction == "LONG" else "BUY"
+
+        exit_resp = self.broker.place_market_order(
+            sym, self.exchange, exit_action, qty, strategy=STRATEGY_NAME, ltp=exit_ltp
+        )
+        ok_verified, verify_msg = _verify_protective_exit(
+            self.broker, sym, self.exchange, exit_resp, strategy=STRATEGY_NAME
+        )
+        if not ok_verified:
+            self._emit(
+                "EXIT_VERIFICATION_PENDING",
+                symbol=sym,
+                direction=direction,
+                reject_reason=verify_msg,
+                mfe_r=pos["mfe_r"],
+                mae_r=pos["mae_r"],
+                ts=now_dt,
+            )
+            return False
+
+        fill_px = float((exit_resp or {}).get("fill_price") or exit_ltp or entry_px)
+        gross = ((fill_px - entry_px) * qty) if direction == "LONG" else ((entry_px - fill_px) * qty)
+        est_cost = round((entry_px + fill_px) * qty * (self.cost_buffer_pct / 200.0), 2)
+        net = round(gross - est_cost, 2)
+        self.daily_pnl = round(self.daily_pnl + net, 2)
+        self.trades_today += 1
+
+        ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        log_trade([
+            ts_str, sym, direction, qty, entry_px, fill_px, pos["stop_loss"],
+            pos["substate"], reason, round(gross, 2), net, self.daily_pnl,
+        ])
+
+        mfe_r = pos["mfe_r"]
+        mae_r = pos["mae_r"]
+        self.active_position = None
+
+        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = EngineSubstate.DAILY_HALT
+        elif not self.simulation_clock and now_dt.time() >= self.window_end:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = None
+        else:
+            self.phase = EnginePhase.HUNTING_SETUP
+            self.substate = None
+
+        self._emit(
+            "POSITION_CLOSED",
+            symbol=sym,
+            direction=direction,
+            mfe_r=mfe_r,
+            mae_r=mae_r,
+            pnl_net=net,
+            ts=now_dt,
+            extra={"exit_reason": reason, "exit_price": fill_px, "verify": verify_msg},
+        )
+        self.save_state(now_dt=now_dt)
+        return True
+
+    def check_pending_limit_order(self, now_dt: datetime.datetime, bar_closed: bool = False) -> None:
+        """Monitors resting LIMIT order, enforces 2-bar TTL / 13:15 cancel, and handles partial fills."""
+        pl = self.pending_limit
+        if not pl:
+            return
+        oid = pl["orderid"]
+        sym = pl["symbol"]
+
+        if bar_closed:
+            pl["bars_elapsed"] = int(pl.get("bars_elapsed", 0)) + 1
+
+        orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+        matched = None
+        if isinstance(orders, list):
+            for o in orders:
+                if str(o.get("orderid", "")) == oid:
+                    matched = o
+                    break
+
+        if matched:
+            st = matched.get("order_status", "")
+            filled_qty = int(matched.get("filled_quantity", 0) or 0)
+            avg_px = float(matched.get("average_price") or pl["limit_price"])
+            if st in ("complete", "completed", "filled", "executed", "traded") or filled_qty >= int(pl["qty"]):
+                self._activate_position_from_fill(
+                    symbol=sym,
+                    direction=pl["direction"],
+                    qty=filled_qty or int(pl["qty"]),
+                    entry_price=avg_px,
+                    initial_sl=pl["initial_sl"],
+                    target_price=pl["target_price"],
+                    level_id=pl["level_id"],
+                    level_tier=pl["level_tier"],
+                    orderid=oid,
+                    ts=now_dt,
+                )
+                return
+            if st in ("cancelled", "canceled", "rejected", "failed"):
+                if filled_qty > 0:
+                    self._activate_position_from_fill(
+                        symbol=sym,
+                        direction=pl["direction"],
+                        qty=filled_qty,
+                        entry_price=avg_px,
+                        initial_sl=pl["initial_sl"],
+                        target_price=pl["target_price"],
+                        level_id=pl["level_id"],
+                        level_tier=pl["level_tier"],
+                        orderid=oid,
+                        ts=now_dt,
+                    )
+                else:
+                    self.pending_limit = None
+                    self.phase = EnginePhase.HUNTING_SETUP
+                    self.substate = None
+                    self._emit("LIMIT_ORDER_CANCELLED_OR_REJECTED", symbol=sym, direction=pl["direction"], ts=now_dt)
+                    self.save_state(now_dt=now_dt)
+                return
+
+        ttl_expired = int(pl.get("bars_elapsed", 0)) >= int(pl.get("ttl_bars", self.limit_ttl_bars))
+        cutoff_expired = (not self.simulation_clock) and (now_dt.time() >= self.window_end)
+        if ttl_expired or cutoff_expired:
+            cancel_resp = self.broker.cancel_order(oid, strategy=STRATEGY_NAME) if hasattr(self.broker, "cancel_order") else {}
+            # Re-query orderbook for authoritative partial fill count after cancel
+            final_filled = int((cancel_resp or {}).get("filled_quantity", 0) or 0)
+            final_avg = float((cancel_resp or {}).get("average_price") or pl["limit_price"])
+            post_orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+            if isinstance(post_orders, list):
+                for o in post_orders:
+                    if str(o.get("orderid", "")) == oid:
+                        final_filled = max(final_filled, int(o.get("filled_quantity", 0) or 0))
+                        if float(o.get("average_price") or 0.0) > 0.0:
+                            final_avg = float(o["average_price"])
+                        break
+
+            if final_filled > 0:
+                self._activate_position_from_fill(
+                    symbol=sym,
+                    direction=pl["direction"],
+                    qty=final_filled,
+                    entry_price=final_avg,
+                    initial_sl=pl["initial_sl"],
+                    target_price=pl["target_price"],
+                    level_id=pl["level_id"],
+                    level_tier=pl["level_tier"],
+                    orderid=oid,
+                    ts=now_dt,
+                )
+            else:
+                self.pending_limit = None
+                self.phase = EnginePhase.SESSION_HANDOVER if cutoff_expired else EnginePhase.HUNTING_SETUP
+                self.substate = None
+                self._emit(
+                    "LIMIT_TTL_EXPIRED" if ttl_expired else "LIMIT_WINDOW_END_CANCELLED",
+                    symbol=sym,
+                    direction=pl["direction"],
+                    ts=now_dt,
+                )
+                self.save_state(now_dt=now_dt)
+
+    def on_live_tick(self, sym: str, quote: Optional[dict], now_dt: datetime.datetime, now_mono: Optional[float] = None) -> None:
+        """Processes a passive quote tick for feed health and live SL/BE/MFE/MAE monitoring."""
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        f_state = self.feed_health.process_quote(sym, quote, now_ist=now_dt, now_mono=now_m)
+        if f_state != FEED_LIVE:
+            f_state = self.feed_health.attempt_recovery(
+                sym, self.broker, self.index_exchange if sym == self.index_symbol else self.exchange, now_ist=now_dt, now_mono=now_m
+            )
+            if f_state == FEED_LIVE:
+                rec = self.feed_health.get_record(sym)
+                quote = {"ltp": rec["last_valid_ltp"], "valid_depth": False, "spread": 999.0}
+
+        if f_state == FEED_LIVE and isinstance(quote, dict) and float(quote.get("ltp", 0.0) or 0.0) > 0.0:
+            self.last_quotes[sym] = quote
+
+        if self.active_position and sym == self.active_position["symbol"]:
+            if f_state == FEED_DEAD:
+                self._close_active_position("FAILSAFE_DEAD_FEED", float(self.active_position["entry_price"]), now_dt)
+                return
+            if self.feed_health.is_live(sym) and isinstance(quote, dict):
+                self._manage_position_tick(float(quote["ltp"]), now_dt)
+
+    def _manage_position_tick(self, ltp: float, now_dt: datetime.datetime) -> None:
+        pos = self.active_position
+        if not pos:
+            return
+        is_long = pos["direction"] == "LONG"
+        entry_px = float(pos["entry_price"])
+        risk_sh = float(pos["risk_per_share"])
+        curr_r = ((ltp - entry_px) / risk_sh) if is_long else ((entry_px - ltp) / risk_sh)
+
+        pos["mfe_r"] = round(max(float(pos["mfe_r"]), curr_r), 3)
+        pos["mae_r"] = round(max(float(pos["mae_r"]), -curr_r), 3)
+
+        # 1. Stop loss check
+        if (is_long and ltp <= pos["stop_loss"]) or ((not is_long) and ltp >= pos["stop_loss"]):
+            reason_map = {
+                EngineSubstate.PROFIT_TRAIL.value: "PROFIT_TRAIL_STOP",
+                EngineSubstate.BREAKEVEN.value: "BREAKEVEN_STOP",
+            }
+            reason = reason_map.get(pos["substate"], "INITIAL_STOP_LOSS")
+            self._close_active_position(reason, ltp, now_dt)
+            return
+
+        # 2. +1.0R Cost-Adjusted Breakeven (Entry ± 0.12%)
+        cost_rate = self.cost_buffer_pct / 100.0
+        if curr_r >= 1.0 and pos["substate"] == EngineSubstate.INITIAL_SL.value:
+            be_sl = round_to_tick(entry_px * (1.0 + cost_rate)) if is_long else round_to_tick(entry_px * (1.0 - cost_rate))
+            pos["stop_loss"] = max(pos["stop_loss"], be_sl) if is_long else min(pos["stop_loss"], be_sl)
+            pos["substate"] = EngineSubstate.BREAKEVEN.value
+            self.substate = EngineSubstate.BREAKEVEN
+            self._emit("BREAKEVEN_ARMED", symbol=pos["symbol"], direction=pos["direction"], mfe_r=pos["mfe_r"], mae_r=pos["mae_r"], ts=now_dt)
+            self.save_state(now_dt=now_dt)
+
+        # 3. +1.5R Profit Trail arming
+        if curr_r >= 1.5 and pos["substate"] in (EngineSubstate.INITIAL_SL.value, EngineSubstate.BREAKEVEN.value):
+            pos["substate"] = EngineSubstate.PROFIT_TRAIL.value
+            self.substate = EngineSubstate.PROFIT_TRAIL
+            self._emit("PROFIT_TRAIL_ARMED", symbol=pos["symbol"], direction=pos["direction"], mfe_r=pos["mfe_r"], mae_r=pos["mae_r"], ts=now_dt)
+            self.save_state(now_dt=now_dt)
+
+    def on_3m_bar_close(self, sym: str, bar: Candle3m, now_dt: Optional[datetime.datetime] = None) -> None:
+        """Finalizes a 3m bar for a watchlist symbol: updates levels, trailing, pending limits, and sweeps."""
+        ref = now_dt or bar.timestamp
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=IST)
+        else:
+            ref = ref.astimezone(IST)
+
+        le = self.level_engines[sym]
+        prior_candles = list(self.candles_by_sym[sym])
+        bar_res = le.on_3m_candle(bar, allow_auto_lock=not self.simulation_clock, publish_regime=True)
+        if not bar_res.get("added"):
+            return
+
+        self.candles_by_sym[sym].append({
+            "timestamp": bar.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": bar.volume,
+        })
+
+        for ev in bar_res.get("mss_events", []):
+            self._emit("MSS_INVALIDATED", symbol=sym, direction=ev["blocked_direction"], reject_reason=ev["reason"], ts=ref)
+            # Cancel armed setups invalidated by MSS
+            armed = self.armed_setups.get(sym)
+            if armed and armed["direction"] == ev["blocked_direction"]:
+                self.armed_setups.pop(sym, None)
+                if self.active_position is None and self.pending_limit is None:
+                    self.phase = EnginePhase.HUNTING_SETUP
+                    self.substate = None
+
+        # Pending LIMIT 2-bar TTL check
+        if self.pending_limit and self.pending_limit["symbol"] == sym:
+            self.check_pending_limit_order(ref, bar_closed=True)
+
+        # In-position bar close trailing & climactic exhaustion exit
+        if self.active_position and self.active_position["symbol"] == sym:
+            self._manage_position_bar_close(sym, bar, prior_candles, ref)
+            return
+
+        # Do not hunt/enter if already in position, pending limit, or outside entry window
+        if self.active_position is not None or self.pending_limit is not None:
+            return
+        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
+            return
+        if not self.simulation_clock:
+            if ref.time() < self.window_start:
+                self.phase = EnginePhase.STRUCTURE_OBSERVE
+                return
+            if ref.time() >= self.window_end:
+                return
+            if not le.or_locked:
+                le.lock_opening_range(reason="10:15:00_IST_BOUNDARY")
+
+        if self.phase == EnginePhase.STRUCTURE_OBSERVE:
+            self.phase = EnginePhase.HUNTING_SETUP
+
+        # 1. Check armed setup waiting for Bars 1..4 reclaim
+        armed = self.armed_setups.get(sym)
+        if armed:
+            armed["bars_elapsed"] += 1
+            lvl = armed["level"]
+            direction = armed["direction"]
+            if direction == "SHORT":
+                armed["sweep_extreme"] = max(armed["sweep_extreme"], bar.high)
+                ext_pct = ((armed["sweep_extreme"] - lvl.price) / lvl.price) * 100.0
+            else:
+                armed["sweep_extreme"] = min(armed["sweep_extreme"], bar.low)
+                ext_pct = ((lvl.price - armed["sweep_extreme"]) / lvl.price) * 100.0
+
+            if ext_pct > self.sweep_max_pct:
+                le.mark_level_used(lvl.level_id)
+                self.armed_setups.pop(sym, None)
+                self.phase = EnginePhase.HUNTING_SETUP
+                self.substate = None
+                self._emit("SWEEP_OVEREXTENDED_ABORT", symbol=sym, direction=direction, reject_reason=f"ext={ext_pct:.2f}%", ts=ref)
+                return
+
+            reclaimed, rec_reason = self._check_reclaim_candle(direction, bar, lvl.price, prior_candles)
+            if reclaimed:
+                self.armed_setups.pop(sym, None)
+                ok, plan, gate_reason = self._plan_execution_and_gates(sym, direction, lvl, armed["sweep_extreme"], bar, ref)
+                if ok and plan:
+                    self._execute_entry_plan(plan, ref)
+                else:
+                    le.mark_level_used(lvl.level_id)
+                    self.phase = EnginePhase.HUNTING_SETUP
+                    self.substate = None
+                    self._emit("PRE_TRADE_GATE_REJECTED", symbol=sym, direction=direction, reject_reason=gate_reason, ts=ref)
+                return
+
+            if armed["bars_elapsed"] >= 4:
+                le.mark_level_used(lvl.level_id)
+                self.armed_setups.pop(sym, None)
+                self.phase = EnginePhase.HUNTING_SETUP
+                self.substate = None
+                self._emit("RECLAIM_WINDOW_EXPIRED", symbol=sym, direction=direction, reject_reason=rec_reason, ts=ref)
+            return
+
+        # 2. Scan active clustered levels for a new Bar-0 sweep
+        clustered = le.get_active_clustered_levels()
+        for lvl in clustered:
+            if lvl.used or le.is_side_invalidated(lvl.is_high):
+                continue
+
+            if lvl.is_high:
+                overshoot_pct = ((bar.high - lvl.price) / lvl.price) * 100.0
+                direction = "SHORT"
+                sweep_extreme = bar.high
+            else:
+                overshoot_pct = ((lvl.price - bar.low) / lvl.price) * 100.0
+                direction = "LONG"
+                sweep_extreme = bar.low
+
+            if overshoot_pct > self.sweep_max_pct:
+                le.mark_level_used(lvl.level_id)
+                continue
+            if overshoot_pct < self.sweep_min_pct:
+                continue
+
+            # Bar 0 sweep detected! Check same-bar reclaim first
+            reclaimed, _ = self._check_reclaim_candle(direction, bar, lvl.price, prior_candles)
+            if reclaimed:
+                ok, plan, gate_reason = self._plan_execution_and_gates(sym, direction, lvl, sweep_extreme, bar, ref)
+                if ok and plan:
+                    self._execute_entry_plan(plan, ref)
+                else:
+                    le.mark_level_used(lvl.level_id)
+                    self.phase = EnginePhase.HUNTING_SETUP
+                    self.substate = None
+                    self._emit("PRE_TRADE_GATE_REJECTED", symbol=sym, direction=direction, reject_reason=gate_reason, ts=ref)
+                return
+
+            # Arm for up to 4 subsequent finalized 3m bars
+            self.armed_setups[sym] = {
+                "level": lvl,
+                "direction": direction,
+                "sweep_extreme": sweep_extreme,
+                "bars_elapsed": 0,
+                "armed_ts": ref.isoformat(),
+            }
+            self.phase = EnginePhase.SETUP_ARMED
+            self.substate = EngineSubstate.AWAITING_RECLAIM
+            self._emit("SWEEP_ARMED", symbol=sym, direction=direction, ts=ref, extra={"level_id": lvl.level_id, "level_price": lvl.price})
+            return
+
+    def _manage_position_bar_close(self, sym: str, bar: Candle3m, prior_candles: list, now_dt: datetime.datetime) -> None:
+        pos = self.active_position
+        if not pos:
+            return
+        is_long = pos["direction"] == "LONG"
+        entry_px = float(pos["entry_price"])
+        risk_sh = float(pos["risk_per_share"])
+        curr_r = ((bar.close - entry_px) / risk_sh) if is_long else ((entry_px - bar.close) / risk_sh)
+
+        # +1.5R Climactic Exhaustion Exit: >=2.5x Vol SMA20 into a Tier-1 opposing level
+        if curr_r >= 1.5 and check_volume_surge(prior_candles, bar.volume, multiplier=self.climactic_vol_mult, period=VOLUME_SMA_PERIOD):
+            le = self.level_engines[sym]
+            tier1_opposing = [
+                lvl for lvl in le.levels.values()
+                if lvl.tier == 1 and not lvl.superseded_by and (lvl.is_high is is_long)
+            ]
+            hit_tier1 = False
+            for lvl in tier1_opposing:
+                if is_long and bar.high >= lvl.price * (1.0 - 0.0005):
+                    hit_tier1 = True
+                    break
+                if (not is_long) and bar.low <= lvl.price * (1.0 + 0.0005):
+                    hit_tier1 = True
+                    break
+            if hit_tier1:
+                self._close_active_position("CLIMACTIC_EXHAUSTION_EXIT", bar.close, now_dt)
+                return
+
+        # Tighter-of (9 EMA vs prior 3m swing) trailing once +1.5R PROFIT_TRAIL is active
+        if pos["substate"] == EngineSubstate.PROFIT_TRAIL.value or curr_r >= 1.5:
+            if pos["substate"] != EngineSubstate.PROFIT_TRAIL.value:
+                pos["substate"] = EngineSubstate.PROFIT_TRAIL.value
+                self.substate = EngineSubstate.PROFIT_TRAIL
+            candles = self.candles_by_sym[sym]
+            closes = [c["close"] for c in candles]
+            ema9 = compute_ema(closes, period=9)
+            if is_long:
+                swing_low = min(c["low"] for c in candles[-2:]) if len(candles) >= 2 else bar.low
+                tighter = round_to_tick(max(ema9, swing_low))
+                if bar.close < ema9 or bar.close < swing_low:
+                    self._close_active_position("PROFIT_TRAIL_9EMA_OR_SWING_BREAK", bar.close, now_dt)
+                    return
+                pos["stop_loss"] = max(pos["stop_loss"], tighter)
+            else:
+                swing_high = max(c["high"] for c in candles[-2:]) if len(candles) >= 2 else bar.high
+                tighter = round_to_tick(min(ema9, swing_high))
+                if bar.close > ema9 or bar.close > swing_high:
+                    self._close_active_position("PROFIT_TRAIL_9EMA_OR_SWING_BREAK", bar.close, now_dt)
+                    return
+                pos["stop_loss"] = min(pos["stop_loss"], tighter)
+            self.save_state(now_dt=now_dt)
+
+    def check_session_handover(self, now_dt: datetime.datetime) -> bool:
+        """Enforces 13:15 pending-limit cancel + 13:30 hard flatten. Returns True when engine should stop."""
+        if self.simulation_clock:
+            return False
+        now_t = now_dt.time()
+
+        if now_t >= self.window_end and self.pending_limit is not None:
+            self.check_pending_limit_order(now_dt, bar_closed=False)
+
+        if now_t >= self.hard_exit_time:
+            if self.active_position is not None:
+                sym = self.active_position["symbol"]
+                last_q = self.last_quotes.get(sym)
+                exit_ltp = float((last_q or {}).get("ltp") or self.active_position["entry_price"])
+                closed = self._close_active_position("HARD_FLATTEN_1330", exit_ltp, now_dt)
+                if not closed:
+                    return False
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self._emit("SESSION_HANDOVER_1330", ts=now_dt)
+            self.save_state(now_dt=now_dt)
+            return True
+
+        if now_t >= self.window_end and self.active_position is None and self.pending_limit is None:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self._emit("SESSION_HANDOVER_1315_NO_POSITION", ts=now_dt)
+            self.save_state(now_dt=now_dt)
+            return True
+
+        return False
+
+
+def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False, max_sim_loops: int = 80):
+    """Main entry runner for Equity Liquidity Sweep V2.1 (Paper / Analyze / Simulation only)."""
+    broker = BrokerAdapter()
+    try:
+        if custom_symbols:
+            watch_symbols = [str(s).strip().upper() for s in custom_symbols if str(s).strip()][:4]
+            pd_map = {}
+        else:
+            details = select_trending_sensex_stocks(broker, return_details=True)
+            watch_symbols = details.get("watchlist", [])
+            pd_map = details.get("pdh_pdl", {})
+            if not watch_symbols:
+                print("[ENGINE] Screener returned no valid watchlist stocks. Standing down.")
+                return
+
+        engine = EquitySweepEngine(
+            broker=broker,
+            watchlist=watch_symbols,
+            exchange=getattr(config, "EQUITY_EXCHANGE", "NSE"),
+            index_symbol=getattr(config, "EQUITY_INDEX_SYMBOL", "SENSEX"),
+            index_exchange=getattr(config, "EQUITY_INDEX_EXCHANGE", "BSE_INDEX"),
+        )
+        print("\n" + "=" * 80)
+        print(f"   V2.1 EQUITY LIQUIDITY SWEEP ENGINE [{engine.mode_tag} | {config.MODE}]")
+        print(f"   Watchlist ({len(engine.watchlist)}): {engine.watchlist}")
+        print(
+            f"   Windows: OR [{engine.or_start.strftime('%H:%M')}-{engine.window_start.strftime('%H:%M')}]"
+            f" | Entry [{engine.window_start.strftime('%H:%M')}-{engine.window_end.strftime('%H:%M')}]"
+            f" | Flatten {engine.hard_exit_time.strftime('%H:%M')} IST"
+        )
+        print(f"   Risk: ₹{engine.max_risk_per_trade:.0f}/trade | Notional: ₹{engine.max_notional:.0f} | Daily Cap: ₹{engine.max_daily_loss:.0f}")
+        print("=" * 80 + "\n")
+
+        if not engine.initialize_session(pdh_pdl_override=pd_map):
+            print("[ENGINE] Session halted during PRE_MARKET_INIT (daily cap or mode guard).")
+            return
+
+        startup_ist = _now_ist()
+        last_bucket = current_candle_bucket(startup_ist)
+        bucket_start_ist = _floor_3m_ist(startup_ist)
+        discard_first_partial_bucket = config.MODE.upper() != "SIMULATION"
+        ticks_by_sym: Dict[str, List[float]] = {s: [] for s in engine.watchlist}
+        candle_start_vol: Dict[str, float] = {s: 0.0 for s in engine.watchlist}
+        sim_ticks_in_bucket = 0
+        loops = 0
+
+        while True:
+            now = _now_ist()
+            now_m = time.monotonic()
+
+            if engine.check_session_handover(now):
+                break
+            if engine.phase == EnginePhase.SESSION_HANDOVER and engine.substate == EngineSubstate.DAILY_HALT:
                 break
 
-      time.sleep(0.05 if config.MODE == "SIMULATION" else 1.5)
+            # Passive quote streaming (allow_rest=False)
+            if engine.index_symbol:
+                idx_q = broker.get_quote(engine.index_symbol, engine.index_exchange, allow_rest=False)
+                engine.on_live_tick(engine.index_symbol, idx_q, now, now_mono=now_m)
 
-  except KeyboardInterrupt:
-    print("\n[USER INTERRUPT] Stopping Equity Engine safely...")
-    if in_trade and not headless:
-      print(f"[CRITICAL WARNING] Active position open in {active_sym} ({active_direction} {qty} shares).")
-      ans = input("Square-off active position now at Market? [y/N]: ").strip().lower()
-      if ans == "y":
-        exit_action = "SELL" if active_direction == "LONG" else "BUY"
-        broker.place_market_order(active_sym, exchange, exit_action, qty, strategy="V1_Equity_Intraday_Engine")
-        print("[EMERGENCY EXIT] Sent square-off order to broker.")
-  finally:
-    broker.shutdown()
-    print(f"\n[ENGINE TERMINATED] Daily realized P&L: ₹{daily_pnl:.2f} ({trades_today}/{max_trades} trades executed).")
+            poll_syms = [engine.active_position["symbol"]] if engine.active_position else engine.watchlist
+            for sym in poll_syms:
+                q = broker.get_quote(sym, engine.exchange, allow_rest=False)
+                engine.on_live_tick(sym, q, now, now_mono=now_m)
+                lq = engine.last_quotes.get(sym)
+                if engine.feed_health.is_live(sym) and isinstance(lq, dict):
+                    ltp = float(lq["ltp"])
+                    ticks_by_sym[sym].append(ltp)
+                    if candle_start_vol[sym] == 0.0:
+                        candle_start_vol[sym] = float(lq.get("volume", 0.0) or 0.0)
+
+            if engine.pending_limit is not None:
+                engine.check_pending_limit_order(now, bar_closed=False)
+
+            curr_bucket = current_candle_bucket(now)
+            candle_closed = False
+            closed_candle_ist = None
+
+            if config.MODE.upper() == "SIMULATION":
+                sim_ticks_in_bucket += 1
+                if sim_ticks_in_bucket >= 4:
+                    candle_closed = True
+                    sim_ticks_in_bucket = 0
+                    closed_candle_ist = _floor_3m_ist(now) + datetime.timedelta(minutes=3 * (loops // 4))
+            elif curr_bucket != last_bucket:
+                last_bucket = curr_bucket
+                closed_candle_ist = bucket_start_ist
+                bucket_start_ist = _floor_3m_ist(now)
+                if discard_first_partial_bucket:
+                    discard_first_partial_bucket = False
+                    for s in engine.watchlist:
+                        ticks_by_sym[s] = []
+                else:
+                    candle_closed = True
+
+            if candle_closed:
+                for sym in poll_syms:
+                    tks = ticks_by_sym[sym]
+                    if not tks:
+                        continue
+                    ticks_by_sym[sym] = []
+                    lq = engine.last_quotes.get(sym) or {}
+                    cur_vol = float(lq.get("volume", 0.0) or 0.0)
+                    c_vol = max(100.0, cur_vol - candle_start_vol[sym]) if cur_vol > candle_start_vol[sym] else 35000.0
+                    candle_start_vol[sym] = cur_vol
+                    bar = Candle3m(
+                        timestamp=closed_candle_ist or _floor_3m_ist(now),
+                        open=tks[0],
+                        high=max(tks),
+                        low=min(tks),
+                        close=tks[-1],
+                        volume=c_vol,
+                    )
+                    engine.on_3m_bar_close(sym, bar, now_dt=now)
+
+            loops += 1
+            if config.MODE.upper() == "SIMULATION" and loops >= max_sim_loops:
+                print(f"\n[SIMULATION COMPLETE] Ran {loops} simulation ticks cleanly.")
+                break
+
+            time.sleep(0.02 if config.MODE.upper() == "SIMULATION" else 1.5)
+    except KeyboardInterrupt:
+        print("\n[USER INTERRUPT] Stopping Equity Sweep V2.1 Engine safely...")
+    finally:
+        broker.shutdown()
 
 
 if __name__ == "__main__":
-  is_headless = (
-      "--headless" in sys.argv
-      or "--auto" in sys.argv
-      or "--sim" in sys.argv
-      or os.getenv("HEADLESS") == "1"
-      or getattr(config, "AUTO_START", False)
-  )
-  if is_headless and getattr(config, "DAILY_EQUITY_LOADED", False) and getattr(config, "EQUITY_WATCHLIST", None):
-    run_equity_engine(
-        custom_symbols=list(config.EQUITY_WATCHLIST),
-        custom_direction=config.EQUITY_DIRECTION,
-        headless=True,
+    is_headless = (
+        "--headless" in sys.argv
+        or "--auto" in sys.argv
+        or "--sim" in sys.argv
+        or os.getenv("HEADLESS") == "1"
+        or getattr(config, "AUTO_START", False)
     )
-  else:
-    run_equity_engine(headless=is_headless)
+    if is_headless and getattr(config, "DAILY_EQUITY_LOADED", False) and getattr(config, "EQUITY_WATCHLIST", None):
+        run_equity_engine(
+            custom_symbols=list(config.EQUITY_WATCHLIST),
+            custom_direction=config.EQUITY_DIRECTION,
+            headless=True,
+        )
+    else:
+        run_equity_engine(headless=is_headless)

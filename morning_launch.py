@@ -9,7 +9,7 @@ import time
 
 import broker_adapter
 import config
-from engines.equity_intraday.screener import select_trending_sensex_stocks
+from engines.equity_intraday.screener import seed_pdh_pdl_cache, select_trending_sensex_stocks
 from engines.options_momentum.screener import screen_strikes
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -53,9 +53,10 @@ def save_daily_targets(options_res: dict, equity_res: dict, path: str = DAILY_TA
       },
       "equity": {
           "regime": equity_res.get("regime", "SIDEWAYS"),
-          "direction": equity_res.get("direction", "NONE"),
+          "direction": equity_res.get("direction", "BOTH"),
           "avg_move_pct": float(equity_res.get("avg_move_pct", 0.0)),
           "watchlist": equity_res.get("watchlist", []),
+          "pdh_pdl": equity_res.get("pdh_pdl", {}),
       },
   }
   with open(path, "w", encoding="utf-8") as f:
@@ -153,7 +154,7 @@ def launch_tmux_engines(
       print(f"[TMUX] Started {TMUX_SESSION}:{win_idx} (equity)  -> {eq_cmd}")
       win_idx += 1
     else:
-      print(f"[TMUX] Skipped {TMUX_SESSION}:1 (equity) — Sensex-30 breadth within ±{getattr(config, 'MARKET_TREND_THRESHOLD_PCT', 0.30):.2f}%.")
+      print(f"[TMUX] Skipped {TMUX_SESSION}:1 (equity) — no valid watchlist stocks returned.")
 
     if launch_liq_vwap:
       time.sleep(2.0)
@@ -227,18 +228,16 @@ def main():
   if not options_res or not options_res.get("candidate_strikes"):
     print("[WARNING] Strike screener returned no sweet-spot strikes; falling back to config.CANDIDATE_STRIKES.")
 
+  if equity_res and equity_res.get("pdh_pdl"):
+    seed_pdh_pdl_cache(equity_res["pdh_pdl"])
+
   payload = save_daily_targets(options_res, equity_res)
 
-  threshold = getattr(config, "MARKET_TREND_THRESHOLD_PCT", 0.30)
   avg_move = abs(payload["equity"]["avg_move_pct"])
-  launch_equity = (
-      avg_move > threshold
-      and payload["equity"]["regime"] in ("BULLISH", "BEARISH")
-      and bool(payload["equity"]["watchlist"])
-  )
+  launch_equity = bool(payload["equity"]["watchlist"])
 
   if args.dry_run:
-    print(f"[DRY RUN] Would launch {TMUX_SESSION}: options=True, equity={launch_equity} (|breadth|={avg_move:.2f}%), liq_vwap={launch_liq_vwap}.")
+    print(f"[DRY RUN] Would launch {TMUX_SESSION}: options=True, equity={launch_equity} (watchlist={len(payload['equity']['watchlist'])}, |breadth|={avg_move:.2f}%), liq_vwap={launch_liq_vwap}.")
     return
 
   print("[PACING] Waiting 5.0s after screeners before launching tmux engines...")
