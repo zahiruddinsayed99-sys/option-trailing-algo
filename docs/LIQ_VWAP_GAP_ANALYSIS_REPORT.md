@@ -72,16 +72,16 @@ Across **5 live paper-mode sessions (`2026-11-30` to `2026-12-04`)** recorded in
    - `EngineConfig.supported_indices` (`models.py:51-56`), `SharedBrokerBridge` (`engine.py:65-218, 502`), and `live_runner.py:574-575` are hardwired to a single index (`SENSEX`/`BFO` or `NIFTY`/`NFO`).
    - **Missing:** Configurable stock F&O universe, F&O eligibility verification, per-stock lot-size/strike-step lookup, and multi-symbol tracking loop. Consequently, **early-session individual-stock sweeps (e.g., `INFY`) cannot run in `liq_vwap`**.
    - *Context:* Early-session **index** `PDH`/`PDL` sweeps (`09:30–11:30`) *are* already supported in `liq_vwap`; individual-stock **cash equity** (non-options) sweeps are implemented separately in `engines/equity_intraday/`.
-2. **Additional Liquidity Reference Levels & Status Lifecycle (Spec §3):**
-   - `LiquidityType` (`models.py:27-31`) only defines `PDH`, `PDL`, `FRESH_SWING_HIGH`, `FRESH_SWING_LOW`. **Missing:** `ORH`, `ORL`, `EQH`, `EQL`, configurable equal-level tolerance, `source` metadata, and explicit status tracking (`fresh`/`swept`/`consumed`/`invalidated`).
+2. **Additional Liquidity Reference Levels & Separated Lifecycle States (Spec §3):**
+   - `LiquidityType` (`models.py:27-31`) only defines `PDH`, `PDL`, `FRESH_SWING_HIGH`, `FRESH_SWING_LOW`. **Missing:** `ORH`, `ORL`, `EQH`, `EQL`, configurable equal-level tolerance, `source` metadata, and separated level lifecycle vs. setup rejection states (`FRESH`/`ACTIVE` -> `SWEPT` -> `RECLAIM_ARMED` -> `COOLDOWN` -> `CONSUMED` / `EXPIRED` / `INVALIDATED` with `retry_count` & `max_retries`).
 3. **Protected-Swing Structure Break / MSS Gate (Spec §4 B4 & §5 A4):**
    - No tracking of last valid protected swing high/low (`FSH`/`FSL`) or displacement break confirmation prior to entry.
 4. **Underlying VWAP & Volume Confirmation (Spec §4 B5/B6 & §5 A5/A6):**
    - No underlying VWAP retest/rejection gate (disabled on 0-volume spot indices) and **no volume confirmation** (`volume >= mult * rolling_avg`) anywhere in `liq_vwap` (`live_runner.py:707` hardcodes `volume=0.0` on live 1m bars).
 5. **Option Quality Gates (Spec §4 B7 & §5 A7):**
    - Missing: explicit bid/ask **spread %** threshold (`select_option_strike_in_capital_band` checks `valid_depth` boolean only), **EMA 9/26 alignment**, **option volume** check, **premium momentum** check, and **IV/premium suitability** check.
-6. **`₹500` Per-Trade Risk Sizing & Transaction Costs/Slippage (Spec §6):**
-   - No `₹500` planned-risk cap, no dynamic lot calculation from stop distance and capital, and no transaction-cost/slippage deduction (`config.ESTIMATED_CHARGES_PER_TRADE = 55.0` is unused in `engines/liquidity_vwap/`).
+6. **`₹500` Per-Trade Risk Sizing, Actual Cost Formula & Concurrent Exposure Controls (Spec §6):**
+   - No `₹500` planned-risk cap, no dynamic lot/risk-limit check from stop distance and actual lot size, no separation between per-trade risk, daily loss limit, lot capital, and **concurrent exposure controls**, and no contract-aware transaction-cost/slippage formula (`config.ESTIMATED_CHARGES_PER_TRADE = 55.0` is a flat index-option placeholder unused in `engines/liquidity_vwap/` and cannot be assumed universally for stock options).
 7. **Execution Hardening & Restart Open-Position Reconciliation (Spec §6 Additional Controls):**
    - Missing: **protective exit verification** (`_verify_protective_exit` in `engines/common/feed_health.py:385` is unused), **partial-fill handling**, **duplicate-order guard**, **broker position reconciliation**, and **restart recovery for an open position** (no state JSON file, no `get_positions()` / `get_orderbook()` calls).
 8. **Missing State Machine States & Audit Telemetry Fields (Spec §7 & §9):**
@@ -119,13 +119,14 @@ Across **5 live paper-mode sessions (`2026-11-30` to `2026-12-04`)** recorded in
    - `_manage_open_position` calls `fetch_live_ltp` without `for_order_entry=True`, allowing `15–30s` `stale_cache` quotes to trigger SL/BE/target. In `_exit_position`, if `fetch_live_ltp` raises `ValueError`, it falls back to `exit_ltp = pos.option_entry`, which in Analyze mode (`BrokerAdapter.place_market_order` -> marketable `LIMIT`) submits an exit limit near `option_entry` instead of current market.
 4. **MEDIUM — Orphaned `active_sweep` Across `11:30` / `14:45` Boundaries (`engine.py:586-595`):**
    - A sweep armed at `11:28` or `14:44` hits the `else: return` branch at `11:31` / `14:46` without clearing `self.active_sweep` or emitting `SWEEP_EXPIRED` (violates T17).
-5. **MEDIUM — Pre-Entry Aborts Permanently Consume `PDH`/`PDL` (`engine.py:698, 728`):**
-   - `ABORT_CAPITAL_BAND` and `ABORT_OPTION_VWAP` mark `sweep.level.used = True` even though no order was placed. Confirmed in live log `logs/liquidity_vwap_telemetry.jsonl:44-45` (`2026-12-04 10:07:05`, `SENSEX` `PDL` consumed on `ABORT_CAPITAL_BAND`).
+5. **MEDIUM — Pre-Entry Transient Aborts Conflate Setup Rejection with Permanent Level Consumption (`engine.py:698, 728`):**
+   - `ABORT_CAPITAL_BAND` and `ABORT_OPTION_VWAP` immediately set `sweep.level.used = True` even though no order was placed and the underlying liquidity structure was not invalidated. Confirmed in live log `logs/liquidity_vwap_telemetry.jsonl:44-45` (`2026-12-04 10:07:05`, `SENSEX` `PDL` permanently consumed on `ABORT_CAPITAL_BAND`). Transient option-quality/capital-band failures should be separated from level consumption via configurable cooldown, retry count, and setup expiry rather than destroying the level on first transient reject.
 6. **MEDIUM — No Protective Exit Verification, Partial-Fill Accounting, or Restart Open-Position & Trade-Count Recovery (`engine.py:442-476, 576`, `live_runner.py:585-594`):**
    - `place_exit_order` trusts `status == "success"` without calling `_verify_protective_exit` or checking `positionbook`; `place_entry_order` ignores `filled_quantity`; restarting while `IN_POSITION` creates an orphaned broker position (`engine.position = None`).
    - **Restart `trade_counter` bug (`engine.py:576`):** `on_1m_bar` checks `len(self.closed_positions) >= self.cfg.max_daily_trades`, which resets to `0` on restart even though `live_runner.py:588` restores `engine.trade_counter = rec_trades`.
-7. **MEDIUM — Missing `max_sweep` Guard During Reclaim Confirmation & No `13:30` MSS Pruning (`engine.py:589-590, 650-653`):**
-   - `LiquidityTracker.scan_for_sweep` enforces `overshoot <= max_sweep` on Bar 0, but `_evaluate_1m_confirmation` (`lines 650-653`) updates `sweep.sweep_extreme` on subsequent bars without invalidating the setup if price blows past `max_sweep`.
+7. **MEDIUM — Missing `max_sweep` Guard During Reclaim Confirmation, No `13:30` MSS Pruning & Arbitrary `T18` Conflict Tie-Break (`liquidity_tracker.py:118`, `engine.py:589-590, 650-653`):**
+   - `LiquidityTracker.scan_for_sweep` returns the **first** match in dict-insertion order (`line 118`); a high-volatility outside bar sweeping both high and low levels simultaneously arbitrarily picks whichever level was inserted first instead of rejecting (`T18`).
+   - `scan_for_sweep` enforces `overshoot <= max_sweep` on Bar 0, but `_evaluate_1m_confirmation` (`lines 650-653`) updates `sweep.sweep_extreme` on subsequent bars without invalidating the setup if price blows past `max_sweep`.
    - At the `13:30` IST afternoon handover, stale opposite-side `FSH`/`FSL` levels are not pruned when spot prints a confirmed MSS break.
 8. **MEDIUM — Missing 1m Bars Skew Fractal Window & `SWEEP_EXPIRED` Off-By-One:**
    - Feed pauses (`>60s`, e.g., `2026-12-03 14:03` -> `14:22` in `logs/liquidity_vwap_telemetry.jsonl:39-40`) leave missing minutes out of `candles_1m`, stretching the `2n+1` fractal window across gaps. Also `SWEEP_EXPIRED` logs `"bars": 8` after `7` bars because `candles_elapsed` is incremented before the `> max_bars` check (`engine.py:655-661`).
@@ -145,17 +146,18 @@ Across **5 live paper-mode sessions (`2026-11-30` to `2026-12-04`)** recorded in
 
 ---
 
-## G. Recommended Enhancements (Aligned to Master Phase 2 + BA Expansion Roadmap)
+## G. Recommended Enhancements (Aligned to Master Phase 2 + BA Refinements)
 
-- **Master Phase 2 (`feat/phase2-engine-alignment` — Critical Safety + Engine Alignment, after Phase 1 Equity V2.1 completes 3–5 sessions):**
+- **Master Phase 2 (`feat/phase2-engine-alignment` — Critical Safety + Engine Alignment, preserving `liq_vwap` index strategy rules):**
   1. **BA P0 Safety on `liq_vwap`:** Fix `15:15` square-off timestamp-rollover bug (`live_runner.py:659-665`), decouple open-position SL/target monitoring from spot/option feed `continue` skips (`live_runner.py:678-697`), clear `active_sweep` on `11:30`/`14:45` cutoffs, pass `for_order_entry=True` on SL/exit LTP fetches, harden `_exit_position` zero-quote fallback, fix `trade_counter` restart bypass (`engine.py:576`), enforce `max_sweep` during `_evaluate_1m_confirmation`, add partial-fill reconciliation (`get_orderbook`), duplicate-order guard, and restart open-position recovery (`get_positions` + state JSON).
-  2. **`liquidity_vwap` Master Alignment:** Migrate onto `engines/common/` (`EnginePhase`/`EngineSubstate`, `TelemetryWriter` with IST `+05:30`, `FeedHealthMachine` + `_verify_protective_exit`), deduct `ESTIMATED_CHARGES_PER_TRADE` (`₹55.00`) in net P&L, and prune opposite-side `FSH`/`FSL` levels on confirmed `13:30` IST MSS.
-  3. **`options_momentum` & `status.sh` Alignment:** Migrate `options_momentum` onto `TelemetryWriter` (`logs/v3_telemetry.jsonl`, IST), `FeedHealthMachine` + `_verify_protective_exit`, add `10:00`/`11:30` IST `CE <-> PE` MSS reassessment (`in_trade == False`), and update `status.sh` to parse all three JSONL logs uniformly.
-- **Shared Risk & Execution Layer (Critical Before Stock Expansion):**
-  1. Build `engines/common/risk.py` (`RiskAuthorizer` enforcing strict `₹500` max planned risk/trade for `stock_liq_vwap`, separating per-trade risk, daily loss cap, and lot capital; rejecting if 1 lot exceeds `₹500`) and `engines/common/execution.py` (`OrderExecutionManager`), plus option spread/liquidity filters.
-  2. Resolve BA/Tech Specialist decisions on existing `liq_vwap` (`₹1,200` daily/1-lot vs. `₹500`, capital band vs. ATM/ITM, `ABORT_CAPITAL_BAND` level consumption).
+  2. **`liquidity_vwap` Master Alignment:** Migrate onto `engines/common/` (`EnginePhase`/`EngineSubstate`, `TelemetryWriter` with IST `+05:30`, `FeedHealthMachine` + `_verify_protective_exit`), compute contract-aware net charges (starting from `ESTIMATED_CHARGES_PER_TRADE = 55.0` for index options only when configured, not assumed universally), and prune opposite-side `FSH`/`FSL` levels on confirmed `13:30` IST MSS. Keep `5/7`-bar reclaim, capital-band, and `₹1,200` daily / 1-lot index strategy rules unchanged unless explicitly approved.
+  3. **`options_momentum` & `status.sh` Alignment:** Migrate `options_momentum` onto `TelemetryWriter` (`logs/v3_telemetry.jsonl`, IST), `FeedHealthMachine` + `_verify_protective_exit`, keep `10:00`/`11:30` IST `CE <-> PE` reassessment **separately configurable & disabled by default** until independently approved, and update `status.sh` to parse all JSONL logs uniformly. *(See BA Approval Log in [`LIQ_VWAP_PROPOSED_IMPLEMENTATION_PLAN.md` §9](./LIQ_VWAP_PROPOSED_IMPLEMENTATION_PLAN.md#9-ba-review-cycles--formal-approval-log).)*
+- **Shared Risk, Execution & Level-Lifecycle Controls (Critical Before Stock Expansion):**
+  1. Build `engines/common/risk.py` (`RiskAuthorizer`) enforcing strict `₹500` max planned risk/trade for stock options (rejecting if 1 lot exceeds `₹500`), actual contract-specific transaction-cost & slippage calculation (brokerage + statutory STT/exchange/SEBI/stamp/GST + spread slippage — never a hardcoded `₹55` universal assumption), and explicit separation of per-trade risk, daily loss limit, lot capital, and **concurrent exposure controls**.
+  2. Build `engines/common/execution.py` (`OrderExecutionManager`) for duplicate-order prevention, partial-fill reconciliation, protective exit verification, and restart position recovery.
+  3. Separate **liquidity-level consumption** from **transient setup rejection** using configurable cooldown, setup expiry, and max retry limits (`FRESH/ACTIVE` -> `SWEPT` -> `RECLAIM_ARMED` -> `COOLDOWN` -> `CONSUMED/EXPIRED/INVALIDATED`).
 - **Master Phase 3 — New Individual-Stock Options Engine (`engines/stock_liq_vwap/`) & Forward Validation:**
-  1. Implement `INFY`-type multi-symbol stock options reversal in a **dedicated `engines/stock_liq_vwap/` package** (do **not** overload `LiquidityVWAPEngine`) with configurable F&O stock universe, `PDH`/`PDL` + `ORH`/`ORL` + swing levels, 3m context + 1m entry confirmation, real-volume underlying VWAP, volume ratio, protected-swing MSS, and option premium validation.
+  1. Build a **dedicated `engines/stock_liq_vwap/` package** (do **not** overload `LiquidityVWAPEngine`) supporting configurable F&O stock universe, bullish `PDL`/`ORL` sweep -> reclaim -> bullish MSS -> `CE` and bearish `PDH`/`ORH` sweep -> reclaim -> bearish MSS -> `PE` (plus `FSH`/`FSL`/`EQH`/`EQL`), morning & afternoon structural reversals, **3m context + 1m entry confirmation**, underlying VWAP, volume, MSS, and option quality confirmation.
   2. Run `10–15` dedicated paper-trading sessions measuring `CE` vs. `PE`, `PDH` vs. `PDL`, `ORH` vs. `ORL`, morning vs. afternoon, slippage, drawdown, and expectancy (Spec §11).
 
 ---
@@ -181,7 +183,7 @@ Across **5 live paper-mode sessions (`2026-11-30` to `2026-12-04`)** recorded in
 | `T15` | `15:15` square-off | Missing | Fix `live_runner.py:659-665` bug + add `15:15` open-position unit test. |
 | `T16` | PDH/PDL already consumed | Partial | Add explicit unit test verifying non-retrigger after trade/expiry. |
 | `T17` | Sweep/reclaim after allowed window | Missing | Fix `11:30`/`14:45` `active_sweep` cleanup + add boundary tests. |
-| `T18` | Bullish and bearish signals conflict | Missing | Define deterministic tie-break/conflict policy + add unit test. |
+| `T18` | Bullish and bearish signals conflict | Missing | Replace first-match dict scan (`liquidity_tracker.py:118`) with full-scan conflict detection (`CONFLICTING_SIGNALS_REJECT`, zero orders) + add unit test. |
 
 ---
 

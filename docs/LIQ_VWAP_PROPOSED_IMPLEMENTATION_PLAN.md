@@ -1,32 +1,28 @@
 # SwingPilot Master Implementation, Alignment & Forward-Testing Plan
 
-**Prepared For:** Independent Business Analyst & Tech Specialist Review  
+**Prepared For:** Independent Business Analyst & Technical Specialist Final Sign-Off  
 **Reference Documents:**
 - [`docs/SWINGPILOT_LIQUIDITY_SWEEP_BA_SPEC_V1.md`](./SWINGPILOT_LIQUIDITY_SWEEP_BA_SPEC_V1.md)
 - [`docs/LIQ_VWAP_GAP_ANALYSIS_REPORT.md`](./LIQ_VWAP_GAP_ANALYSIS_REPORT.md)
 
 **Date:** 2026-12-04  
-**Status:** Unified Master Plan Only — **No New Code Changes Implemented**
+**Status:** **Master Phase 2 Conditionally Approved** (after Phase 1 `3–5` session gate); **Master Phase 3 Pending** — **NO CODE, CONFIG, BRANCH, OR ENGINE MODIFICATIONS YET**
 
 ---
 
-## 1. Current Project Baseline & Master Phase Alignment
+## 1. Master Phase Sequencing & Governance Rules
 
-This document reconciles the **existing Master Project Plan** (Phase 1 Equity V2.1 -> Phase 2 Engine Alignment) with the **BA Review & Stock Options Expansion Roadmap** (`liq_vwap` P0 safety fixes -> Shared Risk/Execution Controls -> `stock_liq_vwap` for `INFY`-type individual-stock options):
-
-| Master Phase | Branch / Scope | Current Status (`2026-12-04`) | Gate to Next Step |
+| Master Phase | Branch / Scope | Current Status (`2026-12-04`) | Core Rule |
 |---|---|---|---|
-| **Master Phase 1** | `feat/equity-liquidity-sweep`: Cash Equity Liquidity Sweep V2.1 (`engines/equity_intraday/`) + `engines/common/` (`FeedHealthMachine`, `_verify_protective_exit`, `TelemetryWriter`) | **LIVE IN PAPER/ANALYZE MODE** — Day 1 completed cleanly (`0` trades, `₹0.00`, `13:15` handover); EOD polish (`3c4c763`: `MSS_INVALIDATED` dedup + `30s/60s` equity feed threshold) committed | Complete **Days 2–4 (`3–5` clean Paper Mode sessions)**, then merge `feat/equity-liquidity-sweep` -> `dev` |
-| **Master Phase 2** | `feat/phase2-engine-alignment` (cut from `dev` after Phase 1 merge): Align `liquidity_vwap`, `options_momentum`, and `status.sh` onto `engines/common/` **+ BA P0 safety hardening on `liq_vwap`** | **QUEUED NEXT** (`options_momentum` & `liquidity_vwap` untouched on proven baseline during Phase 1 validation) | `tests/test_phase2_alignment.py` + `tests/test_liq_vwap_acceptance.py` green + **10** clean `liq_vwap` paper sessions |
-| **Master Phase 3** | Shared Risk/Execution Layer (`₹500/trade` strict cap) + **New `engines/stock_liq_vwap/`** (`INFY`-type individual-stock options reversal) | **PROPOSED (Pending BA & Tech Specialist Approval)** | Replay + `T01–T18` pass + **10–15** clean paper sessions (`>= 15–20` trades across `CE` & `PE`) |
+| **Master Phase 1** | `feat/equity-liquidity-sweep`: Cash Equity Liquidity Sweep V2.1 (`engines/equity_intraday/`) + `engines/common/` (`FeedHealthMachine`, `_verify_protective_exit`, `TelemetryWriter`) | **LIVE IN PAPER/ANALYZE MODE** — Day 1 completed cleanly (`0` trades, `₹0.00`, `13:15` handover); EOD polish (`3c4c763`) committed | Complete **3–5 clean Paper Mode sessions** (Days 2–4) before merging `feat/equity-liquidity-sweep` -> `dev`. |
+| **Master Phase 2** | `feat/phase2-engine-alignment` (cut from `dev` after Phase 1 merge):<br>Workstream A (`liquidity_vwap` alignment + BA P0 safety fixes)<br>Workstream B (`options_momentum` alignment; `10:00`/`11:30` `CE/PE` reassessment disabled by default)<br>Workstream C (`status.sh` unified summary)<br>Workstream D (`tests/test_phase2_alignment.py` + `tests/test_liq_vwap_acceptance.py`) | **CONDITIONALLY APPROVED (2026-12-04)** — queued after Phase 1 `3–5` session merge to `dev` | **Preserve existing `liq_vwap` index strategy rules** (`1m` bars, `5/7`-bar reclaim, `2`-bar reversal, `₹1,200` daily/1-lot policy, single-fire level consumption) unless explicitly approved otherwise. |
+| **Master Phase 3** | Shared Risk/Execution Layer (`engines/common/{risk,execution}.py`) + **New `engines/stock_liq_vwap/` package** (`INFY`-type individual-stock options reversal) + Forward Validation | **CONDITIONAL ON PHASE 2 VALIDATION + SIGN-OFF** | Separate package (`engines/stock_liq_vwap/`); never overload `LiquidityVWAPEngine`. Enforces strict `₹500/trade` cap, actual contract-aware costs/slippage, `3m` context + `1m` entry, and separated cooldown/retry level lifecycle. |
 
 ---
 
-## 2. Forward-Testing Continuation Plan on Present Code
+## 2. Forward-Testing Continuation Plan & Acceptance Criteria
 
-### 2.1 Empirical Baseline (`2026-11-30` to `2026-12-04`)
-From `logs/liquidity_vwap_telemetry.jsonl` (50 lines across 5 live paper sessions):
-
+### 2.1 Empirical Baseline (`2026-11-30` to `2026-12-04`, `logs/liquidity_vwap_telemetry.jsonl`)
 | Date | Index | `PRE_MARKET_SET` | `SWEEP_DETECTED` | `SWEEP_EXPIRED` | `ABORT_CAPITAL_BAND` | `ENTRY_FILLED` | `POSITION_CLOSED` |
 |---|---|---|---|---|---|---|---|
 | `2026-11-30` | `SENSEX` | 11 | 0 | 0 | 0 | 0 | 0 |
@@ -36,130 +32,185 @@ From `logs/liquidity_vwap_telemetry.jsonl` (50 lines across 5 live paper session
 | `2026-12-04` | `SENSEX` | 1 | 4 | 2 | 1 | 0 | 0 |
 | **Total (5 Days)** | **—** | **17** | **18** | **13** | **2** | **0** | **0** |
 
-### 2.2 Recommended Forward-Testing Sessions
-1. **Stage FT-1 — Present Baseline Observation (Days 2–4 / Next `2–4` Sessions, Paper Mode Only):**
-   - Keep `feat/equity-liquidity-sweep` (`Equity V2.1` + EOD polish `3c4c763`) completing its **3–5 day Paper Mode batch**, while existing `liq_vwap` and `options_momentum` continue running **untouched** in Paper/Analyze mode during tech-specialist review.
-   - Collect additional `liq_vwap` sweep-to-reclaim and `ABORT_CAPITAL_BAND` diagnostics before merging `feat/equity-liquidity-sweep -> dev`.
-   - *Safety rule:* Keep `LIQUIDITY_VWAP_PAPER_MODE=True` strictly (`Analyze` mode only) until Master Phase 2 / P0 safety fixes are deployed.
-2. **Stage FT-2 — Post-Phase 2 Index Validation (`10` Full Market Sessions, Target `>= 10` Completed Paper Trades):**
-   - Run after `feat/phase2-engine-alignment` (Master Phase 2 + BA P0 safety hardening) merges.
-   - Proves `15:15` square-off, SL monitoring during feed drops, `_verify_protective_exit`, partial fills, restart recovery (`trade_counter` + open position), `₹55` net-charge accounting, and `options_momentum` `10:00`/`11:30` `CE <-> PE` MSS reassessment.
-3. **Stage FT-3 — Post-Phase 3 `stock_liq_vwap` Validation (`10–15` Market Sessions, Target `>= 15–20` Paper Trades across `CE` & `PE`):**
-   - Proves the separate `stock_liq_vwap` individual-stock options engine under Spec §11 metrics before any live capital consideration.
+### 2.2 Forward-Testing Gates (Strict `AND` Criteria — Never Relaxed)
+Minimum session counts and minimum completed-trade counts are **two independent mandatory requirements (`BOTH` must pass)**. If the session count is reached with fewer than the required completed trades, **continue forward testing** until both thresholds are satisfied—never relax the sample-size or safety criteria.
+
+1. **Stage FT-1 (Present Code — Days 2–4 / `3–5` Total Sessions on `feat/equity-liquidity-sweep`):**
+   - Finish Equity V2.1 Paper batch (`3–5` clean sessions) while leaving `liq_vwap` and `options_momentum` running untouched in Paper/Analyze mode during specialist review.
+   - `LIQUIDITY_VWAP_PAPER_MODE=True` strictly until Master Phase 2 P0 safety fixes are deployed.
+2. **Stage FT-2 (Post-Master Phase 2 Validation on `liq_vwap` + `options_momentum`):**
+   - **Requirement A (Duration):** Minimum **`10` full market sessions** with `0` missed `15:15` exits, `0` orphaned positions, and `0` stale-feed SL misses.
+   - **Requirement B (Sample Size):** Minimum **`10` completed paper trades** on `liq_vwap` (covering `CE` and `PE` fills/exits, BE, SL/target, and net charges). If `< 10` trades occur in 10 sessions, continue running sessions until `>= 10` completed trades are validated.
+3. **Stage FT-3 (Post-Master Phase 3 Validation on `stock_liq_vwap`):**
+   - **Requirement A (Duration):** Minimum **`10–15` full market sessions**.
+   - **Requirement B (Sample Size):** Minimum **`15–20` completed paper trades** spanning both `CE` (`PDL`/`ORL`) and `PE` (`PDH`/`ORH`) across morning (`09:30–11:30`) and afternoon (`13:30–14:45`) sessions, with observed slippage/charges matching model assumptions under Spec §11 metrics. Continue sessions if trade count is insufficient.
 
 ---
 
-## 3. Direct Answers to the 8 BA Review Questions
+## 3. Lossless State-Machine Mapping (`liq_vwap` 9-State -> Canonical 7-State)
 
-### Q1. Which P0 bugs should be fixed immediately (combined into Master Phase 2 Kickoff)?
-1. **`15:15` Hard Square-Off Bypass (`engines/liquidity_vwap/live_runner.py:659-665`):** At `now_t >= 15:15`, `current_bar.timestamp` is still `15:14`, so `engine.on_1m_bar(current_bar)` skips `t >= 15:15` (`engine.py:547`) and `live_runner.py` breaks out with an open position; `line 663` also passes `spot_ltp = 0.0` when `current_bar is None`.
-2. **Blind Spot During Feed Interruptions (`live_runner.py:678-697`):** `continue` on stale spot (`line 683`) skips `check_open_position_tick` (`pos.option_sl` / `pos.option_target`), and `continue` on stale option (`line 697`) skips `current_bar` and `index_sl_hit`.
-3. **Stale Cache on SL Checks & Unsafe Exit Price Fallback (`engine.py:811-813, 857-861`):** `_manage_open_position` calls `fetch_live_ltp` without `for_order_entry=True`; `_exit_position` falls back to `pos.option_entry` on quote failure.
-4. **Unverified Exits & Missing Partial-Fill Reconciliation (`engine.py:442-476`):** `place_exit_order` does not call `_verify_protective_exit`; `place_entry_order` ignores `filled_quantity` and `get_orderbook()`.
-5. **Restart Recovery Gaps (`engine.py:576`, `live_runner.py:585-594`):**
-   - `on_1m_bar` checks `len(self.closed_positions) >= max_daily_trades` instead of `self.trade_counter >= max_daily_trades` (resets on restart).
-   - No open-position state file or `get_positions()` reconciliation on restart.
-6. **Session-Boundary `active_sweep` Cleanup, `max_sweep` Guard & Log Off-By-One (`engine.py:586-595, 650-661`):** Sweeps armed before `11:30`/`14:45` linger orphaned (`T17`), `_evaluate_1m_confirmation` never checks `overshoot > max_sweep` on Bars `1..N`, and `SWEEP_EXPIRED` logs `"bars": 8` after `7` bars.
+To preserve 100% of existing transitions, invariants, and test assertions (`test_commit8_liq_vwap_v2.py`, `forward_test_runner.py`), `LiquidityVWAPEngine` retains `self.state: EngineState` internally and maps deterministically onto `engines/common/lifecycle.py` (`EnginePhase` + `EngineSubstate`) for unified telemetry and `status.sh`:
 
-### Q2. Which fixes could affect existing tested behaviour?
-| Proposed Change | Existing Behaviour / Test Affected | Risk & Mitigation |
-|---|---|---|
-| Changing `sweep.level.used = True` on `ABORT_CAPITAL_BAND` / `ABORT_OPTION_VWAP` (`engine.py:698, 728`) | `test_commit8_liq_vwap_v2.py` asserts `eng.position is None` on `ABORT_OPTION_VWAP`; `forward_test_runner.py` relies on single-fire consumption. | **Require explicit BA approval** before changing abort consumption; keep existing behavior unless approved. |
-| Calling `for_order_entry=True` inside `_manage_open_position` (`engine.py:811`) | Safe in `SIMULATION` / `offline_sim=True`; in live mode falls back to cooldown-guarded REST instead of `15–30s` `stale_cache`. | Pair with `FeedHealthMachine` (`60s` REST cooldown + `rest_rate_limit_lock.json`). |
-| Deducting `ESTIMATED_CHARGES_PER_TRADE` (`₹55.00`) in `liq_vwap` (`pnl_net` & `daily_pnl`) | Changes exact `realized_pnl` values (`2795.0 -> 2740.0`) in `forward_test_runner.py` assertions/logs if `cost=55.0` applies to `FORWARD_TEST` too. | Apply `₹55` net-charge deduction cleanly and update `forward_test_runner.py` / `test_phase2_alignment.py` expectations explicitly after BA/Phase 2 sign-off. |
-| Adding `max_sweep` guard in `_evaluate_1m_confirmation` & `13:30` MSS pruning | Could invalidate deep multi-bar sweeps if a test intentionally pushes `sweep_extreme > max_sweep` after Bar 0. | Verify `test_commit8_liq_vwap_v2.py` (`16 pts <= 45 pts` NIFTY `max_sweep`) remains well inside bounds. |
-| Modifying `sweep_expiry_candles` (`5/7 -> 4`) or adding `₹500/trade` cap on index `liq_vwap` | **Directly breaks** `test_commit8_liq_vwap_v2.py:64-86` (`5/7`-bar window) and `NIFTY` 1-lot index trades (`10` pt SL = `₹650 > ₹500`). | **Keep `liq_vwap` index rules untouched**; enforce `₹500/trade` and V1.0 rules in `stock_liq_vwap` + shared `RiskAuthorizer`. |
-
-### Q3. Which components can safely be reused for `stock_liq_vwap`?
-- `engines/common/feed_health.py`: `FeedHealthMachine` (`30s` stale / `60s` dead cash-equity thresholds), `_verify_protective_exit`, `is_cross_process_rate_limited`, `trigger_cross_process_rate_limit`.
-- `engines/common/lifecycle.py`: `EnginePhase`, `EngineSubstate`, `TelemetryWriter` (`Asia/Kolkata` `+05:30` JSONL), `recover_daily_stats_from_telemetry`.
-- `engines/equity_intraday/levels.py`: `SymbolLevelEngine`, `EquityLevel`, `LevelType` (`PDH`/`PDL`/`ORH`/`ORL`/`EQH`/`EQL`/`FSH`/`FSL`), `cluster_levels`, non-look-ahead 5-bar fractals, and MSS tracking.
-- `engines/equity_intraday/screener.py` & `engines/options_momentum/screener.py`: PDH/PDL disk cache patterns, `_open_symtoken_ro`, `_parse_expiry_date` (extended to `OPTSTK` on `NFO`).
-- `broker_adapter.py`: `subscribe_batch`, `get_quote(allow_rest=False/True, for_order_entry=...)`, `get_multiquotes`, `fetch_on_demand_depth`, `place_market_order`, `place_limit_order`, `get_orderbook`, `get_positions`, `fetch_intraday_history`.
-
-### Q4. What new modules and files are required?
-- **In Master Phase 2 (`feat/phase2-engine-alignment`):**
-  - New test file: `tests/test_phase2_alignment.py`
-  - New acceptance test file: `tests/test_liq_vwap_acceptance.py`
-  - *(Optional/Recommended during Phase 2 or Phase 3 Prep)* Shared execution/risk helpers: `engines/common/execution.py` and `engines/common/risk.py`, plus `tests/test_common_risk_execution.py`
-- **In Master Phase 3 (`stock_liq_vwap` Expansion):**
-  - `engines/stock_liq_vwap/__init__.py`
-  - `engines/stock_liq_vwap/models.py`
-  - `engines/stock_liq_vwap/universe.py`
-  - `engines/stock_liq_vwap/structure.py`
-  - `engines/stock_liq_vwap/engine.py`
-  - `engines/stock_liq_vwap/live_runner.py`
-  - `engines/stock_liq_vwap/eval_report.py`
-  - `tests/test_stock_liq_vwap.py`
-
-### Q5. What are the dependencies and implementation order?
-```text
-Stage FT-1: Finish Days 2-4 Paper Mode Batch on feat/equity-liquidity-sweep (3-5 sessions)
-   │   [Merge feat/equity-liquidity-sweep -> dev]
-   ▼
-Master Phase 2 (feat/phase2-engine-alignment):
-   ├── Workstream A: liquidity_vwap P0 Safety Fixes + Master Phase 2 Alignment
-   │     (15:15 fix, feed-drop SL fix, _verify_protective_exit, partial fills, restart recovery,
-   │      trade_counter fix, max_sweep confirmation guard, 13:30 MSS pruning, ₹55 net charges,
-   │      TelemetryWriter + FeedHealthMachine migration)
-   ├── Workstream B: options_momentum Alignment
-   │     (v3_telemetry.jsonl + IST clocks, 10:00 & 11:30 CE<->PE MSS reassessment,
-   │      FeedHealthMachine + _verify_protective_exit)
-   ├── Workstream C: status.sh Unified JSONL Summary (v3 + equity + liq_vwap + CSV fallback)
-   └── Workstream D: tests/test_phase2_alignment.py + tests/test_liq_vwap_acceptance.py
-   │
-   ├──► Stage FT-2: Validate stabilized liq_vwap + aligned engines (10 Paper sessions)
-   ▼
-Shared Risk & Execution Layer (engines/common/risk.py + execution.py):
-   │   [Strict ₹500/trade risk authorizer, actual contract lot-size, cost/slippage, spread/liquidity]
-   ▼
-Master Phase 3 (engines/stock_liq_vwap/):
-   │   [Configurable F&O stock universe, 3m context + 1m entry, PDH/PDL/ORH/ORL/swings,
-   │    real-volume underlying VWAP + volume + MSS, option validation, T01-T18 replay suite]
-   ▼
-Stage FT-3: Forward Validation of stock_liq_vwap (10-15 Paper sessions + Spec §11 report)
-```
-
----
-
-## 4. Complete File-by-File Implementation Plan
-
-### Master Phase 2 — Alignment + P0 Safety (`feat/phase2-engine-alignment`, after `feat/equity-liquidity-sweep` -> `dev`)
-
-| File | Workstream | Exact Planned Changes | Preserves / Guards |
+| Existing `EngineState` (`models.py:15-24`) | Canonical `EnginePhase` (`lifecycle.py:16-23`) | Canonical `EngineSubstate` (`lifecycle.py:26-32`) | Operational Trigger / Transition Preserved |
 |---|---|---|---|
-| `engines/liquidity_vwap/models.py` | A / P0 | Add `state_path` (`logs/liquidity_vwap_state.json`) and `estimated_charges_per_trade` (`55.0` from `config.ESTIMATED_CHARGES_PER_TRADE`). | Preserves existing `EngineConfig` window & sweep defaults. |
-| `engines/liquidity_vwap/liquidity_tracker.py` | A | Add `prune_opposite_levels_on_mss(...)` at `13:30` IST handover when spot prints confirmed MSS; keep zero-synthetic-VWAP guard (`volume <= 0`) and `2n+1` fractal logic intact. | Preserves `on_1m_candle` & `scan_for_sweep` signature compatibility. |
-| `engines/liquidity_vwap/engine.py` | A / P0 | 1. **Canonical 7-State + IST Telemetry:** Map states to `EnginePhase`/`EngineSubstate` and emit unified `Asia/Kolkata` JSONL via `TelemetryWriter` (`mfe_r`, `mae_r`, `pnl_net`, `reject_reason`).<br>2. **Real Net P&L:** Deduct `₹55.00` round-trip charges in `_exit_position` (`pnl_net`, `daily_realized_pnl`).<br>3. **Restart `trade_counter` Fix:** Enforce `self.trade_counter >= self.cfg.max_daily_trades` in `on_1m_bar`.<br>4. **`max_sweep` Guard:** In `_evaluate_1m_confirmation`, invalidate sweep (`used=True`) if `sweep_extreme` exceeds `max_sweep`.<br>5. **`15:15` & Boundary Safety:** Add `force_squareoff_eod(now_dt, spot_ltp)` and `expire_stale_window_sweep(now_dt)` across `11:30`/`14:45` (`T17`); fix `SWEEP_EXPIRED` `"bars"` count.<br>6. **Execution & Restart Hardening:** Migrate `SharedBrokerBridge` to `FeedHealthMachine` + `_verify_protective_exit` (`orderbook` + `positionbook`), pass `for_order_entry=True` on SL/exit LTP fetches, handle partial fills (`get_orderbook`), add duplicate-order guard, persist `logs/liquidity_vwap_state.json`, reconcile `get_positions()` on startup, and enforce `config.get_lot_size()` on `expiry_map` fallback. | Preserves `5/7`-bar reclaim window, `ABORT_CAPITAL_BAND`, `ABORT_OPTION_VWAP`, and `offline_sim=True` unit tests. |
-| `engines/liquidity_vwap/live_runner.py` | A / P0 | 1. Replace standalone `FeedHealthWatchdog` with `engines/common/feed_health.py:FeedHealthMachine` (`30s/60s` or `60s` REST cooldown + `logs/rest_rate_limit_lock.json`).<br>2. Fix `15:15` loop exit (`lines 659-665`) to invoke `engine.force_squareoff_eod(now, last_spot_ltp)`.<br>3. Decouple `engine.position` SL/target monitoring from `if not is_fresh_tick: continue` (`line 683`) / `if not opt_fresh: continue` (`line 697`).<br>4. Call `engine.reconcile_on_startup()` before entering loop. | Preserves `FORWARD_TEST` telemetry exclusion and `--skip-history` / `--paper` / `--live` CLI. |
-| `engines/options_momentum/engine.py` & `screener.py` | B | 1. Emit canonical 7-state `Asia/Kolkata` telemetry to `logs/v3_telemetry.jsonl` via `TelemetryWriter` alongside `v3_paper_trades_log.csv`, replacing naive `datetime.now()` with `ZoneInfo("Asia/Kolkata")`.<br>2. Add cool-down-gated directional reassessment at **`10:00` IST** and **`11:30` IST** (`in_trade == False` only): if spot breaks confirmed intraday `FSH`/`FSL` + crosses `Spot VWAP` + Sensex-30 breadth flips (reading `logs/market_regime_state.json`), run **1** rate-limit-safe re-screen to swap `CE <-> PE` strikes within `[₹4,000, ₹5,500]/lot`.<br>3. Replace `MAX_QUOTE_FAILURES = 10` and unverified exit with `FeedHealthMachine` + `_verify_protective_exit`. | Zero impact when `in_trade == True` or `429`-locked; preserves `OptionsRiskHeadroomGuard` & `validate_order_capital_band`. |
-| `status.sh` | C | Update parser to summarize `logs/v3_telemetry.jsonl`, `logs/equity_sweep_telemetry.jsonl`, and `logs/liquidity_vwap_telemetry.jsonl` uniformly, with fallback for legacy `pnl` fields and CSV logs. | Read-only status diagnostic; preserves existing 1-line summary readability. |
-| `tests/test_phase2_alignment.py` & `tests/test_liq_vwap_acceptance.py` *(new)* | D / P0 | Test `liq_vwap` `₹55` charge deduction, restart `trade_counter` cap, `15:15` rollover square-off, feed-drop SL monitoring, `11:30`/`14:45` `active_sweep` cleanup, `max_sweep` confirmation invalidation, `13:30` MSS pruning, partial fills, `_verify_protective_exit`, restart open-position recovery, `options_momentum` `10:00`/`11:30` `CE <-> PE` rotation (blocked when `in_trade` or `429`), and `status.sh` JSONL parsing. | Keeps all `43` existing tests green (`./venv/bin/python -m unittest discover -s tests -q`). |
+| `IDLE` | `PRE_MARKET_INIT` | `None` | Initial engine construction prior to `initialize_pre_market` |
+| `PRE_MARKET_LEVELS_SET` | `PRE_MARKET_INIT` | `None` | `PDH`/`PDL` seeded (`PRE_MARKET_SET`) |
+| `OPENING_COOLDOWN` | `STRUCTURE_OBSERVE` | `None` | `09:15–09:30` IST bar accumulation (no sweeps/entries) |
+| `SCANNING_LIQUIDITY` *(midday `11:30–13:30` mark-only)* | `STRUCTURE_OBSERVE` | `None` | `11:30–13:30` IST `FSH`/`FSL` marking only (`allow_fresh=True`, no new entries) |
+| `SCANNING_LIQUIDITY` *(active `09:30–11:30` / `13:30–14:45`)* | `HUNTING_SETUP` | `None` | Active sweep scanning (`PDH`/`PDL` in morning, `FSH`/`FSL` in afternoon) |
+| `SWEEP_DETECTED` | `SETUP_ARMED` | `AWAITING_RECLAIM` | Sweep detected in `[min_sweep, max_sweep]`; transitions immediately to awaiting 1m confirmation |
+| `AWAITING_1M_CONFIRMATION` | `SETUP_ARMED` | `AWAITING_RECLAIM` | Monitoring `5/7`-bar reclaim window; reverts to `HUNTING_SETUP` on `SWEEP_EXPIRED` or `> max_sweep` |
+| *(Inside `_enter_trade` gate checks)* | `PRE_TRADE_GATE` | `None` | Capital band, Option VWAP, chase guard, daily headroom; emits exact `ABORT_*` `reject_reason` and returns to `HUNTING_SETUP` on reject |
+| `IN_POSITION` | `IN_POSITION` | `INITIAL_SL` | Order filled & verified; monitoring `option_sl`, `index_stop_level`, `+1.5R` BE, and `+3.0R` target |
+| `BREAKEVEN_ARMED` | `IN_POSITION` | `BREAKEVEN` | Triggered at `+1.5R` (`option_sl = option_entry` on `liq_vwap`) |
+| `DAILY_HALT` *(circuit breaker: loss / SL / trades)* | `SESSION_HANDOVER` | `DAILY_HALT` | `daily_realized_pnl <= daily_max_loss` or `daily_full_sls >= 2` or `trade_counter >= 3` |
+| `DAILY_HALT` *(`15:15` IST EOD)* | `SESSION_HANDOVER` | `None` | `>= 15:15` IST square-off completed (`SESSION_END`) |
 
-### Shared Risk/Execution Layer + Master Phase 3 — New `stock_liq_vwap` Engine
-
-| File | Phase | Exact Planned Changes |
-|---|---|---|
-| `engines/common/execution.py` *(new)* | Shared Layer | Reusable `OrderExecutionManager`: duplicate-order guard, marketable-LIMIT / LIMIT execution, partial-fill reconciliation (`get_orderbook`), `_verify_protective_exit` retry/escalation, and startup `get_positions()` reconciliation. |
-| `engines/common/risk.py` *(new)* | Shared Layer | Reusable `RiskAuthorizer`: enforces strict per-trade max risk (`₹500.0` for `stock_liq_vwap`) separating per-trade risk, daily loss cap, and lot capital; `(entry - sl) * lot_qty * lots + est_charges + slippage`; rejects whenever 1 lot exceeds `₹500`. |
-| `tests/test_common_risk_execution.py` *(new)* | Shared Layer | Unit tests for `₹500` rejection, cost/slippage buffers, partial fills, duplicate-order block, and exit verification failures. |
-| `engines/stock_liq_vwap/{__init__,models,universe,structure,engine,live_runner,eval_report}.py` *(new)* | Phase 3 | Dedicated multi-symbol individual-stock options reversal engine (`INFY`-type workflows): configurable F&O stock universe, `OPTSTK` `symtoken` eligibility/lot/strike-step, 3m context (`PDH`/`PDL`/`ORH`/`ORL`/swings, real-volume VWAP, volume ratio, protected-swing MSS) + 1m entry confirmation (`<= 4` bars), option spread/volume/EMA/VWAP validation, strict `₹500/trade` risk enforcement, `+1.5R` cost-protected BE, `3R` target, `15:15` square-off, Spec §9 telemetry, and Spec §11 metrics evaluator. |
-| `tests/test_stock_liq_vwap.py` *(new)* | Phase 3 | Full Spec §10 `T01–T18` historical replay & deterministic simulation tests (bullish `PDL->CE` & bearish `PDH->PE` on `INFY`). |
+**Guarantee:** No existing `EngineState` transition, event ordering, or window gate is altered or lost; `_to_canonical_lifecycle()` is an exact projection layer onto `TelemetryWriter`.
 
 ---
 
-## 5. Readiness Evidence & Explicit Approvals Needed
+## 4. Detailed Operational Specifications (BA Clarifications 2–7)
 
-### Q6 & Q7. Verification, Replay & Forward-Test Evidence Required
-1. **Unit & Regression Gate:** All existing `43` tests + `test_phase2_alignment.py` + `test_liq_vwap_acceptance.py` + `test_common_risk_execution.py` + `test_stock_liq_vwap.py` (`T01–T18`) passing.
-2. **Historical Replay Evidence (`stock_liq_vwap`):** Multi-week replay on `1m` + `3m` F&O stocks (`INFY`, `RELIANCE`, `TCS`, etc.) proving zero look-ahead bias and reporting Spec §11 metrics separately for `CE` vs. `PE`, `PDH` vs. `PDL`, `ORH` vs. `ORL`, and early vs. afternoon sessions.
-3. **Paper-Trading Evidence:**
-   - **Master Phase 1 (`Equity V2.1`):** `3–5` clean Paper Mode sessions before merging `feat/equity-liquidity-sweep -> dev`.
-   - **Master Phase 2 (`liq_vwap` + `options_momentum`):** `10` clean sessions post-Phase 2 (`0` missed `15:15` exits, `0` orphaned positions, `0` stale-feed SL skips).
-   - **Master Phase 3 (`stock_liq_vwap`):** `10–15` clean sessions (`>= 15–20` completed paper trades across `CE` & `PE`) with observed slippage/charges matching assumptions.
+### 4.1 Transaction Cost Policy (Clarification #2)
+- **Existing Index Engine (`liq_vwap`):** Keeps `ESTIMATED_CHARGES_PER_TRADE = 55.0` (`config.py:63`, `₹55.00`/round-trip matching `options_momentum`) strictly as a **provisional flat index estimate** for net P&L (`pnl_net`, `daily_realized_pnl`) in Master Phase 2.
+- **New Stock Engine (`stock_liq_vwap` + `engines/common/risk.py`):** **Never assumes `₹55` universally.** Uses `compute_option_execution_cost(entry_px, est_exit_px, qty, exchange, spread)` calculating:
+  1. Brokerage (`2 × flat_brokerage_per_order`, e.g., `₹40.00` round-trip),
+  2. Statutory charges on contract value: sell-side option STT, exchange transaction fee (NSE `NFO` option premium turnover rate), SEBI turnover fee, buy-side stamp duty, and `18%` GST on `(brokerage + exchange + SEBI)`,
+  3. Estimated execution slippage buffer (`max(tick_size, half_spread_or_pct_buffer) × qty`).
+- All `₹500` per-trade risk authorization on `stock_liq_vwap` includes `(entry_prem - sl_prem) * lot_qty + actual_round_trip_cost + slippage`.
 
-### Q8. Explicit Approvals Required Before Coding
-1. **Master Phase 1 Continuation:** Confirm finishing Days 2–4 (`3–5` sessions) on `feat/equity-liquidity-sweep` (`3c4c763`) before merging to `dev`.
-2. **Master Phase 2 + P0 Scope Approval:** Approve combining BA's P0 safety fixes (`15:15` exit, feed-drop SL, `_verify_protective_exit`, partial fills, restart open-position recovery, boundary cleanup) with Master Phase 2 (`feat/phase2-engine-alignment` for `liquidity_vwap` + `options_momentum` + `status.sh`).
-3. **Risk & Strike Decisions (`D1`/`D2`):** Confirm keeping `₹1,200` daily / `1`-lot capital band on index `liq_vwap` while enforcing strict `₹500/trade` on `stock_liq_vwap`, and decide whether `ABORT_CAPITAL_BAND`/`ABORT_OPTION_VWAP` should keep permanently marking `PDH`/`PDL` `used=True` or apply a cooldown.
-4. **Master Phase 3 Authorization:** Approve scaffolding `engines/common/{execution,risk}.py` and `engines/stock_liq_vwap/` after Master Phase 2 sign-off.
+### 4.2 Complete Exit Safety During Spot-Feed & Option-Feed Interruptions (Clarification #3)
+1. **Spot-Feed Stale / Option-Feed Live:**
+   - `live_runner.py` **must not** `continue` past position management.
+   - Continue polling option quotes and evaluating `pos.option_sl`, `+1.5R` breakeven, and `pos.option_target`.
+   - Disable `index_sl_hit` while spot is stale (never trigger `index_sl_hit` from stale/zero spot price).
+2. **Option-Feed Stale / Spot-Feed Live:**
+   - `live_runner.py` **must not** `continue` past `current_bar` / `index_sl_hit` evaluation.
+   - `FeedHealthMachine` executes controlled WS resubscription + `60s`-cooldown-respecting REST probe (`allow_rest=True, for_order_entry=True`, honoring `logs/rest_rate_limit_lock.json`).
+   - Continue evaluating `index_sl_hit` against fresh spot ticks.
+3. **Stale-Price Rejection:**
+   - `_manage_open_position` and `_exit_position` always call `fetch_live_ltp(..., for_order_entry=True)`, rejecting `stale_cache=True` quotes.
+   - **Never** fall back to `exit_ltp = pos.option_entry` on quote failure.
+4. **Emergency Exit Escalation:**
+   - Triggered when an exit is required (`option_sl`, `index_sl_hit`, `15:15` EOD square-off, or option feed reaching `FEED_DEAD` while `IN_POSITION`):
+     - Step 1: Attempt single fresh REST quote (`allow_rest=True, for_order_entry=True`).
+     - Step 2: If live (`paper_mode=False`), submit an unpriced `MARKET` exit order directly via `placeorder(price_type="MARKET")` (in Analyze/paper mode where `BrokerAdapter` converts to marketable `LIMIT`, resolve reference LTP from REST depth/quote or last known valid tick—never `option_entry`—and tag `EMERGENCY_EXIT_FALLBACK_LTP`).
+     - Step 3: If `429` rate-limited, trigger cross-process `60s` cooldown and retry exit verification/submission immediately upon cooldown release without opening any new positions.
+5. **Protective Exit Verification & Broker Reconciliation:**
+   - Every exit invokes `_verify_protective_exit` (verifies `orderbook` completion AND `positionbook` `netqty == 0`).
+   - If verification fails (`open`/`pending`/`rejected`, non-zero `netqty`, or `429`), retain `self.position` in `EXIT_VERIFICATION_PENDING` (block new entries, persist state, retry verification/flatten on subsequent loops) and reconcile against `get_positions()` on restart.
+
+### 4.3 Exact `13:30` IST MSS Confirmation & Opposite-Side Level Pruning Rules (Clarification #4)
+- **For `liq_vwap` (Spot Index `1m` Bars, `volume == 0`):**
+  - During `09:30–13:30` IST, `LiquidityTracker` records confirmed `FSH_HHMM` and `FSL_HHMM` (`2n+1`, `n=5`).
+  - **Bullish MSS Confirmed (Upward Acceptance):** Completed `1m` candle closes strictly above the active unconsumed `FSH` with displacement (`close >= fsh.price * (1 + 0.0005)` OR `2` consecutive completed `1m` closes `> fsh.price`).
+  - **Bearish MSS Confirmed (Downward Acceptance):** Completed `1m` candle closes strictly below the active unconsumed `FSL` with displacement (`close <= fsl.price * (1 - 0.0005)` OR `2` consecutive completed `1m` closes `< fsl.price`).
+  - **13:30 IST Handover Pruning Action:**
+    - When Bullish MSS is active/confirmed at `13:30` (or intraday afternoon), prune/invalidate **stale `FSH` (PE-fade)** levels formed prior to the displacement break (and any broken pre-MSS `FSL`s below the new protected swing low), preventing counter-trend `PE` fades into upward acceptance while preserving fresh post-MSS `FSL`s for `CE` dips.
+    - When Bearish MSS is active/confirmed at `13:30` (or intraday afternoon), prune/invalidate **stale `FSL` (CE-fade)** levels formed prior to the displacement break (and any broken pre-MSS `FSH`s above the new protected swing high), preventing counter-trend `CE` fades into downward acceptance while preserving fresh post-MSS `FSH`s for `PE` rallies.
+    - If neither side has confirmed MSS (range rotation), keep all unconsumed `FSH`/`FSL` levels active.
+- **For `stock_liq_vwap` (Individual F&O Stocks, `3m` Context with Real Volume):**
+  - Uses `3m` Session-VWAP-aligned MSS (`> 0.60%` extension close or `2` consecutive `3m` closes beyond Tier-1/2 `PDH`/`PDL`/`ORH`/`ORL`/`EQH`/`EQL` on the VWAP-aligned side), applying the exact same directional pruning of stale pre-MSS opposite-side swing levels.
+
+### 4.4 Finalized `T18` Conflict Handling (Clarification #5)
+1. **Full-Level Scan (No First-Match Dict Bias):** `scan_for_sweep` must evaluate **all** eligible active levels on the bar rather than returning on the first dict-order match.
+2. **Simultaneous Opposing Signals -> Hard Reject:** If on the same candle/bar (e.g., wide-range outside bar) **both** a high-side sweep (`PE` candidate) and a low-side sweep (`CE` candidate) trigger—or two opposing setups become `ENTRY_READY` simultaneously on the same instrument:
+   - **Emit zero entry orders.**
+   - Log `CONFLICTING_SIGNALS_REJECT` (`reject_reason="AMBIGUOUS_OPPOSING_SWEEPS"`, listing both conflicting `level_id`s).
+   - Reset/invalidate both ambiguous candidate sweeps (marking neither as a traded position).
+3. **Same-Side Multi-Level Tie-Break:** If multiple *same-direction* levels are swept on the same bar (e.g., `PDH` and `FSH`), select deterministically by priority: Tier-1 (`PDH`/`PDL`/`EQH`/`EQL`) > Tier-2 (`ORH`/`ORL`) > Tier-3 (`FSH`/`FSL`), then higher/lower anchor extreme.
+
+### 4.5 Separated Level-Lifecycle Policies (`liq_vwap` vs. `stock_liq_vwap`) (Clarification #7)
+- **Existing Index Engine (`liq_vwap`):** **Preserves** its legacy single-fire `used=True` level-consumption behavior on entry, expiry, over-extension, and `ABORT_*` unless explicitly changed later by BA decision `D-07`.
+- **New Stock Engine (`stock_liq_vwap`):** Implements a **strictly separated Level vs. Setup lifecycle** (`LevelStatus`: `FRESH`/`ACTIVE` -> `SWEPT` -> `RECLAIM_ARMED` -> `COOLDOWN` -> `CONSUMED` | `EXPIRED` | `INVALIDATED`):
+  - `CONSUMED` occurs **only** on filled entry execution.
+  - `INVALIDATED` / `EXPIRED` occurs on `> max_sweep` breakout, reclaim-window expiry, opposing MSS, or session-window cutoff.
+  - Transient option-quality / capital / risk rejections enter `COOLDOWN` (`retry_cooldown_sec`, bounded by `max_retries_per_level` and `setup_expiry_bars`) without consuming the underlying level.
+
+---
+
+## 5. Final Decision Register (For BA & Technical Specialist Sign-Off)
+
+| ID | Decision Item | Status | Binding Policy / Recommended Default | Sign-Off Needed |
+|---|---|---|---|---|
+| **D-01** | **Master Phase Sequencing** | **CONFIRMED** | Phase 1 (`feat/equity-liquidity-sweep`, 3–5 sessions) -> Phase 2 (`feat/phase2-engine-alignment`: `liq_vwap` P0 + alignment, `options_momentum`, `status.sh`) -> Phase 3 (`common/{risk,execution}` + `stock_liq_vwap`). | Scope lock |
+| **D-02** | **Engine Separation (`liq_vwap` vs. `stock_liq_vwap`)** | **CONFIRMED** | Existing `liq_vwap` stays `SENSEX`/`NIFTY` index-only; `stock_liq_vwap` built as separate `engines/stock_liq_vwap/` package. | Confirmed |
+| **D-03** | **`liq_vwap` Index Strategy Preservation** | **CONFIRMED** | Keep `1m` bars, `5/7`-bar reclaim, `2`-bar reversal, `₹1,200` daily / 1-lot policy, and provisional `₹55` index charge estimate unchanged in Phase 2. | Phase 2 approval |
+| **D-04** | **Stock Risk Cap & Contract Cost Formula** | **CONFIRMED** | Enforce strict `₹500/trade` max planned risk on `stock_liq_vwap` using contract-aware brokerage + statutory taxes + slippage (reject if 1 lot `> ₹500`). | Phase 3 approval |
+| **D-05** | **Separated Risk & Concurrent Exposure (`stock_liq_vwap`)** | **RECOMMENDED DEFAULT** | `max_concurrent_positions = 1`, `max_open_portfolio_risk <= remaining_daily_headroom`, `daily_max_loss = -₹1,000.0`, `max_daily_full_sls = 2`, `max_daily_trades = 3`, `1` active trade per symbol. | **BA Sign-Off** |
+| **D-06** | **Stock Universe & Option Quality Gates (`stock_liq_vwap`)** | **RECOMMENDED DEFAULT** | Configurable `STOCK_LIQ_VWAP_UNIVERSE` verified against `symtoken` `OPTSTK` (`MIN_DTE >= 2`); ATM/1-ITM (1-OTM fallback only if spread `<= 0.5%`), `opt_close > opt_vwap`, `EMA 9 > EMA 26`, min option volume. | **BA + Tech Sign-Off** |
+| **D-07** | **Level Consumption Policy Separation** | **CONFIRMED** | `liq_vwap` keeps existing single-fire `used=True` policy; `stock_liq_vwap` uses `COOLDOWN` + `max_retries=2` (`60s` cooldown, `4`-bar reclaim window). *(Optional Phase 2 flag `level_cooldown_enabled=False` on `liq_vwap`.)* | Phase 2/3 approval |
+| **D-08** | **Forward-Testing Dual Gate** | **CONFIRMED** | `Stage FT-2` requires `>= 10` sessions **AND** `>= 10` completed paper trades; `Stage FT-3` requires `>= 10–15` sessions **AND** `>= 15–20` trades across `CE` & `PE`. Continue sessions if trade count is short. | Confirmed |
+| **D-09** | **Exit Safety & `T18` Conflict Rule** | **CONFIRMED** | Decouple spot/option feed-drop SL checks, `for_order_entry=True`, emergency MARKET exit escalation, `_verify_protective_exit`, restart recovery, and `CONFLICTING_SIGNALS_REJECT` on simultaneous opposing sweeps. | Phase 2 approval |
+| **D-10** | **`stock_liq_vwap` Trailing & Target Policy** | **RECOMMENDED DEFAULT** | `+1.5R` cost-protected BE (`entry + actual_cost_per_unit`), `3.0R` target, `15:15` hard square-off (`Spec §6`). | **BA Sign-Off** |
+
+---
+
+## 6. Dependency & Regression-Risk Matrix
+
+| Workstream / Change | Depends On | Existing Files / Tests Touched | Regression Risk | Mitigation |
+|---|---|---|---|---|
+| **Master Phase 1 (`feat/equity-liquidity-sweep`)** | Running now | `engines/equity_intraday/`, `engines/common/` | **Low** (43/43 passing) | Complete 3–5 sessions before `dev` merge. |
+| **Phase 2A: `liq_vwap` P0 Safety + Canonical Telemetry + `FeedHealthMachine`** | Phase 1 -> `dev` | `engines/liquidity_vwap/{models,liquidity_tracker,engine,live_runner}.py`, `tests/test_commit8`, `test_ws5`, `forward_test_runner.py` | **Medium** | Preserve `EngineState` transitions internally (`_to_canonical_lifecycle` mapper); keep `5/7`-bar & `offline_sim` contract intact; add `test_liq_vwap_acceptance.py`. |
+| **Phase 2B: `options_momentum` Alignment (`v3_telemetry.jsonl`, `FeedHealthMachine`, optional `10:00`/`11:30` flag)** | Phase 1 -> `dev` (`market_regime_state.json`) | `engines/options_momentum/{engine,screener}.py`, `tests/test_ws3`, `test_ws4` | **Medium** | Keep `10:00`/`11:30` `CE/PE` reassessment behind a separate config flag **disabled by default** until independently approved/validated; keep `OptionsRiskHeadroomGuard` & `validate_order_capital_band` unchanged. |
+| **Phase 2C: `status.sh` Unified Summary** | Phase 2A & 2B schemas | `status.sh` | **Low** | Backward-compatible fallback for legacy `pnl` & CSVs. |
+| **Shared Layer: `engines/common/{risk,execution}.py`** | Phase 2 / `D-04, D-05` | Additive new files + `__init__.py` export | **Very Low** | Standalone unit tests (`test_common_risk_execution.py`) before wiring. |
+| **Master Phase 3: `engines/stock_liq_vwap/`** | Phase 2 FT-2 pass + Shared Layer + `D-05..D-10` | **Zero** touch to `liq_vwap`, `options_momentum`, `equity_intraday` | **Very Low** | Fully isolated package, logs, state file, and CLI runner. |
+
+---
+
+## 7. File-by-File Implementation / Fixes Plan
+
+### Master Phase 2 (`feat/phase2-engine-alignment` — After Phase 1 Merge to `dev`)
+
+| File | Workstream | Planned Changes |
+|---|---|---|
+| `engines/liquidity_vwap/models.py` | 2A / P0 | Add `state_path` (`logs/liquidity_vwap_state.json`), `estimated_charges_per_trade = 55.0` (provisional index estimate). |
+| `engines/liquidity_vwap/liquidity_tracker.py` | 2A | Full-scan `scan_for_sweep` returning conflict indicator (`T18`: reject opposing simultaneous sweeps); add `prune_opposite_levels_on_mss(...)` for `13:30` IST handover (`§4.3`). |
+| `engines/liquidity_vwap/engine.py` | 2A / P0 | 1. Preserve `self.state: EngineState` + add `_to_canonical_lifecycle()` for `TelemetryWriter` (`Asia/Kolkata` `+05:30`).<br>2. Deduct provisional `₹55.00` charges in `_exit_position` (`pnl_net`, `daily_realized_pnl`).<br>3. Fix `self.trade_counter >= max_daily_trades` restart bug (`line 576`).<br>4. Enforce `max_sweep` during `_evaluate_1m_confirmation` (`lines 650-653`).<br>5. Add `force_squareoff_eod(now_dt, spot_ltp)` & `expire_stale_window_sweep(now_dt)` (`11:30`/`14:45` cleanup, `T17`); fix `SWEEP_EXPIRED` `"bars"` off-by-one.<br>6. Enforce `for_order_entry=True` on SL/exit LTP fetches, emergency exit escalation (`§4.2`), `_verify_protective_exit`, partial-fill reconciliation (`get_orderbook`), duplicate-order guard, `save_state()` / `reconcile_on_startup()` (`get_positions()`), `config.get_lot_size()` on `expiry_map` fallback, and `CONFLICTING_SIGNALS_REJECT` (`T18`). |
+| `engines/liquidity_vwap/live_runner.py` | 2A / P0 | 1. Fix `15:15` loop exit (`lines 659-665`) -> `force_squareoff_eod`.<br>2. Decouple spot/option feed-drop SL & `index_sl_hit` monitoring (`§4.2`, fixing `lines 683, 697`).<br>3. Call `reconcile_on_startup()` at boot; migrate `FeedHealthWatchdog` to `FeedHealthMachine` (`60s` REST cooldown + `rest_rate_limit_lock.json`). |
+| `engines/options_momentum/engine.py` & `screener.py` | 2B | Emit `logs/v3_telemetry.jsonl` (`TelemetryWriter`, IST); migrate to `FeedHealthMachine` + `_verify_protective_exit`; keep `10:00` & `11:30` IST `CE <-> PE` MSS reassessment behind a separate flag **disabled by default** until independently approved/validated. |
+| `status.sh` | 2C | Unified JSONL summary across `v3_telemetry.jsonl`, `equity_sweep_telemetry.jsonl`, and `liquidity_vwap_telemetry.jsonl` with legacy fallbacks. |
+| `tests/test_phase2_alignment.py` & `tests/test_liq_vwap_acceptance.py` *(new)* | 2D / P0 | Regression & `T01–T18` (`liq_vwap`) acceptance suite including 9-to-7 state mapping, `15:15` rollover exit, feed-drop SL/emergency exit, `13:30` MSS pruning, `T18` conflict rejection, restart recovery, and `options_momentum` reassessment. |
+
+### Shared Layer + Master Phase 3 (`engines/stock_liq_vwap/` — Conditional on Phase 2 Validation)
+
+| File | Phase | Planned Changes |
+|---|---|---|
+| `engines/common/risk.py` *(new)* | Shared | `compute_option_execution_cost(...)` (brokerage + statutory taxes + slippage); `RiskAuthorizer` enforcing strict `₹500` stock-option risk cap, daily loss limit, lot capital, and concurrent exposure (`max_concurrent_positions`, `max_open_portfolio_risk`). |
+| `engines/common/execution.py` *(new)* | Shared | `OrderExecutionManager`: duplicate-order guard, partial-fill reconciliation (`get_orderbook`), `_verify_protective_exit` retry/escalation, and startup `get_positions()` reconciliation. |
+| `engines/common/__init__.py` | Shared | Export `RiskAuthorizer`, `compute_option_execution_cost`, `OrderExecutionManager`. |
+| `tests/test_common_risk_execution.py` *(new)* | Shared | Unit tests for `₹500` cap, actual cost formula, concurrent exposure limits, partial fills, duplicate orders, and exit verification failures. |
+| `engines/stock_liq_vwap/{__init__,models,universe,structure,engine,live_runner,eval_report}.py` *(new)* | Phase 3 | Multi-symbol F&O stock options engine (`PDL`/`ORL` -> `CE`, `PDH`/`ORH` -> `PE`, `FSH`/`FSL`/`EQH`/`EQL`, morning & afternoon sessions, `3m` context + `1m` entry, real-volume VWAP/volume/MSS, option spread/VWAP/EMA/momentum, `COOLDOWN`/`max_retries` lifecycle, `₹500` cap, `+1.5R` cost-protected BE, `3R` target, `15:15` square-off, Spec §9 telemetry, Spec §11 report). |
+| `tests/test_stock_liq_vwap.py` *(new)* | Phase 3 | Full Spec §10 `T01–T18` replay & simulation tests on `INFY` (both `CE` and `PE`). |
+
+---
+
+## 8. Phase-Wise Acceptance Criteria & Approval Gate
+
+- **Phase 1 Gate:** `43/43` unit tests + `3–5` clean Paper sessions on `feat/equity-liquidity-sweep` (`3c4c763`) before merging to `dev`.
+- **Phase 2 Gate:** All existing `43` tests + `test_phase2_alignment.py` + `test_liq_vwap_acceptance.py` green, plus **Stage FT-2** (`>= 10` Paper sessions **AND** `>= 10` completed trades with `0` missed `15:15` exits, `0` orphaned positions, `0` stale-feed SL misses).
+- **Phase 3 Gate (Conditional on Phase 2):** `test_common_risk_execution.py` + `test_stock_liq_vwap.py` (`100%` of `T01–T18`), multi-week `1m`/`3m` historical replay, plus **Stage FT-3** (`>= 10–15` Paper sessions **AND** `>= 15–20` completed trades across `CE` & `PE`) meeting Spec §11 benchmarks.
+
+### Formal Approvals Required
+1. **Master Phase 2 (`feat/phase2-engine-alignment`):** **Conditionally Approved** (see §9 below) — starts after Master Phase 1 completes `3–5` clean paper sessions and merges into `dev`.
+2. **Master Phase 3 (`engines/common/{risk,execution}.py` + `engines/stock_liq_vwap/`):** **Pending / Conditional** on Phase 2 completion gate and separate authorization of `D-05`, `D-06`, `D-10`.
+
+---
+
+## 9. BA Review Cycles & Formal Approval Log
+
+### Review Cycles (`2026-12-04`)
+| Cycle | Focus | Outcome | Short Comment |
+|---|---|---|---|
+| **Cycle 1** | Initial `liq_vwap` alignment audit vs. BA Spec V1.0 | **Audit Accepted** | Confirmed `liq_vwap` supports index `CE`/`PE` sweeps (`09:30–11:30`, `13:30–14:45`), identified missing stock options, `15:15`/exit safety bugs, and `₹500` risk conflict; separated docs requested. |
+| **Cycle 2** | Gap Analysis + Master Plan (`Phase 1/2/3` alignment) | **Revisions Requested** | Added `₹500` stock-risk separation, contract-aware cost formula (not flat `₹55`), `COOLDOWN`/retry level lifecycle, decision register, and dependency/regression matrix. |
+| **Cycle 3** | Final BA clarifications (9->7 mapping, feed-drop exit escalation, `13:30` MSS pruning, `T18`, `AND` FT gates) | **Phase 2 Conditionally Approved** | All 7 clarifications resolved; **Master Phase 2 approved conditionally** (`10:00`/`11:30` `CE/PE` flag disabled by default); **Master Phase 3 remains pending**. |
+
+### Formal Approval Record — Master Phase 2 (`2026-12-04`)
+- **Decision:** **APPROVED CONDITIONALLY** for `feat/phase2-engine-alignment` (after Phase 1 `3–5` session merge to `dev`). **Master Phase 3** remains unstarted and pending Phase 2 validation.
+- **Approved Scope:** `liq_vwap` P0 fixes (`15:15` square-off, feed-drop SL monitoring, `for_order_entry=True`, emergency exit + `_verify_protective_exit`, partial-fill/duplicate-order guards, restart open-position & `trade_counter` recovery, `11:30`/`14:45` cleanup, `max_sweep` guard, `13:30` MSS pruning with replay tests, `T18` zero-order conflict reject), canonical 9->7 projection preserving internal `EngineState`, IST telemetry + provisional `₹55` index charge tracking, `status.sh` alignment, and Phase 2 tests.
+- **Scope Exclusions:** Keep `options_momentum` `10:00`/`11:30` `CE/PE` reassessment **disabled by default** behind a config flag until separately validated; do **not** implement `stock_liq_vwap` or change `D-05`/`D-06`/`D-10` defaults.
+- **Completion Gate:** `43` existing tests + all new Phase 2 acceptance tests passing; evidence for `15:15`, feed-drop SL, exit verification, partial fills, restart recovery, and `13:30` MSS replay; `>= 10` clean paper sessions **AND** `>= 10` completed trades (continue testing if trade count is short; zero missed square-offs, orphaned positions, or unresolved exit failures).
+- **Change Control:** Before coding, confirm final Phase 2 task breakdown, affected files/tests, baseline branch/commit, and rollback tag/point. After coding, report changed files, test results, acceptance evidence, and known limitations; do **not** merge to `dev` or enable live trading without separate approval.
