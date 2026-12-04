@@ -697,6 +697,101 @@ class TestEquitySweepV2(unittest.TestCase):
             eng2.on_live_tick("RELIANCE", {"ltp": 1001.0, "valid_depth": True, "spread": 0.2}, _ts(10, 26), now_mono=200.0)
             self.assertEqual(b.allow_rest_calls, 0)
 
+    def test_mss_invalidated_emits_once_per_level_and_equity_30s_feed_health(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(
+            eq_engine, "LOG_FILE", os.path.join(tmpdir, "eq_trades.csv")
+        ):
+            # (a) MSS_INVALIDATED fires only once per level across consecutive bars
+            b = _DummyOrderBroker()
+            eng = self._make_engine(tmpdir, b, watchlist=["HCLTECH"])
+            eng.initialize_session(
+                pdh_pdl_override={"HCLTECH": {"pdh": 1000.0, "pdl": 980.0}},
+                now_dt=_ts(10, 10),
+                hydrate_history=False,
+            )
+            le = eng.level_engines["HCLTECH"]
+            # Bar 1 above PDH (<= 0.60%) -> no MSS yet
+            eng.on_3m_bar_close("HCLTECH", _bar(10, 15, 999.0, 1004.0, 998.0, 1003.0, vol=10000.0), now_dt=_ts(10, 15))
+            self.assertEqual(len(le.mss_events), 0)
+            # Bar 2 above PDH -> emits MSS_INVALIDATED once for PDH and marks level CONSUMED
+            eng.on_3m_bar_close("HCLTECH", _bar(10, 18, 1003.0, 1006.0, 1002.0, 1005.0, vol=10000.0), now_dt=_ts(10, 18))
+            self.assertEqual(len(le.mss_events), 1)
+            self.assertTrue(le.levels["PDH"].mss_invalidated)
+            self.assertEqual(le.levels["PDH"].status, "CONSUMED")
+            # Bars 3..5 remain well beyond PDH (>0.60%) -> must NOT re-emit for PDH
+            eng.on_3m_bar_close("HCLTECH", _bar(10, 21, 1005.0, 1012.0, 1004.0, 1010.0, vol=10000.0), now_dt=_ts(10, 21))
+            eng.on_3m_bar_close("HCLTECH", _bar(10, 24, 1010.0, 1015.0, 1009.0, 1012.0, vol=10000.0), now_dt=_ts(10, 24))
+            eng.on_3m_bar_close("HCLTECH", _bar(10, 27, 1012.0, 1016.0, 1011.0, 1014.0, vol=10000.0), now_dt=_ts(10, 27))
+            self.assertEqual(len(le.mss_events), 1)
+
+            with open(eng.telemetry_path, "r", encoding="utf-8") as f:
+                mss_records = [json.loads(line) for line in f if '"MSS_INVALIDATED"' in line]
+            self.assertEqual(len(mss_records), 1)
+            self.assertEqual(mss_records[0]["level_id"], "PDH")
+
+            # (b) Cash-equity feed health uses 30.0s stale / 60.0s dead and evaluates quote age directly when allow_rest=False
+            class _AgeAwareBroker(_DummyOrderBroker):
+                def __init__(self):
+                    super().__init__()
+                    self.ws_ages = {}
+
+                def get_ws_tick_age(self, sym, exchange, now_mono=None):
+                    return self.ws_ages.get(sym)
+
+            ab = _AgeAwareBroker()
+            eng_fh = self._make_engine(tmpdir, ab, watchlist=["TCS", "INFY"])
+            self.assertEqual(eng_fh.feed_health.stale_threshold_sec, 30.0)
+            self.assertEqual(eng_fh.feed_health.dead_timeout_sec, 60.0)
+
+            t_base = _ts(11, 30)
+            # Fresh WS tick at t=100.0
+            ab.ws_ages["TCS"] = 0.0
+            eng_fh.on_live_tick("TCS", {"ltp": 2540.0, "valid_depth": True, "spread": 0.2}, t_base, now_mono=100.0)
+            self.assertEqual(eng_fh.feed_health.get_state("TCS"), FEED_LIVE)
+
+            # 20.0s-old quote marked stale_cache=True by broker_adapter (15s cap) stays FEED_LIVE under 30.0s equity threshold
+            ab.ws_ages["TCS"] = 20.0
+            eng_fh.on_live_tick(
+                "TCS",
+                {"ltp": 2540.0, "stale_cache": True, "valid_depth": True, "spread": 0.2},
+                t_base + datetime.timedelta(seconds=20),
+                now_mono=120.0,
+            )
+            self.assertEqual(eng_fh.feed_health.get_state("TCS"), FEED_LIVE)
+            self.assertTrue(eng_fh.feed_health.is_live("TCS"))
+            self.assertEqual(ab.allow_rest_calls, 0)
+
+            # 30.0s-old quote (>= 30.0s) transitions out of FEED_LIVE (to FEED_STALE / FEED_RECOVERING)
+            ab.ws_ages["TCS"] = 30.0
+            with patch.object(eng_fh.feed_health, "attempt_recovery", return_value=FEED_STALE) as mock_rec:
+                eng_fh.on_live_tick(
+                    "TCS",
+                    {"ltp": 2540.0, "stale_cache": True, "valid_depth": True, "spread": 0.2},
+                    t_base + datetime.timedelta(seconds=30),
+                    now_mono=130.0,
+                )
+                mock_rec.assert_called_once()
+            self.assertEqual(eng_fh.feed_health.get_state("TCS"), FEED_STALE)
+            self.assertFalse(eng_fh.feed_health.is_live("TCS"))
+
+            # Also verify exchange_ts age directly: 20.0s stays FEED_LIVE, 30.0s transitions to FEED_STALE
+            t_ref = _ts(11, 36)
+            eng_fh.on_live_tick(
+                "INFY",
+                {"ltp": 1180.0, "exchange_ts": "2026-12-03 11:35:40"},
+                t_ref,
+                now_mono=200.0,
+            )
+            self.assertEqual(eng_fh.feed_health.get_state("INFY"), FEED_LIVE)
+            with patch.object(eng_fh.feed_health, "attempt_recovery", return_value=FEED_STALE):
+                eng_fh.on_live_tick(
+                    "INFY",
+                    {"ltp": 1180.0, "exchange_ts": "2026-12-03 11:35:30"},
+                    t_ref,
+                    now_mono=210.0,
+                )
+            self.assertEqual(eng_fh.feed_health.get_state("INFY"), FEED_STALE)
+
 
 if __name__ == "__main__":
     unittest.main()

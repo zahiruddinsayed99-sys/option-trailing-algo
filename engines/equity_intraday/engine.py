@@ -18,6 +18,8 @@ if REPO_ROOT not in sys.path:
 from broker_adapter import BrokerAdapter
 import config
 from engines.common.feed_health import (
+    EQUITY_FEED_DEAD_TIMEOUT_SEC,
+    EQUITY_FEED_STALE_THRESHOLD_SEC,
     FEED_DEAD,
     FEED_DEAD_TIMEOUT_SEC,
     FEED_LIVE,
@@ -584,7 +586,11 @@ class EquitySweepEngine:
             mode=self.mode_tag,
         )
         self.regime_publisher = MarketRegimePublisher(path=self.regime_path)
-        self.feed_health = FeedHealthMachine(symbols=self.watchlist + [self.index_symbol])
+        self.feed_health = FeedHealthMachine(
+            symbols=self.watchlist + [self.index_symbol],
+            stale_threshold_sec=EQUITY_FEED_STALE_THRESHOLD_SEC,
+            dead_timeout_sec=EQUITY_FEED_DEAD_TIMEOUT_SEC,
+        )
 
         self.phase: EnginePhase = EnginePhase.PRE_MARKET_INIT
         self.substate: Optional[EngineSubstate] = None
@@ -646,9 +652,15 @@ class EquitySweepEngine:
             ref = ref.astimezone(IST)
 
         used_levels = {}
+        mss_invalidated_levels = {}
         or_levels = {}
         for sym, le in self.level_engines.items():
             used_levels[sym] = sorted(lid for lid, lvl in le.levels.items() if lvl.used)
+            mss_inv = sorted(
+                set(getattr(le, "_mss_invalidated_levels", set()))
+                | {lid for lid, lvl in le.levels.items() if getattr(lvl, "mss_invalidated", False)}
+            )
+            mss_invalidated_levels[sym] = mss_inv
             or_levels[sym] = {
                 "orh": le.orh,
                 "orl": le.orl,
@@ -669,6 +681,7 @@ class EquitySweepEngine:
             "pending_limit": self.pending_limit,
             "active_position": self.active_position,
             "used_levels": used_levels,
+            "mss_invalidated_levels": mss_invalidated_levels,
             "or_levels": or_levels,
         }
         parent = os.path.dirname(self.state_path)
@@ -718,6 +731,11 @@ class EquitySweepEngine:
                 if le and isinstance(used_ids, list):
                     for lid in used_ids:
                         le.mark_level_used(lid)
+            for sym, inv_ids in (saved.get("mss_invalidated_levels") or {}).items():
+                le = self.level_engines.get(sym)
+                if le and isinstance(inv_ids, list) and hasattr(le, "mark_level_mss_invalidated"):
+                    for lid in inv_ids:
+                        le.mark_level_mss_invalidated(lid)
 
         positions = self.broker.get_positions() if hasattr(self.broker, "get_positions") else None
         orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
@@ -1351,10 +1369,24 @@ class EquitySweepEngine:
     def on_live_tick(self, sym: str, quote: Optional[dict], now_dt: datetime.datetime, now_mono: Optional[float] = None) -> None:
         """Processes a passive quote tick for feed health and live SL/BE/MFE/MAE monitoring."""
         now_m = time.monotonic() if now_mono is None else float(now_mono)
-        f_state = self.feed_health.process_quote(sym, quote, now_ist=now_dt, now_mono=now_m)
+        exch = self.index_exchange if sym == self.index_symbol else self.exchange
+        ws_age = None
+        if hasattr(self.broker, "get_ws_tick_age"):
+            try:
+                ws_age = self.broker.get_ws_tick_age(sym, exch, now_mono=now_m)
+            except TypeError:
+                ws_age = self.broker.get_ws_tick_age(sym, exch)
+        f_state = self.feed_health.process_quote(
+            sym,
+            quote,
+            now_ist=now_dt,
+            now_mono=now_m,
+            allow_rest=False,
+            quote_age_sec=ws_age,
+        )
         if f_state != FEED_LIVE:
             f_state = self.feed_health.attempt_recovery(
-                sym, self.broker, self.index_exchange if sym == self.index_symbol else self.exchange, now_ist=now_dt, now_mono=now_m
+                sym, self.broker, exch, now_ist=now_dt, now_mono=now_m
             )
             if f_state == FEED_LIVE:
                 rec = self.feed_health.get_record(sym)
@@ -1433,7 +1465,14 @@ class EquitySweepEngine:
         })
 
         for ev in bar_res.get("mss_events", []):
-            self._emit("MSS_INVALIDATED", symbol=sym, direction=ev["blocked_direction"], reject_reason=ev["reason"], ts=ref)
+            self._emit(
+                "MSS_INVALIDATED",
+                symbol=sym,
+                direction=ev["blocked_direction"],
+                reject_reason=ev["reason"],
+                ts=ref,
+                extra={"level_id": ev["level_id"], "level_price": ev["level_price"]},
+            )
             # Cancel armed setups invalidated by MSS
             armed = self.armed_setups.get(sym)
             if armed and armed["direction"] == ev["blocked_direction"]:

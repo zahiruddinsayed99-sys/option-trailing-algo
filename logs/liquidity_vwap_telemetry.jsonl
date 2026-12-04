@@ -40,3 +40,11 @@
 {"ts": "2026-12-03T14:22:01.124649", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "SWEEP_EXPIRED", "level_id": "FSH_1311", "bars": 8}
 {"ts": "2026-12-03T14:29:01.337859", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "FSH_1142", "level_price": 25603.65, "sweep_extreme": 25609.55}
 {"ts": "2026-12-03T14:37:00.068219", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "SWEEP_EXPIRED", "level_id": "FSH_1142", "bars": 8}
+{"ts": "2026-12-04T10:00:13.490636", "mode": "PAPER", "state": "PRE_MARKET_LEVELS_SET", "index": "SENSEX", "event": "PRE_MARKET_SET", "pdh": 84176.95, "pdl": 83001.21}
+{"ts": "2026-12-04T10:06:01.286852", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "PDL", "level_price": 83001.21, "sweep_extreme": 82967.88}
+{"ts": "2026-12-04T10:07:05.177928", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "ABORT_CAPITAL_BAND", "spot": 83339.93, "option_type": "CE", "qty": 20, "band": [4000.0, 5500.0]}
+{"ts": "2026-12-04T14:08:06.791033", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1050", "level_price": 84004.23, "sweep_extreme": 83877.36}
+{"ts": "2026-12-04T14:16:01.066131", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSL_1050", "bars": 8}
+{"ts": "2026-12-04T14:17:01.095407", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1104", "level_price": 83967.77, "sweep_extreme": 83843.96}
+{"ts": "2026-12-04T14:41:00.324252", "mode": "PAPER", "state": "SCANNING_LIQUIDITY", "index": "SENSEX", "event": "SWEEP_EXPIRED", "level_id": "FSL_1104", "bars": 8}
+{"ts": "2026-12-04T14:42:00.372418", "mode": "PAPER", "state": "SWEEP_DETECTED", "index": "SENSEX", "event": "SWEEP_DETECTED", "level_id": "FSL_1156", "level_price": 83832.07, "sweep_extreme": 83806.77}

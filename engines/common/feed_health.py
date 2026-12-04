@@ -22,6 +22,8 @@ FEED_DEAD = "FEED_DEAD"
 
 FEED_STALE_THRESHOLD_SEC = 15.0
 FEED_DEAD_TIMEOUT_SEC = 35.0
+EQUITY_FEED_STALE_THRESHOLD_SEC = 30.0
+EQUITY_FEED_DEAD_TIMEOUT_SEC = 60.0
 FEED_RECOVERY_COOLDOWN_SEC = 5.0
 FEED_REST_COOLDOWN_SEC = 60.0
 FEED_MAX_RECOVERY_ATTEMPTS = 3
@@ -200,7 +202,15 @@ class FeedHealthMachine:
         rec = self._ensure(sym)
         return rec["state"] == FEED_LIVE and rec["last_valid_ltp"] is not None
 
-    def validate_quote(self, sym: str, q, now_ist: Optional[datetime.datetime] = None):
+    def validate_quote(
+        self,
+        sym: str,
+        q,
+        now_ist: Optional[datetime.datetime] = None,
+        now_mono: Optional[float] = None,
+        allow_rest: bool = True,
+        quote_age_sec: Optional[float] = None,
+    ):
         """Validates quote structure, finite positive LTP, freshness, and monotonic exchange ts."""
         ref_ist = now_ist or datetime.datetime.now(IST)
         if ref_ist.tzinfo is None:
@@ -210,8 +220,6 @@ class FeedHealthMachine:
 
         if not isinstance(q, dict):
             return False, "empty_or_non_dict_quote", None
-        if q.get("stale_cache"):
-            return False, "stale_cache_flag", None
 
         raw_ltp = q.get("ltp")
         if isinstance(raw_ltp, bool) or raw_ltp is None:
@@ -225,13 +233,30 @@ class FeedHealthMachine:
 
         ex_raw = q.get("exchange_ts") or q.get("timestamp") or q.get("ltt")
         ex_ts = _parse_ts_ist(ex_raw, ref_ist=ref_ist)
+        ex_age = (ref_ist - ex_ts).total_seconds() if ex_ts is not None else None
+        rec = self._ensure(sym)
         if ex_ts is not None:
-            ex_age = (ref_ist - ex_ts).total_seconds()
-            if ex_age > self.stale_threshold_sec:
+            if ex_age >= self.stale_threshold_sec:
                 return False, f"stale_exchange_ts({ex_age:.1f}s)", ex_ts
-            rec = self._ensure(sym)
             if rec["last_exchange_ts"] is not None and ex_ts < rec["last_exchange_ts"]:
                 return False, "out_of_order_exchange_ts", ex_ts
+
+        measured_age: Optional[float] = None
+        if quote_age_sec is not None:
+            measured_age = max(0.0, float(quote_age_sec))
+        elif q.get("quote_age_sec") is not None:
+            measured_age = max(0.0, float(q["quote_age_sec"]))
+        elif ex_age is not None:
+            measured_age = ex_age
+        elif q.get("stale_cache") and now_mono is not None and rec["last_local_recv_mono"] is not None:
+            measured_age = max(0.0, float(now_mono) - float(rec["last_local_recv_mono"]))
+
+        if measured_age is not None and measured_age >= self.stale_threshold_sec:
+            return False, f"stale_quote_age({measured_age:.1f}s)", ex_ts
+
+        if q.get("stale_cache"):
+            if allow_rest or measured_age is None:
+                return False, "stale_cache_flag", ex_ts
 
         return True, ltp, ex_ts
 
@@ -241,6 +266,8 @@ class FeedHealthMachine:
         q,
         now_ist: Optional[datetime.datetime] = None,
         now_mono: Optional[float] = None,
+        allow_rest: bool = True,
+        quote_age_sec: Optional[float] = None,
     ) -> str:
         """Evaluates incoming quote and transitions per-symbol feed state."""
         ref_ist = now_ist or datetime.datetime.now(IST)
@@ -251,12 +278,29 @@ class FeedHealthMachine:
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         rec = self._ensure(sym)
 
-        ok, result, ex_ts = self.validate_quote(sym, q, now_ist=ref_ist)
+        ok, result, ex_ts = self.validate_quote(
+            sym,
+            q,
+            now_ist=ref_ist,
+            now_mono=now_m,
+            allow_rest=allow_rest,
+            quote_age_sec=quote_age_sec,
+        )
         if ok:
             prev_state = rec["state"]
             rec["state"] = FEED_LIVE
             rec["last_local_recv_ts"] = ref_ist
-            rec["last_local_recv_mono"] = now_m
+            is_cached = bool(isinstance(q, dict) and q.get("stale_cache"))
+            if not is_cached:
+                if quote_age_sec is not None:
+                    rec["last_local_recv_mono"] = now_m - max(0.0, float(quote_age_sec))
+                else:
+                    rec["last_local_recv_mono"] = now_m
+            elif rec["last_local_recv_mono"] is None:
+                age_est = quote_age_sec if quote_age_sec is not None else (
+                    q.get("quote_age_sec") if isinstance(q, dict) else None
+                )
+                rec["last_local_recv_mono"] = now_m - max(0.0, float(age_est or 0.0))
             rec["last_valid_ltp"] = result
             if ex_ts is not None:
                 rec["last_exchange_ts"] = ex_ts

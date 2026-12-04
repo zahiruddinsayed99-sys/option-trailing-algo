@@ -1,0 +1,103 @@
+{
+  "updated_at": "2026-12-04T13:00:01.466560+05:30",
+  "mss_invalidated_symbols": [
+    "HCLTECH",
+    "INFY",
+    "TCS",
+    "TECHM"
+  ],
+  "symbols": {
+    "HCLTECH": {
+      "symbol": "HCLTECH",
+      "mss_high_invalidated": true,
+      "mss_low_invalidated": true,
+      "mss_invalidated": true,
+      "trend_bias": "TWO_SIDED_EXPANSION",
+      "session_vwap": 1424.23,
+      "orh": 1429.7,
+      "orl": 1392.3,
+      "or_locked": true,
+      "last_event": {
+        "event": "MSS_INVALIDATED",
+        "side": "LOW",
+        "blocked_direction": "LONG",
+        "level_id": "EQL_1148",
+        "level_price": 1428.1,
+        "close": 1419.0,
+        "vwap": 1424.23,
+        "reason": "close_gt_0.60pct(0.64%)",
+        "ts": "2026-12-04T12:57:00+05:30"
+      },
+      "ts": "2026-12-04T13:00:01.466544+05:30"
+    },
+    "TECHM": {
+      "symbol": "TECHM",
+      "mss_high_invalidated": true,
+      "mss_low_invalidated": true,
+      "mss_invalidated": true,
+      "trend_bias": "TWO_SIDED_EXPANSION",
+      "session_vwap": 918.39,
+      "orh": 924.65,
+      "orl": 904.0,
+      "or_locked": true,
+      "last_event": {
+        "event": "MSS_INVALIDATED",
+        "side": "LOW",
+        "blocked_direction": "LONG",
+        "level_id": "EQL_1133",
+        "level_price": 917.55,
+        "close": 916.5,
+        "vwap": 918.39,
+        "reason": "2_consec_closes_below_EQL_1133",
+        "ts": "2026-12-04T11:51:00+05:30"
+      },
+      "ts": "2026-12-04T11:54:00.093742+05:30"
+    },
+    "TCS": {
+      "symbol": "TCS",
+      "mss_high_invalidated": true,
+      "mss_low_invalidated": true,
+      "mss_invalidated": true,
+      "trend_bias": "TWO_SIDED_EXPANSION",
+      "session_vwap": 2542.57,
+      "orh": 2559.9,
+      "orl": 2519.9,
+      "or_locked": true,
+      "last_event": {
+        "event": "MSS_INVALIDATED",
+        "side": "LOW",
+        "blocked_direction": "LONG",
+        "level_id": "EQL_1154",
+        "level_price": 2540.0,
+        "close": 2538.0,
+        "vwap": 2542.57,
+        "reason": "2_consec_closes_below_EQL_1154",
+        "ts": "2026-12-04T12:15:00+05:30"
+      },
+      "ts": "2026-12-04T12:18:00.712507+05:30"
+    },
+    "INFY": {
+      "symbol": "INFY",
+      "mss_high_invalidated": true,
+      "mss_low_invalidated": true,
+      "mss_invalidated": true,
+      "trend_bias": "TWO_SIDED_EXPANSION",
+      "session_vwap": 1172.48,
+      "orh": 1180.9,
+      "orl": 1159.9,
+      "or_locked": true,
+      "last_event": {
+        "event": "MSS_INVALIDATED",
+        "side": "LOW",
+        "blocked_direction": "LONG",
+        "level_id": "EQL_1030",
+        "level_price": 1169.0,
+        "close": 1167.9,
+        "vwap": 1172.48,
+        "reason": "2_consec_closes_below_EQL_1030",
+        "ts": "2026-12-04T10:45:00+05:30"
+      },
+      "ts": "2026-12-04T10:48:01.276698+05:30"
+    }
+  }
+}

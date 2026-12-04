@@ -1,0 +1,67 @@
+{
+  "date": "2026-12-04",
+  "updated_at": "2026-12-04T13:15:00.477487+05:30",
+  "engine": "equity_sweep_v2_1",
+  "mode": "ANALYZE",
+  "phase": "SESSION_HANDOVER",
+  "substate": null,
+  "daily_pnl": 0.0,
+  "trades_today": 0,
+  "watchlist": [
+    "HCLTECH",
+    "TECHM",
+    "TCS",
+    "INFY"
+  ],
+  "pending_limit": null,
+  "active_position": null,
+  "used_levels": {
+    "HCLTECH": [
+      "EQL_1133",
+      "FSH_0921"
+    ],
+    "TECHM": [
+      "FSH_0921",
+      "FSH_0936",
+      "FSL_0954"
+    ],
+    "TCS": [
+      "FSH_0921",
+      "FSH_0936",
+      "FSL_0927",
+      "FSL_0954",
+      "FSL_1033"
+    ],
+    "INFY": [
+      "FSH_0936",
+      "FSL_0942",
+      "FSL_1015"
+    ]
+  },
+  "or_levels": {
+    "HCLTECH": {
+      "orh": 1429.7,
+      "orl": 1392.3,
+      "or_locked": true,
+      "or_bar_count": 20
+    },
+    "TECHM": {
+      "orh": 924.65,
+      "orl": 904.0,
+      "or_locked": true,
+      "or_bar_count": 20
+    },
+    "TCS": {
+      "orh": 2559.9,
+      "orl": 2519.9,
+      "or_locked": true,
+      "or_bar_count": 20
+    },
+    "INFY": {
+      "orh": 1180.9,
+      "orl": 1159.9,
+      "or_locked": true,
+      "or_bar_count": 20
+    }
+  }
+}

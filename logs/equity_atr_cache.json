@@ -1,0 +1,34 @@
+{
+  "2026-12-04": {
+    "HINDUNILVR": {
+      "atr14": 51.5071,
+      "source": "history",
+      "updated_at": "2026-12-04T09:53:13.662445+05:30"
+    },
+    "TECHM": {
+      "atr14": 27.0393,
+      "source": "history",
+      "updated_at": "2026-12-04T09:53:13.871534+05:30"
+    },
+    "BAJFINANCE": {
+      "atr14": 27.6714,
+      "source": "history",
+      "updated_at": "2026-12-04T09:53:14.201401+05:30"
+    },
+    "HCLTECH": {
+      "atr14": 40.7429,
+      "source": "history",
+      "updated_at": "2026-12-04T09:53:14.552785+05:30"
+    },
+    "TCS": {
+      "atr14": 78.5,
+      "source": "history",
+      "updated_at": "2026-12-04T09:59:54.670308+05:30"
+    },
+    "INFY": {
+      "atr14": 32.6214,
+      "source": "history",
+      "updated_at": "2026-12-04T09:59:54.937639+05:30"
+    }
+  }
+}

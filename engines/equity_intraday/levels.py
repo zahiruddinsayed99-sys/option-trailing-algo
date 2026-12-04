@@ -72,6 +72,8 @@ class EquityLevel:
     used: bool = False
     superseded_by: Optional[str] = None
     clustered_ids: List[str] = field(default_factory=list)
+    mss_invalidated: bool = False
+    status: str = "ACTIVE"
 
 
 def cluster_levels(
@@ -122,6 +124,8 @@ def cluster_levels(
                 used=anchor.used,
                 superseded_by=anchor.superseded_by,
                 clustered_ids=merged_ids,
+                mss_invalidated=anchor.mss_invalidated,
+                status=anchor.status,
             )
             result.append(anchor_copy)
 
@@ -208,6 +212,7 @@ class SymbolLevelEngine:
         self.mss_high_invalidated: bool = False
         self.mss_low_invalidated: bool = False
         self.mss_events: List[dict] = []
+        self._mss_invalidated_levels = set()
         self._consec_above: Dict[str, int] = {}
         self._consec_below: Dict[str, int] = {}
 
@@ -216,6 +221,7 @@ class SymbolLevelEngine:
         if ref_ts.tzinfo is None:
             ref_ts = ref_ts.replace(tzinfo=IST)
         if pdh > 0.0:
+            pdh_inv = "PDH" in self._mss_invalidated_levels
             self.levels["PDH"] = EquityLevel(
                 level_id="PDH",
                 liq_type=LevelType.PDH,
@@ -224,8 +230,11 @@ class SymbolLevelEngine:
                 tier=1,
                 created_at=ref_ts,
                 confirmed_at=ref_ts,
+                mss_invalidated=pdh_inv,
+                status="CONSUMED" if pdh_inv else "ACTIVE",
             )
         if pdl > 0.0:
+            pdl_inv = "PDL" in self._mss_invalidated_levels
             self.levels["PDL"] = EquityLevel(
                 level_id="PDL",
                 liq_type=LevelType.PDL,
@@ -234,6 +243,8 @@ class SymbolLevelEngine:
                 tier=1,
                 created_at=ref_ts,
                 confirmed_at=ref_ts,
+                mss_invalidated=pdl_inv,
+                status="CONSUMED" if pdl_inv else "ACTIVE",
             )
 
     def lock_opening_range(self, reason: str = "10:15:00_IST") -> bool:
@@ -244,6 +255,8 @@ class SymbolLevelEngine:
             return False
         orh_dt = self.orh_ts or datetime.datetime.now(IST)
         orl_dt = self.orl_ts or datetime.datetime.now(IST)
+        orh_inv = "ORH" in self._mss_invalidated_levels
+        orl_inv = "ORL" in self._mss_invalidated_levels
         self.levels["ORH"] = EquityLevel(
             level_id="ORH",
             liq_type=LevelType.ORH,
@@ -252,6 +265,8 @@ class SymbolLevelEngine:
             tier=2,
             created_at=orh_dt,
             confirmed_at=orh_dt,
+            mss_invalidated=orh_inv,
+            status="CONSUMED" if orh_inv else "ACTIVE",
         )
         self.levels["ORL"] = EquityLevel(
             level_id="ORL",
@@ -261,6 +276,8 @@ class SymbolLevelEngine:
             tier=2,
             created_at=orl_dt,
             confirmed_at=orl_dt,
+            mss_invalidated=orl_inv,
+            status="CONSUMED" if orl_inv else "ACTIVE",
         )
         # Mark any pre-10:15 Tier-3 FSH/FSL already broken before OR lock as used
         for lvl in self.levels.values():
@@ -448,7 +465,11 @@ class SymbolLevelEngine:
 
         tier12_levels = [
             lvl for lvl in self.levels.values()
-            if lvl.tier in (1, 2) and not lvl.superseded_by
+            if lvl.tier in (1, 2)
+            and not lvl.superseded_by
+            and not lvl.mss_invalidated
+            and lvl.status != "CONSUMED"
+            and lvl.level_id not in self._mss_invalidated_levels
         ]
         changed = False
 
@@ -467,6 +488,7 @@ class SymbolLevelEngine:
                         if not self.mss_high_invalidated:
                             self.mss_high_invalidated = True
                             changed = True
+                        self.mark_level_mss_invalidated(lid)
                         ev = {
                             "event": "MSS_INVALIDATED",
                             "side": "HIGH",
@@ -495,6 +517,7 @@ class SymbolLevelEngine:
                         if not self.mss_low_invalidated:
                             self.mss_low_invalidated = True
                             changed = True
+                        self.mark_level_mss_invalidated(lid)
                         ev = {
                             "event": "MSS_INVALIDATED",
                             "side": "LOW",
@@ -549,6 +572,13 @@ class SymbolLevelEngine:
     def mark_level_used(self, level_id: str) -> None:
         if level_id in self.levels:
             self.levels[level_id].used = True
+
+    def mark_level_mss_invalidated(self, level_id: str) -> None:
+        """Marks a level as CONSUMED for MSS invalidation so MSS_INVALIDATED emits at most once."""
+        self._mss_invalidated_levels.add(level_id)
+        if level_id in self.levels:
+            self.levels[level_id].mss_invalidated = True
+            self.levels[level_id].status = "CONSUMED"
 
     def is_side_invalidated(self, is_high: bool) -> bool:
         return self.mss_high_invalidated if is_high else self.mss_low_invalidated
