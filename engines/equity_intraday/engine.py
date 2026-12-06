@@ -30,6 +30,8 @@ from engines.common.feed_health import (
     EquityFeedHealthMachine,
     FeedHealthMachine,
     _verify_protective_exit,
+    inspect_broker_exposure,
+    reconcile_exit_before_submit,
 )
 from engines.common.lifecycle import (
     EnginePhase,
@@ -603,6 +605,10 @@ class EquitySweepEngine:
         self.armed_setups: Dict[str, dict] = {}
         self.pending_limit: Optional[dict] = None
         self.active_position: Optional[dict] = None
+        self.entry_blocked_unreconciled: bool = False
+        self.exit_submission_unknown: bool = False
+        self.reconcile_required_after_outage: bool = False
+        self._last_failsafe_exit_mono: float = -999.0
 
         for sym in self.watchlist:
             self.level_engines[sym] = SymbolLevelEngine(
@@ -615,6 +621,14 @@ class EquitySweepEngine:
                 regime_publisher=self.regime_publisher,
             )
             self.candles_by_sym[sym] = []
+
+    @property
+    def has_unresolved_exposure(self) -> bool:
+        return bool(
+            self.active_position is not None
+            or self.pending_limit is not None
+            or self.exit_submission_unknown
+        )
 
     def _emit(
         self,
@@ -739,6 +753,12 @@ class EquitySweepEngine:
 
         positions = self.broker.get_positions() if hasattr(self.broker, "get_positions") else None
         orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+        is_live_broker = (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION"
+        if is_live_broker and (not isinstance(positions, list) or not isinstance(orders, list)):
+            self.entry_blocked_unreconciled = True
+            self._emit("STARTUP_RECONCILIATION_API_ERROR", reject_reason="broker_books_unavailable", ts=ref)
+        elif not is_live_broker:
+            self.entry_blocked_unreconciled = False
 
         saved_pos = saved.get("active_position") if saved else None
         saved_pending = saved.get("pending_limit") if saved else None
@@ -843,6 +863,115 @@ class EquitySweepEngine:
 
         self.save_state(now_dt=ref)
 
+    def reconcile_after_outage(self, now_dt: Optional[datetime.datetime] = None, outage_sec: float = 0.0) -> bool:
+        """Reconciles broker positions/orderbook and optionally backfills missed 3m bars on FEED_RESUMED."""
+        ref = now_dt or _now_ist()
+        if self.simulation_clock or getattr(self.broker, "mode", "").upper() == "SIMULATION":
+            self.reconcile_required_after_outage = False
+            self.entry_blocked_unreconciled = False
+            return True
+
+        pos_status, _, _, all_positions = inspect_broker_exposure(self.broker)
+        try:
+            orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+        except Exception:
+            orders = None
+
+        if pos_status == "API_ERROR" or not isinstance(all_positions, list) or not isinstance(orders, list):
+            self.entry_blocked_unreconciled = True
+            self.reconcile_required_after_outage = True
+            self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="broker_api_unavailable", ts=ref)
+            self.save_state(now_dt=ref)
+            return False
+
+        if self.pending_limit is not None:
+            self.check_pending_limit_order(ref, bar_closed=False)
+
+        pos_map = {}
+        for p in all_positions:
+            if str(p.get("exchange", self.exchange)).upper() == self.exchange and str(p.get("product", "MIS")).upper() == "MIS":
+                q_val = int(float(p.get("quantity") or p.get("netqty") or p.get("net_quantity") or 0))
+                if q_val != 0:
+                    pos_map[str(p.get("symbol", "")).upper()] = p
+
+        if self.active_position is not None:
+            sym = self.active_position["symbol"].upper()
+            bp = pos_map.get(sym)
+            if bp is None or int(bp.get("quantity", 0) or 0) == 0:
+                self._finalize_closed_via_reconcile(ref, reason="RECONCILED_EXTERNAL_CLOSE")
+            else:
+                self.active_position["qty"] = abs(int(bp["quantity"]))
+                self.exit_submission_unknown = False
+        elif pos_map:
+            for sym in self.watchlist:
+                if sym in pos_map:
+                    bp = pos_map[sym]
+                    raw_qty = int(bp["quantity"])
+                    dir_u = "LONG" if raw_qty > 0 else "SHORT"
+                    avg_px = float(bp.get("average_price") or 0.0)
+                    if avg_px > 0.0:
+                        sl_px = round_to_tick(avg_px * (0.994 if dir_u == "LONG" else 1.006))
+                        self._activate_position_from_fill(
+                            symbol=sym,
+                            direction=dir_u,
+                            qty=abs(raw_qty),
+                            entry_price=avg_px,
+                            initial_sl=sl_px,
+                            target_price=None,
+                            level_id="OUTAGE_RECONCILED",
+                            level_tier=1,
+                            orderid="RECONCILED",
+                            ts=ref,
+                        )
+                        self._emit("OUTAGE_ADOPTED_BROKER_POSITION", symbol=sym, direction=dir_u, ts=ref)
+                    break
+
+        if outage_sec >= 60.0 and hasattr(self.broker, "fetch_intraday_history") and not (
+            getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()
+        ):
+            for sym in self.watchlist:
+                try:
+                    raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
+                    if raw_bars:
+                        self._replay_historical_bars(sym, raw_bars, ref)
+                except Exception:
+                    pass
+
+        self.reconcile_required_after_outage = False
+        self.entry_blocked_unreconciled = False
+        self._emit("OUTAGE_RECONCILED_OK", ts=ref, extra={"outage_sec": round(outage_sec, 1)})
+        self.save_state(now_dt=ref)
+        return True
+
+    def _finalize_closed_via_reconcile(self, now_dt: datetime.datetime, reason: str = "RECONCILED_CLOSE") -> None:
+        pos = self.active_position
+        if not pos:
+            return
+        sym = pos["symbol"]
+        direction = pos["direction"]
+        qty = int(pos["qty"])
+        entry_px = float(pos["entry_price"])
+        rec = reconcile_exit_before_submit(self.broker, sym, self.exchange, "SELL" if direction == "LONG" else "BUY", qty)
+        fill_px = float(rec.get("filled_avg_price") or (self.last_quotes.get(sym) or {}).get("ltp") or entry_px)
+        gross = ((fill_px - entry_px) * qty) if direction == "LONG" else ((entry_px - fill_px) * qty)
+        est_cost = round((entry_px + fill_px) * qty * (self.cost_buffer_pct / 200.0), 2)
+        net = round(gross - est_cost, 2)
+        self.daily_pnl = round(self.daily_pnl + net, 2)
+        self.trades_today += 1
+        self.active_position = None
+        self.exit_submission_unknown = False
+        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = EngineSubstate.DAILY_HALT
+        elif not self.simulation_clock and now_dt.time() >= self.window_end:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = None
+        else:
+            self.phase = EnginePhase.HUNTING_SETUP
+            self.substate = None
+        self._emit("POSITION_CLOSED", symbol=sym, direction=direction, pnl_net=net, ts=now_dt, extra={"exit_reason": reason, "exit_price": fill_px})
+        self.save_state(now_dt=now_dt)
+
     def initialize_session(
         self,
         pdh_pdl_override: Optional[Dict[str, dict]] = None,
@@ -898,6 +1027,115 @@ class EquitySweepEngine:
 
         self._emit("PRE_MARKET_INITIALIZED", ts=ref)
         self.save_state(now_dt=ref)
+
+    def reconcile_after_outage(self, now_dt: Optional[datetime.datetime] = None, outage_sec: float = 0.0) -> bool:
+        """Reconciles broker positions/orderbook and optionally backfills missed 3m bars on FEED_RESUMED."""
+        ref = now_dt or _now_ist()
+        if self.simulation_clock or getattr(self.broker, "mode", "").upper() == "SIMULATION":
+            self.reconcile_required_after_outage = False
+            self.entry_blocked_unreconciled = False
+            return True
+
+        pos_status, _, _, all_positions = inspect_broker_exposure(self.broker)
+        try:
+            orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+        except Exception:
+            orders = None
+
+        if pos_status == "API_ERROR" or not isinstance(all_positions, list) or not isinstance(orders, list):
+            self.entry_blocked_unreconciled = True
+            self.reconcile_required_after_outage = True
+            self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="broker_api_unavailable", ts=ref)
+            self.save_state(now_dt=ref)
+            return False
+
+        if self.pending_limit is not None:
+            self.check_pending_limit_order(ref, bar_closed=False)
+
+        pos_map = {}
+        for p in all_positions:
+            if str(p.get("exchange", self.exchange)).upper() == self.exchange and str(p.get("product", "MIS")).upper() == "MIS":
+                q_val = int(float(p.get("quantity") or p.get("netqty") or p.get("net_quantity") or 0))
+                if q_val != 0:
+                    pos_map[str(p.get("symbol", "")).upper()] = p
+
+        if self.active_position is not None:
+            sym = self.active_position["symbol"].upper()
+            bp = pos_map.get(sym)
+            if bp is None or int(bp.get("quantity", 0) or 0) == 0:
+                self._finalize_closed_via_reconcile(ref, reason="RECONCILED_EXTERNAL_CLOSE")
+            else:
+                self.active_position["qty"] = abs(int(bp["quantity"]))
+                self.exit_submission_unknown = False
+        elif pos_map:
+            for sym in self.watchlist:
+                if sym in pos_map:
+                    bp = pos_map[sym]
+                    raw_qty = int(bp["quantity"])
+                    dir_u = "LONG" if raw_qty > 0 else "SHORT"
+                    avg_px = float(bp.get("average_price") or 0.0)
+                    if avg_px > 0.0:
+                        sl_px = round_to_tick(avg_px * (0.994 if dir_u == "LONG" else 1.006))
+                        self._activate_position_from_fill(
+                            symbol=sym,
+                            direction=dir_u,
+                            qty=abs(raw_qty),
+                            entry_price=avg_px,
+                            initial_sl=sl_px,
+                            target_price=None,
+                            level_id="OUTAGE_RECONCILED",
+                            level_tier=1,
+                            orderid="RECONCILED",
+                            ts=ref,
+                        )
+                        self._emit("OUTAGE_ADOPTED_BROKER_POSITION", symbol=sym, direction=dir_u, ts=ref)
+                    break
+
+        if outage_sec >= 60.0 and hasattr(self.broker, "fetch_intraday_history") and not (
+            getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()
+        ):
+            for sym in self.watchlist:
+                try:
+                    raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
+                    if raw_bars:
+                        self._replay_historical_bars(sym, raw_bars, ref)
+                except Exception:
+                    pass
+
+        self.reconcile_required_after_outage = False
+        self.entry_blocked_unreconciled = False
+        self._emit("OUTAGE_RECONCILED_OK", ts=ref, extra={"outage_sec": round(outage_sec, 1)})
+        self.save_state(now_dt=ref)
+        return True
+
+    def _finalize_closed_via_reconcile(self, now_dt: datetime.datetime, reason: str = "RECONCILED_CLOSE") -> None:
+        pos = self.active_position
+        if not pos:
+            return
+        sym = pos["symbol"]
+        direction = pos["direction"]
+        qty = int(pos["qty"])
+        entry_px = float(pos["entry_price"])
+        rec = reconcile_exit_before_submit(self.broker, sym, self.exchange, "SELL" if direction == "LONG" else "BUY", qty)
+        fill_px = float(rec.get("filled_avg_price") or (self.last_quotes.get(sym) or {}).get("ltp") or entry_px)
+        gross = ((fill_px - entry_px) * qty) if direction == "LONG" else ((entry_px - fill_px) * qty)
+        est_cost = round((entry_px + fill_px) * qty * (self.cost_buffer_pct / 200.0), 2)
+        net = round(gross - est_cost, 2)
+        self.daily_pnl = round(self.daily_pnl + net, 2)
+        self.trades_today += 1
+        self.active_position = None
+        self.exit_submission_unknown = False
+        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = EngineSubstate.DAILY_HALT
+        elif not self.simulation_clock and now_dt.time() >= self.window_end:
+            self.phase = EnginePhase.SESSION_HANDOVER
+            self.substate = None
+        else:
+            self.phase = EnginePhase.HUNTING_SETUP
+            self.substate = None
+        self._emit("POSITION_CLOSED", symbol=sym, direction=direction, pnl_net=net, ts=now_dt, extra={"exit_reason": reason, "exit_price": fill_px})
+        self.save_state(now_dt=now_dt)
         return True
 
     def _replay_historical_bars(self, sym: str, raw_bars: list, ref_dt: datetime.datetime) -> None:
@@ -911,6 +1149,7 @@ class EquitySweepEngine:
             parsed.append((ts, b))
         parsed.sort(key=lambda x: x[0])
         le = self.level_engines[sym]
+        existing_ts = {c.get("timestamp") for c in self.candles_by_sym[sym]}
         for ts, b in parsed:
             c3 = Candle3m(
                 timestamp=ts,
@@ -920,15 +1159,19 @@ class EquitySweepEngine:
                 close=float(b["close"]),
                 volume=float(b.get("volume", 0.0) or 0.0),
             )
-            le.on_3m_candle(c3, allow_auto_lock=not self.simulation_clock, publish_regime=False)
-            self.candles_by_sym[sym].append({
-                "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
-                "open": c3.open,
-                "high": c3.high,
-                "low": c3.low,
-                "close": c3.close,
-                "volume": c3.volume,
-            })
+            res = le.on_3m_candle(c3, allow_auto_lock=not self.simulation_clock, publish_regime=False)
+            ts_fmt = ts.strftime("%Y-%m-%d %H:%M:%S")
+            if res.get("added") and ts_fmt not in existing_ts:
+                existing_ts.add(ts_fmt)
+                self.candles_by_sym[sym].append({
+                    "timestamp": ts_fmt,
+                    "open": c3.open,
+                    "high": c3.high,
+                    "low": c3.low,
+                    "close": c3.close,
+                    "volume": c3.volume,
+                })
+        self.candles_by_sym[sym].sort(key=lambda c: c.get("timestamp", ""))
         if self.simulation_clock and not le.or_locked and le.or_bar_count > 0:
             le.lock_opening_range(reason="SIMULATION_INIT")
         le.publish_regime_state(write=True)
@@ -969,9 +1212,23 @@ class EquitySweepEngine:
             self.substate = EngineSubstate.DAILY_HALT
             return False, None, "DAILY_LIMIT_OR_LOSS_CAP"
 
+        # Reconciliation & feed-health guards
+        if self.entry_blocked_unreconciled or self.reconcile_required_after_outage or self.exit_submission_unknown:
+            self.phase = prev_phase
+            return False, None, "RECONCILIATION_REQUIRED"
+
         # Feed health & depth/spread check
         if not self.feed_health.is_live(sym):
             return False, None, "FEED_NOT_LIVE"
+
+        if (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION":
+            pos_st, signed_q, _, _ = inspect_broker_exposure(self.broker, symbol=sym, exchange=self.exchange)
+            if pos_st == "API_ERROR":
+                self.entry_blocked_unreconciled = True
+                return False, None, "BROKER_POSITION_API_UNAVAILABLE"
+            if pos_st == "OPEN" or signed_q != 0:
+                self.entry_blocked_unreconciled = True
+                return False, None, "BROKER_POSITION_ALREADY_OPEN"
         q = self.last_quotes.get(sym)
         if not isinstance(q, dict) or not q.get("valid_depth", False):
             if hasattr(self.broker, "fetch_on_demand_depth") and not (
@@ -1118,15 +1375,58 @@ class EquitySweepEngine:
         qty = int(plan["qty"])
 
         if plan["order_type"] == "LIMIT":
-            resp = self.broker.place_limit_order(
-                sym,
-                self.exchange,
-                action,
-                qty,
-                plan["limit_price"],
-                strategy=STRATEGY_NAME,
-            )
+            try:
+                resp = self.broker.place_limit_order(
+                    sym,
+                    self.exchange,
+                    action,
+                    qty,
+                    plan["limit_price"],
+                    strategy=STRATEGY_NAME,
+                )
+            except Exception:
+                resp = None
             if not resp or resp.get("status") != "success":
+                # Reconcile broker books in case LIMIT order actually reached broker despite dropped response
+                if (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION":
+                    pos_st, signed_q, avg_px, _ = inspect_broker_exposure(self.broker, symbol=sym, exchange=self.exchange)
+                    try:
+                        ob = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+                    except Exception:
+                        ob = None
+                    if pos_st == "OPEN" and signed_q != 0:
+                        self._activate_position_from_fill(
+                            symbol=sym, direction=direction, qty=abs(signed_q),
+                            entry_price=(avg_px or plan["limit_price"]), initial_sl=plan["initial_sl"],
+                            target_price=plan["target_price"], level_id=plan["level_id"],
+                            level_tier=plan["level_tier"], orderid="RECONCILED_LIMIT_FILL", ts=now_dt,
+                        )
+                        return True
+                    if isinstance(ob, list):
+                        for o in ob:
+                            if (
+                                str(o.get("symbol") or "").upper() == sym.upper()
+                                and str(o.get("action") or "").upper() == action
+                                and str(o.get("order_status") or "").lower() in ("open", "pending", "partial", "trigger pending")
+                            ):
+                                self.pending_limit = {
+                                    "orderid": str(o.get("orderid", "")),
+                                    "symbol": sym, "direction": direction, "qty": qty,
+                                    "limit_price": float(plan["limit_price"]), "initial_sl": float(plan["initial_sl"]),
+                                    "target_price": plan["target_price"], "level_id": plan["level_id"],
+                                    "level_tier": int(plan["level_tier"]), "bars_elapsed": 0,
+                                    "ttl_bars": self.limit_ttl_bars, "created_ts": now_dt.isoformat(),
+                                }
+                                self.phase = EnginePhase.SETUP_ARMED
+                                self.substate = EngineSubstate.PENDING_LIMIT
+                                self._emit("RECONCILED_PENDING_LIMIT_FROM_LOST_RESP", symbol=sym, direction=direction, ts=now_dt)
+                                self.save_state(now_dt=now_dt)
+                                return True
+                    if pos_st == "API_ERROR" or not isinstance(ob, list):
+                        self.entry_blocked_unreconciled = True
+                        self._emit("ENTRY_RECONCILE_REQUIRED", symbol=sym, direction=direction, reject_reason="lost_limit_resp_api_unavailable", ts=now_dt)
+                        self.save_state(now_dt=now_dt)
+                        return False
                 self.phase = EnginePhase.HUNTING_SETUP
                 self.substate = None
                 self._emit("ENTRY_ORDER_REJECTED", symbol=sym, direction=direction, reject_reason="LIMIT_ORDER_REJECTED", ts=now_dt)
@@ -1169,15 +1469,33 @@ class EquitySweepEngine:
             self.save_state(now_dt=now_dt)
             return True
 
-        resp = self.broker.place_market_order(
-            sym,
-            self.exchange,
-            action,
-            qty,
-            strategy=STRATEGY_NAME,
-            ltp=plan["planned_entry"],
-        )
+        try:
+            resp = self.broker.place_market_order(
+                sym,
+                self.exchange,
+                action,
+                qty,
+                strategy=STRATEGY_NAME,
+                ltp=plan["planned_entry"],
+            )
+        except Exception:
+            resp = None
         if not resp or resp.get("status") != "success":
+            if (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION":
+                pos_st, signed_q, avg_px, _ = inspect_broker_exposure(self.broker, symbol=sym, exchange=self.exchange)
+                if pos_st == "OPEN" and signed_q != 0:
+                    self._activate_position_from_fill(
+                        symbol=sym, direction=direction, qty=abs(signed_q),
+                        entry_price=(avg_px or plan["planned_entry"]), initial_sl=plan["initial_sl"],
+                        target_price=plan["target_price"], level_id=plan["level_id"],
+                        level_tier=plan["level_tier"], orderid="RECONCILED_MARKET_FILL", ts=now_dt,
+                    )
+                    return True
+                if pos_st == "API_ERROR":
+                    self.entry_blocked_unreconciled = True
+                    self._emit("ENTRY_RECONCILE_REQUIRED", symbol=sym, direction=direction, reject_reason="lost_market_resp_api_unavailable", ts=now_dt)
+                    self.save_state(now_dt=now_dt)
+                    return False
             self.phase = EnginePhase.HUNTING_SETUP
             self.substate = None
             self._emit("ENTRY_ORDER_REJECTED", symbol=sym, direction=direction, reject_reason="MARKET_ORDER_REJECTED", ts=now_dt)
@@ -1208,25 +1526,59 @@ class EquitySweepEngine:
         entry_px = float(pos["entry_price"])
         exit_action = "SELL" if direction == "LONG" else "BUY"
 
-        exit_resp = self.broker.place_market_order(
-            sym, self.exchange, exit_action, qty, strategy=STRATEGY_NAME, ltp=exit_ltp
-        )
-        ok_verified, verify_msg = _verify_protective_exit(
-            self.broker, sym, self.exchange, exit_resp, strategy=STRATEGY_NAME
-        )
-        if not ok_verified:
-            self._emit(
-                "EXIT_VERIFICATION_PENDING",
-                symbol=sym,
-                direction=direction,
-                reject_reason=verify_msg,
-                mfe_r=pos["mfe_r"],
-                mae_r=pos["mae_r"],
-                ts=now_dt,
-            )
+        rec = reconcile_exit_before_submit(self.broker, sym, self.exchange, exit_action, qty)
+        decision = rec["decision"]
+        if decision == "API_ERROR":
+            self.exit_submission_unknown = True
+            self._emit("EXIT_RECONCILE_DEFERRED", symbol=sym, direction=direction, reject_reason="broker_api_unavailable", mfe_r=pos["mfe_r"], mae_r=pos["mae_r"], ts=now_dt)
+            self.save_state(now_dt=now_dt)
             return False
-
-        fill_px = float((exit_resp or {}).get("fill_price") or exit_ltp or entry_px)
+        if decision == "WAIT_OPEN_EXIT":
+            oid_open = (rec.get("open_exit_order") or {}).get("orderid", "OPEN")
+            self.exit_submission_unknown = True
+            self._emit("EXIT_VERIFICATION_PENDING", symbol=sym, direction=direction, reject_reason=f"existing_open_exit_order:{oid_open}", mfe_r=pos["mfe_r"], mae_r=pos["mae_r"], ts=now_dt)
+            self.save_state(now_dt=now_dt)
+            return False
+        if decision == "ALREADY_FLAT":
+            fill_px = float(rec.get("filled_avg_price") or exit_ltp or entry_px)
+            verify_msg = "RECONCILED_BROKER_FLAT"
+        else:
+            eff_action = rec["effective_action"]
+            eff_qty = int(rec["effective_qty"] or qty)
+            try:
+                exit_resp = self.broker.place_market_order(
+                    sym, self.exchange, eff_action, eff_qty, strategy=STRATEGY_NAME, ltp=exit_ltp
+                )
+            except Exception as exc:
+                exit_resp = None
+                verify_msg = f"place_exception:{exc}"
+            if not exit_resp or exit_resp.get("status") != "success":
+                self.exit_submission_unknown = True
+                self._emit("EXIT_SUBMISSION_UNKNOWN", symbol=sym, direction=direction, reject_reason="exit_order_response_missing_or_rejected", mfe_r=pos["mfe_r"], mae_r=pos["mae_r"], ts=now_dt)
+                self.save_state(now_dt=now_dt)
+                return False
+            try:
+                ok_verified, verify_msg = _verify_protective_exit(
+                    self.broker, sym, self.exchange, exit_resp, strategy=STRATEGY_NAME
+                )
+            except Exception as exc:
+                ok_verified, verify_msg = False, f"verify_exception:{exc}"
+            if not ok_verified:
+                self.exit_submission_unknown = True
+                self._emit(
+                    "EXIT_VERIFICATION_PENDING",
+                    symbol=sym,
+                    direction=direction,
+                    reject_reason=verify_msg,
+                    mfe_r=pos["mfe_r"],
+                    mae_r=pos["mae_r"],
+                    ts=now_dt,
+                )
+                self.save_state(now_dt=now_dt)
+                return False
+            qty = eff_qty
+            fill_px = float((exit_resp or {}).get("fill_price") or exit_ltp or entry_px)
+        self.exit_submission_unknown = False
         gross = ((fill_px - entry_px) * qty) if direction == "LONG" else ((entry_px - fill_px) * qty)
         est_cost = round((entry_px + fill_px) * qty * (self.cost_buffer_pct / 200.0), 2)
         net = round(gross - est_cost, 2)
@@ -1329,13 +1681,16 @@ class EquitySweepEngine:
         cutoff_expired = (not self.simulation_clock) and (now_dt.time() >= self.window_end)
         if ttl_expired or cutoff_expired:
             cancel_resp = self.broker.cancel_order(oid, strategy=STRATEGY_NAME) if hasattr(self.broker, "cancel_order") else {}
-            # Re-query orderbook for authoritative partial fill count after cancel
+            # Re-query orderbook for authoritative partial fill or cancellation status before clearing pending_limit
+            cancel_ok = isinstance(cancel_resp, dict) and cancel_resp.get("status") == "success"
             final_filled = int((cancel_resp or {}).get("filled_quantity", 0) or 0)
             final_avg = float((cancel_resp or {}).get("average_price") or pl["limit_price"])
             post_orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+            post_status = ""
             if isinstance(post_orders, list):
                 for o in post_orders:
                     if str(o.get("orderid", "")) == oid:
+                        post_status = str(o.get("order_status", "") or "").lower()
                         final_filled = max(final_filled, int(o.get("filled_quantity", 0) or 0))
                         if float(o.get("average_price") or 0.0) > 0.0:
                             final_avg = float(o["average_price"])
@@ -1355,6 +1710,24 @@ class EquitySweepEngine:
                     ts=now_dt,
                 )
             else:
+                cancel_confirmed = (
+                    (cancel_ok and post_status in ("", "cancelled", "canceled", "rejected", "failed"))
+                    or (post_status in ("cancelled", "canceled", "rejected", "failed"))
+                ) and (isinstance(post_orders, list) or self.simulation_clock or getattr(self.broker, "mode", "").upper() == "SIMULATION")
+                if not cancel_confirmed or post_status in ("open", "pending", "partial", "trigger pending"):
+                    pl["cancel_requested"] = True
+                    self.phase = EnginePhase.SETUP_ARMED
+                    self.substate = EngineSubstate.PENDING_LIMIT
+                    self._emit(
+                        "LIMIT_CANCEL_UNCERTAIN_PRESERVED",
+                        symbol=sym,
+                        direction=pl["direction"],
+                        reject_reason=f"cancel_ok={cancel_ok},post_orders={'list' if isinstance(post_orders, list) else 'None'},post_status={post_status}",
+                        ts=now_dt,
+                    )
+                    self.save_state(now_dt=now_dt)
+                    return
+
                 self.pending_limit = None
                 self.phase = EnginePhase.SESSION_HANDOVER if cutoff_expired else EnginePhase.HUNTING_SETUP
                 self.substate = None
@@ -1394,10 +1767,16 @@ class EquitySweepEngine:
 
         if f_state == FEED_LIVE and isinstance(quote, dict) and float(quote.get("ltp", 0.0) or 0.0) > 0.0:
             self.last_quotes[sym] = quote
+            if self.feed_health.needs_reconciliation(sym):
+                outage_sec = self.feed_health.mark_reconciled(sym)
+                if not self.simulation_clock and getattr(self.broker, "mode", "").upper() != "SIMULATION":
+                    self.reconcile_after_outage(now_dt, outage_sec=outage_sec)
 
         if self.active_position and sym == self.active_position["symbol"]:
             if f_state == FEED_DEAD:
-                self._close_active_position("FAILSAFE_DEAD_FEED", float(self.active_position["entry_price"]), now_dt)
+                if (now_m - self._last_failsafe_exit_mono) >= 15.0:
+                    self._last_failsafe_exit_mono = now_m
+                    self._close_active_position("FAILSAFE_DEAD_FEED", float(self.active_position["entry_price"]), now_dt)
                 return
             if self.feed_health.is_live(sym) and isinstance(quote, dict):
                 self._manage_position_tick(float(quote["ltp"]), now_dt)
@@ -1658,6 +2037,10 @@ class EquitySweepEngine:
             self.check_pending_limit_order(now_dt, bar_closed=False)
 
         if now_t >= self.hard_exit_time:
+            if self.pending_limit is not None:
+                self.check_pending_limit_order(now_dt, bar_closed=False)
+                if self.pending_limit is not None:
+                    return False
             if self.active_position is not None:
                 sym = self.active_position["symbol"]
                 last_q = self.last_quotes.get(sym)
@@ -1665,12 +2048,14 @@ class EquitySweepEngine:
                 closed = self._close_active_position("HARD_FLATTEN_1330", exit_ltp, now_dt)
                 if not closed:
                     return False
+            if self.has_unresolved_exposure:
+                return False
             self.phase = EnginePhase.SESSION_HANDOVER
             self._emit("SESSION_HANDOVER_1330", ts=now_dt)
             self.save_state(now_dt=now_dt)
             return True
 
-        if now_t >= self.window_end and self.active_position is None and self.pending_limit is None:
+        if now_t >= self.window_end and not self.has_unresolved_exposure and not self.entry_blocked_unreconciled:
             self.phase = EnginePhase.SESSION_HANDOVER
             self._emit("SESSION_HANDOVER_1315_NO_POSITION", ts=now_dt)
             self.save_state(now_dt=now_dt)
@@ -1726,12 +2111,13 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
         loops = 0
 
         while True:
+          try:
             now = _now_ist()
             now_m = time.monotonic()
 
             if engine.check_session_handover(now):
                 break
-            if engine.phase == EnginePhase.SESSION_HANDOVER and engine.substate == EngineSubstate.DAILY_HALT:
+            if engine.phase == EnginePhase.SESSION_HANDOVER and engine.substate == EngineSubstate.DAILY_HALT and not engine.has_unresolved_exposure:
                 break
 
             # Passive quote streaming (allow_rest=False)
@@ -1800,6 +2186,14 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
                 break
 
             time.sleep(0.02 if config.MODE.upper() == "SIMULATION" else 1.5)
+          except Exception as loop_exc:
+            print(f"\n[LOOP EXCEPTION GUARD] Equity iteration error: {loop_exc} — preserving exposure & retrying in 5s.")
+            try:
+                engine._emit("LOOP_TRANSIENT_EXCEPTION", reject_reason=str(loop_exc), ts=_now_ist())
+                engine.save_state(now_dt=_now_ist())
+            except Exception:
+                pass
+            time.sleep(5.0)
     except KeyboardInterrupt:
         print("\n[USER INTERRUPT] Stopping Equity Sweep V2.1 Engine safely...")
     finally:

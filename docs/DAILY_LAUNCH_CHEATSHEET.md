@@ -1,6 +1,6 @@
 # Daily Launch & Operations Cheatsheet (All 3 Engines)
 
-Unified daily runbook for `option-trailing-algo` on branch `feat/eod-hardening-and-strategy-v2` covering **OpenAlgo**, **Options Momentum (`engines/options_momentum/engine.py`)**, **Cash Equity Intraday (`engines/equity_intraday/engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
+Unified daily runbook for `option-trailing-algo` on branch `feat/phase2-engine-alignment` covering **OpenAlgo**, **Options Momentum (`engines/options_momentum/engine.py`)**, **Cash Equity Intraday (`engines/equity_intraday/engine.py`)**, and **1-Lot Liquidity Sweep + VWAP (`engines/liquidity_vwap/live_runner.py`)**.
 
 ---
 
@@ -54,6 +54,10 @@ python3 morning_launch.py --attach
 
 ## 3. Standalone & Mid-Day Recovery Commands
 
+### Standalone & Mid-Day Recovery Commands
+
+- **Dedicated 2–15 min Internet Disconnect & Recovery Runbook:** [`docs/INTERNET_DISCONNECT_RECOVERY_GUIDE_HINGLISH.md`](./INTERNET_DISCONNECT_RECOVERY_GUIDE_HINGLISH.md)
+
 ### Add or Restart Only the 3rd Engine Without Touching Running Engines
 
 ```bash
@@ -83,7 +87,9 @@ python3 engines/liquidity_vwap/live_runner.py --index NIFTY --paper
 
 ## 4. Built-In Rate-Limit, Feed-Health & Risk Guardrails
 
-- **Fyers REST Protection (`broker_adapter.py`):**
+- **Fyers REST Protection & Bounded Connectivity (`broker_adapter.py`):**
+  - All broker REST calls share an `openalgo.api(..., timeout=8.0)` client (configurable via `OPENALGO_HTTP_TIMEOUT`), preventing the SDK's `120s` default from stalling engine loops or order reconciliation.
+  - WebSocket health (`is_ws_healthy()`) checks the SDK's live `connected` and `authenticated` flags, clears stale cached state on desync, and executes single-flight reconnects + generation-tracked subscription replay.
   - Primary live quotes read zero-REST from OpenAlgo WebSocket cache.
   - On a WebSocket miss or `> 30s` stale cache (when `allow_rest=True`), `get_quote()` makes at most **1 REST `multiquotes` probe**; if that fails or returns `ltp <= 0`, it triggers a **global `60s` cooldown** (`_rate_limit_until`) during which all REST polling (`multiquotes`, `history`) pauses and engines fall back to passive WebSocket cache (plus `< 10s` stale cache for monitoring only—never for order entry).
 - **WebSocket Feed Watchdog (`engines/liquidity_vwap/live_runner.py` & `engines/equity_intraday/engine.py`):**

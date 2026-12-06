@@ -113,6 +113,10 @@ EQUITY_PDH_PDL_CACHE_PATH = os.path.join(_REPO_DIR, "logs", "equity_pdh_pdl_cach
 EQUITY_STATE_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_state.json")
 MARKET_REGIME_STATE_PATH = os.path.join(_REPO_DIR, "logs", "market_regime_state.json")
 EQUITY_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_telemetry.jsonl")
+V3_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "v3_telemetry.jsonl")
+OPTIONS_ENABLE_MIDDAY_REASSESSMENT = (
+    os.getenv("OPTIONS_ENABLE_MIDDAY_REASSESSMENT", "FALSE").upper() == "TRUE"
+)
 
 MARKET_TREND_THRESHOLD_PCT = float(os.getenv("MARKET_TREND_THRESHOLD_PCT", "0.30"))
 STOCK_MIN_MOVE_PCT = float(os.getenv("STOCK_MIN_MOVE_PCT", "0.80"))
