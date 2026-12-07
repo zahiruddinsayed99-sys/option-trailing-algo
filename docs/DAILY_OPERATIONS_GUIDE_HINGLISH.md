@@ -264,10 +264,18 @@ Sabhi engines ke configured auto-square-off (`13:30 IST` Equity / `15:15 IST` Op
    Ab `[EOD COLLECT] ... Archive=` mein print hui **final** archive directory (`FINAL_ARCHIVE`) par integrity, broker snapshot aur logs verify karein:
    ```bash
    IST_DATE=$(TZ=Asia/Kolkata date +%Y-%m-%d)
-   ls -ld "logs/eod_archive/${IST_DATE}"*
-   FINAL_ARCHIVE=$(ls -1dt "logs/eod_archive/${IST_DATE}"* | head -n 1)
-   (cd "${FINAL_ARCHIVE}" && sha256sum -c SHA256SUMS)
-   cat "${FINAL_ARCHIVE}/broker_snapshot.json"
+   FINAL_ARCHIVE=""
+   if [ -n "${IST_DATE}" ]; then
+     ls -ld "logs/eod_archive/${IST_DATE}"*/ 2>/dev/null
+     FINAL_ARCHIVE=$(ls -1dt "logs/eod_archive/${IST_DATE}"*/ 2>/dev/null | head -n 1)
+   fi
+   if [ -n "${FINAL_ARCHIVE}" ] && [ -d "${FINAL_ARCHIVE}" ]; then
+     FINAL_ARCHIVE="${FINAL_ARCHIVE%/}"
+     (cd "${FINAL_ARCHIVE}" && sha256sum -c SHA256SUMS)
+     cat "${FINAL_ARCHIVE}/broker_snapshot.json"
+   else
+     echo "ERROR: No EOD archive directory found for ${IST_DATE:-UNSET}"
+   fi
    cat v3_paper_trades_log.csv
    cat equity_paper_trades_log.csv
    tail -n 30 logs/liquidity_vwap_telemetry.jsonl logs/equity_sweep_telemetry.jsonl logs/v3_telemetry.jsonl
