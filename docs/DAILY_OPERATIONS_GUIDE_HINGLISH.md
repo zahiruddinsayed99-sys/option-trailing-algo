@@ -86,24 +86,35 @@ Kuch bhi launch karne se **pehle** yeh sab checks `~/trading-projects/option-tra
    - **Failure condition:** Unapproved `.py` ya config file modification dikhna.
    - **Safe recovery:** Existing files ko clean/overwrite/reset kiye bina `No-Go` declare karein aur Owner review lein.
 
-4. **Check & Boot OpenAlgo Gateway aur Fyers connectivity verify karein (`09:05 IST`):**
-   Pehle existing `openalgo` session aur gateway HTTP health check karein:
+4. **Check & Boot OpenAlgo Gateway aur HTTP Reachability Verify Karein (`09:05 IST`):**
+   Pehle existing `openalgo` tmux session aur port `5000` par HTTP reachability check karein:
    ```bash
    date
    tmux has-session -t openalgo 2>/dev/null && echo "TMUX_OPENALGO_EXISTS" || echo "TMUX_OPENALGO_MISSING"
    curl -s -o /dev/null -w "%{http_code}\n" --max-time 2 http://127.0.0.1:5000/ || echo "DOWN"
    ```
-   - **If already healthy (`TMUX_OPENALGO_EXISTS` aur HTTP `200`/`3xx`/`4xx`):** Running gateway ko **bilkul retain karein** (koi `kill-session` na chalayein); verify karne ke liye `tmux attach -t openalgo` se output dekh kar `Ctrl+B`, `D` se detach karein.
-   - **Sirf agar session missing ho (`TMUX_OPENALGO_MISSING`):** Fresh gateway start karein:
+   *(Note: HTTP `2xx`/`3xx`/`4xx` response sirf yeh prove karta hai ki port `5000` par server **HTTP reachable** hai — yeh gateway ki complete health ya Fyers broker authentication prove **nahi** karta. Step 5 mein Fyers login aur Analyze Mode alag se verify karna mandatory hai.)*
+
+   Dono signals (`tmux` session + HTTP status) ke basis par action lein:
+
+   | `tmux` Session | HTTP (`127.0.0.1:5000`) | Required Action |
+   |---|---|---|
+   | **Exists** (`TMUX_OPENALGO_EXISTS`) | **Reachable** (`200`/`3xx`/`4xx`) | Running gateway ko **bilkul retain karein** (koi `kill-session` na chalayein); `tmux attach -t openalgo` se inspect karke `Ctrl+B`, `D` se detach karein, aur Step 5 mein Fyers login alag se verify karein. |
+   | **Missing** (`TMUX_OPENALGO_MISSING`) | **Reachable** (`200`/`3xx`/`4xx`) | **Duplicate gateway start na karein!** Iska matlab hai ek independent/manual OpenAlgo ya port-5000 process pehle se chal raha hai. Pehle existing process inspect karein (`ss -tulpn '( sport = :5000 )'` aur `pgrep -fa app.py`) aur Step 5 se Fyers login/auth verify karein. |
+   | **Missing** (`TMUX_OPENALGO_MISSING`) | **Down** (`DOWN` / `000`) | Pehle confirm karein ki port `5000` free hai (`ss -tulpn '( sport = :5000 )'` aur `pgrep -fa app.py` empty hon), phir hi niche diya **Fresh Start** command chalayein. |
+   | **Exists** (`TMUX_OPENALGO_EXISTS`) | **Down** (`DOWN` / `000`) | `tmux attach -t openalgo` / pane logs aur running process inspect karein; issue confirm hone par hi controlled recovery restart karein. |
+
+   - **Fresh Start (sirf `TMUX_OPENALGO_MISSING` + `DOWN` aur port `5000` free hone par):**
      ```bash
+     ss -tulpn | grep :5000 || echo "PORT_5000_FREE"
      tmux new-session -d -s openalgo -c ~/trading-projects/openalgo "source venv/bin/activate && python3 app.py; exec bash"
      tmux attach -t openalgo
      ```
-   - **Controlled Recovery Restart (sirf jab gateway stuck/unhealthy ho):** Pehle `tmux attach -t openalgo` / pane logs inspect karein; issue confirm hone par hi controlled recovery ke roop mein `tmux kill-session -t openalgo` chalakar port/process clear verify karne ke baad upar wale `tmux new-session` command se clean restart karein.
-   - **Purpose:** Healthy OpenAlgo gateway retain karna ya missing/verified-unhealthy gateway ko safely start/recover karna (`tmux` `openalgo` session mein).
-   - **Expected output:** `Running on http://127.0.0.1:5000` (aur HTTP check par `2xx`/`3xx`/`4xx`); phir `Ctrl+B`, `D` se safely detach karein.
-   - **Failure condition:** Port conflict, Python traceback, ya gateway URL `DOWN`/unreachable.
-   - **Safe recovery:** Gateway logs inspect karein; duplicate gateway process launch na karein aur healthy gateway ko unnecessarily restart na karein.
+   - **Controlled Recovery Restart (sirf `TMUX_OPENALGO_EXISTS` + `DOWN`/stuck confirm hone par):** Pehle `tmux attach -t openalgo` / pane logs inspect karein; stuck/crashed confirm hone par hi controlled recovery ke roop mein `tmux kill-session -t openalgo` chalakar port `5000` aur process clear verify karne ke baad upar wale `tmux new-session` command se clean restart karein.
+   - **Purpose:** Existing OpenAlgo process ko safe retain/inspect karna aur sirf confirmed free port par gateway safely start/recover karna (`tmux` `openalgo` session mein).
+   - **Expected output:** `Running on http://127.0.0.1:5000` (aur HTTP check par `2xx`/`3xx`/`4xx` = **HTTP reachable**); phir `Ctrl+B`, `D` se safely detach karein aur Step 5 par Fyers authentication verify karein.
+   - **Failure condition:** Port conflict (`Address already in use`), Python traceback, `TMUX_OPENALGO_MISSING` ke bawajood port occupied hona, ya gateway URL `DOWN`/unreachable.
+   - **Safe recovery:** Running process/logs inspect karein; HTTP reachable hone par kabhi duplicate gateway process launch na karein aur healthy gateway ko unnecessarily restart na karein.
 
 5. **Confirm Analyze / Paper mode:**  
    Browser mein `http://127.0.0.1:5000` kholein, Fyers login successful confirm karein, aur verify karein ki **Analyze Mode** active hai (`config.py` mein `MODE="OPENALGO"` Analyze Mode ke through paper routing karta hai; `LIQUIDITY_VWAP_PAPER_MODE` aur `EQUITY_PAPER_MODE` defaults `TRUE` rahein).
@@ -186,7 +197,7 @@ cd ~/trading-projects/option-trailing-algo
 
 ---
 
-### C. During Market Hours (`09:15–15:20 IST`)
+### C. During Market Hours (`09:15–15:20 IST`, Active Strategy Square-Off Window)
 
 > **`09:15–09:30 IST` Initial Observation & Cooldown Rule:** Options Momentum 3m bars hydrate karta hai, Cash Equity session VWAP/Freeze Box observe karta hai, aur LIQ_VWAP opening cooldown mein rehta hai. **Is `09:15–09:30 IST` window mein manual ya forced entry bilkul na karein.**
 
@@ -211,9 +222,9 @@ Agar market hours mein koi critical issue aaye:
 
 ---
 
-### D. End-of-Day Audit & Archival (`15:20+ IST`, After Market Closure)
+### D. End-of-Day Audit & Archival (`15:20+ IST`, Post-Engine-Square-Off / Pre-Market-Close Collection)
 
-Sabhi engines ke square-off (`13:30` Equity / `15:15` Options & LIQ_VWAP) aur EOD handover complete hone ke baad, `algo_sess0` stop karne se **pehle**:
+Sabhi engines ke configured auto-square-off (`13:30 IST` Equity / `15:15 IST` Options & LIQ_VWAP) complete hone ke baad `15:20+ IST` par EOD evidence collection start hota hai. **Dhyan rahe:** `15:20 IST` engine square-off ke baad ka samay hai, **exchange market closure nahi** — NSE regular market close **Equity: `15:30 IST`** aur **Equity Derivatives: `15:40 IST`** par hota hai. `algo_sess0` stop karne se **pehle** aur final post-close check ke saath niche diye gaye steps follow karein:
 
 ```bash
 cd ~/trading-projects/option-trailing-algo
@@ -238,7 +249,7 @@ tail -n 30 logs/liquidity_vwap_telemetry.jsonl logs/equity_sweep_telemetry.jsonl
 - **Failure condition:** Kisi file par `FAILED` checksum, `"broker_status": "NOT_VERIFIED"`, ya non-empty `open_positions`/`open_orders`.
 - **Safe recovery:** `algo_sess0` kill na karein; OpenAlgo position/order book reconcile karein aur discrepancy Project Owner ko escalate karein.
 
-Checklist before closing `algo_sess0`:
+Checklist before closing `algo_sess0` *(engine square-off `13:30`/`15:15 IST` vs NSE close `15:30 IST` Equity / `15:40 IST` Derivatives dhyan mein rakhein; agar exchange close tak wait karna ho toh `15:30/15:40 IST` ke baad final confirmation ke saath band karein)*:
 - [ ] EOD archive (`logs/eod_archive/<IST_DATE>/`) successfully complete hua (`manifest.json` + `SHA256SUMS` match `OK`).
 - [ ] `broker_snapshot.json` aur OpenAlgo UI dono mein broker state `VERIFIED_FLAT` hai (`NOT_VERIFIED` nahi, zero open positions, zero unintended pending orders).
 - [ ] Teeno engines ke results **separately** record aur verify hue hain.
@@ -276,11 +287,11 @@ Checklist before closing `algo_sess0`:
 | Time (IST) | Action | Command |
 |---|---|---|
 | `09:00–09:15` | Repo & checksum verify | `git branch --show-current`, `git rev-parse HEAD`, `sha256sum -c backups/baseline_2026-12-07_round6b/SHA256SUMS.txt` |
-| `09:05` | OpenAlgo gateway check/start | `tmux has-session -t openalgo` + `curl ... http://127.0.0.1:5000/` -> healthy ho toh retain; missing ho toh `tmux new-session -d -s openalgo ... python3 app.py`; login + Analyze Mode verify *(restart sirf unhealthy gateway recovery ke liye)* |
+| `09:05` | OpenAlgo gateway check/start | `tmux has-session -t openalgo` + `curl ... http://127.0.0.1:5000/` -> `Exists+Reachable`: retain; `Missing+Reachable`: existing process inspect karein (duplicate start na karein); `Missing+DOWN` (port `5000` free confirm): `tmux new-session -d -s openalgo ... python3 app.py`; `Exists+DOWN`: logs inspect / controlled recovery; Step 5 mein Fyers login + Analyze Mode alag verify karein |
 | `09:10–09:15` | Pre-launch checks | `python3 engines/liquidity_vwap/forward_test_runner.py` & `python3 morning_launch.py --dry-run` |
 | `09:10–09:15` | Master launch (once) | `python3 morning_launch.py --attach` |
 | `Market Hours` | Health monitoring | `./status.sh` |
-| `15:20+` | EOD collect & hash audit | `./collect_eod.sh` -> `IST_DATE=$(TZ=Asia/Kolkata date +%Y-%m-%d)`, `(cd "logs/eod_archive/${IST_DATE}" && sha256sum -c SHA256SUMS)`, `cat "logs/eod_archive/${IST_DATE}/broker_snapshot.json"` |
+| `15:20+` *(post-square-off / pre-close; NSE close `15:30` EQ / `15:40` F&O)* | EOD collect & hash audit | `./collect_eod.sh` -> `IST_DATE=$(TZ=Asia/Kolkata date +%Y-%m-%d)`, `(cd "logs/eod_archive/${IST_DATE}" && sha256sum -c SHA256SUMS)`, `cat "logs/eod_archive/${IST_DATE}/broker_snapshot.json"` |
 | `After Audit` | Stop engine windows | `tmux kill-session -t algo_sess0` *(positions close nahi karta; `openalgo` gateway chalta rehta hai)* |
 
 ### `tmux` Essential Shortcuts
