@@ -1,13 +1,15 @@
-"""Hardened isolated storage, symlink/traversal guards, locking, and crash recovery."""
+"""Hardened isolated storage, symlink/traversal guards, PID-safe locking, and crash recovery."""
 
 from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import uuid
@@ -48,6 +50,45 @@ def _assert_no_symlinks_on_path(path: str, stop_at: Optional[str] = None) -> Non
         cur = parent
 
 
+def _is_process_alive(pid: int) -> Optional[bool]:
+    """Checks whether an OS process with `pid` is alive on the local host.
+
+    Returns True if alive, False if definitively dead/absent, or None if indeterminate.
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":  # pragma: no cover - exercised on Windows
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            err = kernel32.GetLastError()
+            if err == 5:  # ERROR_ACCESS_DENIED -> process exists
+                return True
+            if err == 87:  # ERROR_INVALID_PARAMETER -> PID does not exist
+                return False
+            return None
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return None
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+
+
 def create_shadow_logger(log_dir: str, name: str = "shadow_observer.p1") -> logging.Logger:
     """Creates an isolated logger writing only inside shadow_data/p1/logs."""
     _assert_no_symlinks_on_path(log_dir)
@@ -79,7 +120,7 @@ def create_shadow_logger(log_dir: str, name: str = "shadow_observer.p1") -> logg
 
 
 class ShadowStorage:
-    """Atomic, symlink-safe, locked, recoverable persistence for P1 Shadow Observer."""
+    """Atomic, symlink-safe, PID-locked, recoverable persistence for P1 Shadow Observer."""
 
     def __init__(self, cfg: ShadowObserverConfig) -> None:
         self.cfg = cfg
@@ -128,12 +169,124 @@ class ShadowStorage:
             raise ValueError(f"Invalid target path equal to root directory: {target_path!r}")
         return abs_target
 
+    @staticmethod
+    def _read_lock_metadata(path: str) -> Optional[Dict[str, Any]]:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    def _try_reclaim_dead_lock(self, expected_token: str, expected_pid: int) -> bool:
+        """Safely removes a confirmed-stale lockfile using an exclusive reclaim guard."""
+        reclaim_path = f"{self.lock_path}.reclaim"
+        self._assert_contained_target(reclaim_path)
+        reclaim_token = uuid.uuid4().hex
+        try:
+            rfd = os.open(reclaim_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            try:
+                os.write(
+                    rfd,
+                    json.dumps({"pid": os.getpid(), "token": reclaim_token}).encode("utf-8"),
+                )
+            finally:
+                os.close(rfd)
+        except FileExistsError:
+            # Clean abandoned reclaim guard only if its owner PID is dead
+            r_meta = self._read_lock_metadata(reclaim_path)
+            if r_meta and _is_process_alive(int(r_meta.get("pid", 0) or 0)) is False:
+                try:
+                    os.remove(reclaim_path)
+                except OSError:
+                    pass
+            return False
+
+        try:
+            cur_meta = self._read_lock_metadata(self.lock_path)
+            if cur_meta is None:
+                return False
+            if cur_meta.get("lock_token") != expected_token:
+                return False
+            if _is_process_alive(expected_pid) is not False:
+                return False
+            os.remove(self.lock_path)
+            return True
+        except OSError:
+            return False
+        finally:
+            r_cur = self._read_lock_metadata(reclaim_path)
+            if r_cur and r_cur.get("token") == reclaim_token:
+                try:
+                    os.remove(reclaim_path)
+                except OSError:
+                    pass
+
     @contextlib.contextmanager
-    def _locked_transaction(self) -> Iterator[None]:
+    def _excl_lock_transaction(self, acquire_timeout_sec: Optional[float] = None) -> Iterator[None]:
+        """Owner-aware O_EXCL lockfile protocol; never breaks active locks by elapsed age."""
+        timeout_s = (
+            float(acquire_timeout_sec)
+            if acquire_timeout_sec is not None
+            else float(self.cfg.lock_acquire_timeout_sec)
+        )
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        local_host = socket.gethostname()
+        my_token = uuid.uuid4().hex
+        acquired = False
+
+        while not acquired:
+            try:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                try:
+                    payload = {
+                        "pid": os.getpid(),
+                        "tid": threading.get_ident(),
+                        "host": local_host,
+                        "lock_token": my_token,
+                        "acquired_at_epoch": time.time(),
+                    }
+                    os.write(fd, json.dumps(payload).encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                acquired = True
+            except FileExistsError:
+                info = self._read_lock_metadata(self.lock_path)
+                if info is not None and info.get("host") == local_host:
+                    owner_pid = int(info.get("pid", 0) or 0)
+                    owner_token = str(info.get("lock_token") or "")
+                    alive = _is_process_alive(owner_pid)
+                    if alive is False and owner_token:
+                        if self._try_reclaim_dead_lock(owner_token, owner_pid):
+                            continue
+                if time.monotonic() >= deadline:
+                    owner_desc = (
+                        f"PID {info.get('pid')} on {info.get('host')}"
+                        if isinstance(info, dict)
+                        else "unreadable/initializing owner"
+                    )
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s:.2f}s waiting for active shadow storage lock ({owner_desc})"
+                    )
+                time.sleep(0.01)
+
+        try:
+            yield
+        finally:
+            cur = self._read_lock_metadata(self.lock_path)
+            if cur is not None and cur.get("lock_token") == my_token:
+                try:
+                    os.remove(self.lock_path)
+                except OSError:
+                    pass
+
+    @contextlib.contextmanager
+    def _locked_transaction(self, acquire_timeout_sec: Optional[float] = None) -> Iterator[None]:
         """Provides in-process + cross-process serialization for state & JSONL updates."""
         with self._io_lock:
             self._assert_contained_target(self.lock_path)
-            if fcntl is not None:
+            if fcntl is not None and not self.cfg.force_excl_lock:
                 with open(self.lock_path, "a+", encoding="utf-8") as lf:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
                     try:
@@ -141,27 +294,8 @@ class ShadowStorage:
                     finally:
                         fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
             else:
-                acquired = False
-                deadline = time.monotonic() + 10.0
-                while not acquired:
-                    try:
-                        fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-                        os.close(fd)
-                        acquired = True
-                    except FileExistsError:
-                        if time.monotonic() >= deadline:
-                            try:
-                                os.remove(self.lock_path)
-                            except OSError:
-                                pass
-                        time.sleep(0.01)
-                try:
+                with self._excl_lock_transaction(acquire_timeout_sec=acquire_timeout_sec):
                     yield
-                finally:
-                    try:
-                        os.remove(self.lock_path)
-                    except OSError:
-                        pass
 
     def _cleanup_orphaned_temps(self) -> None:
         for dir_path in (self.snapshots_dir, self.reports_dir, self.state_dir):
@@ -210,6 +344,36 @@ class ShadowStorage:
             "partial_failures": [],
         }
 
+    def _read_valid_jsonl_records_unlocked(self) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+        """Reads valid classification records from JSONL; reports if any corrupt/partial lines existed."""
+        records: Dict[str, Dict[str, Any]] = {}
+        had_corrupt = False
+        if not os.path.isfile(self.history_jsonl_path) or os.path.islink(self.history_jsonl_path):
+            return records, False
+        try:
+            with open(self.history_jsonl_path, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        had_corrupt = True
+                        continue
+                    if not isinstance(rec, dict):
+                        had_corrupt = True
+                        continue
+                    inst = str(rec.get("instrument", "")).upper()
+                    t_date = str(rec.get("trading_date", ""))
+                    if not inst or not t_date:
+                        had_corrupt = True
+                        continue
+                    records[f"{inst}:{t_date}"] = rec
+        except Exception:
+            had_corrupt = True
+        return records, had_corrupt
+
     def _rebuild_state_from_disk(self) -> Dict[str, Any]:
         """Rebuilds index state from persisted snapshot files and valid JSONL records."""
         rebuilt = self._empty_state()
@@ -231,8 +395,6 @@ class ShadowStorage:
                         continue
                     payload_for_hash = dict(data)
                     payload_for_hash.pop("collected_at_ist", None)
-                    import hashlib
-
                     c_hash = hashlib.sha256(
                         json.dumps(payload_for_hash, sort_keys=True, default=str).encode("utf-8")
                     ).hexdigest()
@@ -250,31 +412,14 @@ class ShadowStorage:
                 except Exception:
                     continue
 
-        if os.path.isfile(self.history_jsonl_path) and not os.path.islink(self.history_jsonl_path):
-            try:
-                with open(self.history_jsonl_path, "r", encoding="utf-8") as f:
-                    for raw_line in f:
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            rec = json.loads(line)
-                        except Exception:
-                            continue
-                        if not isinstance(rec, dict):
-                            continue
-                        inst = str(rec.get("instrument", "")).upper()
-                        t_date = str(rec.get("trading_date", ""))
-                        if not inst or not t_date:
-                            continue
-                        key = f"{inst}:{t_date}"
-                        rebuilt["session_classifications"][key] = rec
-                        if rec.get("regime") and rec.get("regime") != "INSUFFICIENT DATA":
-                            if t_date not in rebuilt["eligible_sessions"]:
-                                rebuilt["eligible_sessions"].append(t_date)
-                rebuilt["eligible_sessions"].sort()
-            except Exception:
-                pass
+        jsonl_recs, _ = self._read_valid_jsonl_records_unlocked()
+        for key, rec in jsonl_recs.items():
+            rebuilt["session_classifications"][key] = rec
+            t_date = str(rec.get("trading_date", ""))
+            if rec.get("regime") and rec.get("regime") != "INSUFFICIENT DATA":
+                if t_date and t_date not in rebuilt["eligible_sessions"]:
+                    rebuilt["eligible_sessions"].append(t_date)
+        rebuilt["eligible_sessions"].sort()
         return rebuilt
 
     def _load_or_recover_state_unlocked(self) -> Dict[str, Any]:
@@ -311,7 +456,7 @@ class ShadowStorage:
             self._atomic_write_json(self.state_path, state)
 
     def reconcile_from_disk(self) -> Dict[str, Any]:
-        """Reconciles state index with persisted snapshots/JSONL after interrupted runs."""
+        """Bidirectionally reconciles state index, snapshots, and JSONL after interrupted runs."""
         with self._locked_transaction():
             self._cleanup_orphaned_temps()
             cur = self._load_or_recover_state_unlocked()
@@ -324,6 +469,22 @@ class ShadowStorage:
                     cur["eligible_sessions"].append(dt)
             cur["eligible_sessions"].sort()
             self._atomic_write_json(self.state_path, cur)
+
+            # Repair JSONL if it had partial/corrupt trailing lines or missed a state classification
+            jsonl_recs, had_corrupt = self._read_valid_jsonl_records_unlocked()
+            state_cls = cur.get("session_classifications", {})
+            missing_in_jsonl = [k for k in state_cls if k not in jsonl_recs]
+            if had_corrupt or missing_in_jsonl:
+                merged_jsonl = dict(jsonl_recs)
+                for k in missing_in_jsonl:
+                    merged_jsonl[k] = state_cls[k]
+                lines = [
+                    json.dumps(merged_jsonl[k], ensure_ascii=False)
+                    for k in sorted(merged_jsonl)
+                ]
+                content = ("\n".join(lines) + "\n") if lines else ""
+                self._atomic_write_text(self.history_jsonl_path, content)
+
             return cur
 
     def record_partial_failure(

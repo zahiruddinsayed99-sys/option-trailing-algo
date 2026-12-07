@@ -21,6 +21,7 @@ from shadow_observer import (
     ShadowObserverConfig,
     ShadowObserverController,
 )
+from shadow_observer.collectors import EODSnapshotCollector
 from shadow_observer.config import IST
 from shadow_observer.models import (
     REGIME_HIGH_VOL,
@@ -377,9 +378,10 @@ class TestShadowObserverP1(unittest.TestCase):
         self.provider.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84150.0))
 
         ctrl1 = ShadowObserverController(self.provider, self.cfg)
-        e1 = ctrl1.collect_eod("2026-12-07")
+        eod_ref = datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30")
+        e1 = ctrl1.collect_eod("2026-12-07", reference_now_ist=eod_ref)
         self.assertEqual(e1["NIFTY"]["status"], "SAVED")
-        e2 = ctrl1.collect_eod("2026-12-07")
+        e2 = ctrl1.collect_eod("2026-12-07", reference_now_ist=eod_ref)
         self.assertEqual(e2["NIFTY"]["status"], "DUPLICATE_IDENTICAL")
 
         # Simulate restart: new controller instance with empty provider for EOD reads persisted disk EOD
@@ -737,7 +739,8 @@ class TestShadowObserverP1(unittest.TestCase):
         nifty_cls = out["session_report"]["instruments"]["NIFTY"]["classification"]
         self.assertEqual(nifty_cls["regime"], REGIME_NORMAL_VOL)
         self.assertEqual(nifty_cls["confidence"], "HIGH")
-        self.assertEqual(nifty_cls["independent_families_count"], 5)
+        self.assertEqual(nifty_cls["distinct_families_count"], 5)
+        self.assertIn("not assumed statistically independent", nifty_cls["confidence_explanation"])
         fam_map = {f["family_id"]: f["vote"] for f in nifty_cls["family_votes"]}
         self.assertEqual(fam_map["MORNING_INTRADAY_VOL"], "HIGH")
         self.assertEqual(fam_map["OPENING_GAP"], "NORMAL")
@@ -832,6 +835,335 @@ class TestShadowObserverP1(unittest.TestCase):
         self.assertEqual(res2["session_report"]["instruments"]["NIFTY"]["record_status"], "DUPLICATE_SKIPPED")
         self.assertEqual(res2["experiment_summary"]["eligible_sessions_completed"], 1)
         ctrl2.close()
+
+    def test_23_default_cli_and_omitted_reference_timestamp_enforces_freshness(self) -> None:
+        import io
+        import subprocess
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        import shadow_observer.controller as ctrl_mod
+        import shadow_observer.validator as val_mod
+
+        fixture_dir = os.path.join(self.tmp_dir.name, "cli_fixtures")
+        os.makedirs(os.path.join(fixture_dir, "eod"), exist_ok=True)
+        os.makedirs(os.path.join(fixture_dir, "morning"), exist_ok=True)
+
+        def _write_eod_json(t_date: str) -> None:
+            payload = {
+                "instrument": "NIFTY",
+                "trading_date": t_date,
+                "source_timestamp_ist": f"{t_date}T15:30:00+05:30",
+                "index_open": 26000.0,
+                "index_high": 26150.0,
+                "index_low": 25920.0,
+                "index_close": 26080.0,
+                "india_vix": 14.2,
+                "india_vix_prev_close": 13.9,
+                "atm_iv_pct": 14.5,
+                "bars": [
+                    {"timestamp_ist": f"{t_date}T15:00:00+05:30", "open": 26050, "high": 26070, "low": 26040, "close": 26060},
+                    {"timestamp_ist": f"{t_date}T15:03:00+05:30", "open": 26060, "high": 26080, "low": 26055, "close": 26072},
+                    {"timestamp_ist": f"{t_date}T15:06:00+05:30", "open": 26072, "high": 26085, "low": 26068, "close": 26080},
+                ],
+            }
+            with open(os.path.join(fixture_dir, "eod", f"NIFTY_{t_date}.json"), "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+        def _write_morning_json(t_date: str, ts_hhmm: str = "09:27:00") -> None:
+            payload = {
+                "instrument": "NIFTY",
+                "trading_date": t_date,
+                "source_timestamp_ist": f"{t_date}T{ts_hhmm}+05:30",
+                "open_price": 26140.0,
+                "morning_high": 26165.0,
+                "morning_low": 26120.0,
+                "morning_price": 26155.0,
+                "india_vix": 14.4,
+                "atm_iv_pct": 14.7,
+                "atm_ce_premium": 180.0,
+                "atm_pe_premium": 170.0,
+                "bars": [
+                    {"timestamp_ist": f"{t_date}T09:15:00+05:30", "open": 26140, "high": 26150, "low": 26130, "close": 26145},
+                    {"timestamp_ist": f"{t_date}T09:18:00+05:30", "open": 26145, "high": 26160, "low": 26140, "close": 26150},
+                    {"timestamp_ist": f"{t_date}T09:21:00+05:30", "open": 26150, "high": 26165, "low": 26145, "close": 26155},
+                ],
+            }
+            with open(os.path.join(fixture_dir, "morning", f"NIFTY_{t_date}.json"), "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+
+        # 1. Real unpatched CLI subprocess execution on an old 2026-12-01 EOD / 2026-12-02 morning fixture
+        #    proves default wall-clock IST timestamp is generated inside main() and rejects stale snapshots.
+        _write_eod_json("2026-12-01")
+        _write_morning_json("2026-12-02", "09:27:00")
+        cli_root_stale = os.path.join(self.tmp_dir.name, "cli_real_stale")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "shadow_observer.controller",
+                "--fixture-dir",
+                fixture_dir,
+                "--eod-date",
+                "2026-12-01",
+                "--morning-date",
+                "2026-12-02",
+                "--data-root",
+                cli_root_stale,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cli_report_stale = json.loads(proc.stdout)
+        self.assertEqual(cli_report_stale["instruments"]["NIFTY"]["validation"]["status_code"], "STALE_DATA")
+        self.assertEqual(cli_report_stale["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+        # 2. Simulate CLI main() running at 2026-12-08 09:28:00 IST with NO explicit reference_now_ist:
+        fixed_now = datetime.datetime.fromisoformat("2026-12-08T09:28:00+05:30")
+
+        class _FakeDateTimeModule:
+            date = datetime.date
+            time = datetime.time
+            timedelta = datetime.timedelta
+            timezone = datetime.timezone
+
+            class datetime(datetime.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return fixed_now if tz is None else fixed_now.astimezone(tz)
+
+        _write_eod_json("2026-12-07")
+        _write_morning_json("2026-12-08", "09:27:00")
+        cli_root_ok = os.path.join(self.tmp_dir.name, "cli_ok")
+        with (
+            patch.object(ctrl_mod, "datetime", _FakeDateTimeModule),
+            patch.object(val_mod, "datetime", _FakeDateTimeModule),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "shadow_observer.controller",
+                    "--fixture-dir",
+                    fixture_dir,
+                    "--eod-date",
+                    "2026-12-07",
+                    "--morning-date",
+                    "2026-12-08",
+                    "--data-root",
+                    cli_root_ok,
+                ],
+            ),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ctrl_mod.main()
+            self.assertEqual(rc, 0)
+            out_ok = json.loads(buf.getvalue())
+            self.assertEqual(out_ok["instruments"]["NIFTY"]["classification"]["regime"], REGIME_NORMAL_VOL)
+            self.assertEqual(out_ok["instruments"]["NIFTY"]["morning_snapshot"]["collected_at_ist"], fixed_now.isoformat())
+
+        # 3. Same clock (2026-12-08 09:28:00 IST), omitted reference_now_ist:
+        #    - Stale EOD (2026-12-03 -> >4 days) rejected as STALE_DATA
+        #    - Stale Morning (09:21:00 -> 420s > 300s) rejected as STALE_DATA
+        _write_eod_json("2026-12-03")
+        with (
+            patch.object(ctrl_mod, "datetime", _FakeDateTimeModule),
+            patch.object(val_mod, "datetime", _FakeDateTimeModule),
+        ):
+            ctrl = ShadowObserverController(
+                StaticFixtureProvider(fixture_dir),
+                ShadowObserverConfig(data_root=os.path.join(self.tmp_dir.name, "omitted_ref_eod")),
+            )
+            res_stale_eod = ctrl.run_morning_session("2026-12-08", "2026-12-03")
+            self.assertEqual(res_stale_eod["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "STALE_DATA")
+            self.assertEqual(res_stale_eod["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+            ctrl.close()
+
+            _write_morning_json("2026-12-08", "09:21:00")
+            ctrl_m = ShadowObserverController(
+                StaticFixtureProvider(fixture_dir),
+                ShadowObserverConfig(data_root=os.path.join(self.tmp_dir.name, "omitted_ref_morn")),
+            )
+            res_stale_morn = ctrl_m.run_morning_session("2026-12-08", "2026-12-07")
+            self.assertEqual(res_stale_morn["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "STALE_DATA")
+            self.assertEqual(res_stale_morn["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+            ctrl_m.close()
+
+    def test_24_excl_lockfile_concurrency_active_over_10s_and_dead_pid_recovery(self) -> None:
+        import socket
+        import subprocess
+        import time
+        from dataclasses import replace
+        from shadow_observer.storage import ShadowStorage
+
+        excl_cfg = replace(
+            self.cfg,
+            data_root=os.path.join(self.tmp_dir.name, "excl_lock_p1"),
+            force_excl_lock=True,
+            lock_acquire_timeout_sec=10.0,
+        )
+        storage = ShadowStorage(excl_cfg)
+
+        # A. Active lock held >10s (25s old) by a live PID must NOT be broken/deleted
+        live_lock_payload = {
+            "pid": os.getpid(),
+            "tid": 999999,
+            "host": socket.gethostname(),
+            "lock_token": "live-owner-over-10s",
+            "acquired_at_epoch": time.time() - 25.0,
+        }
+        with open(storage.lock_path, "w", encoding="utf-8") as f:
+            json.dump(live_lock_payload, f)
+        try:
+            with self.assertRaises(TimeoutError):
+                with storage._locked_transaction(acquire_timeout_sec=0.25):
+                    pass  # pragma: no cover
+            # Verify live owner's lockfile is still intact
+            self.assertTrue(os.path.isfile(storage.lock_path))
+            with open(storage.lock_path, "r", encoding="utf-8") as f:
+                preserved = json.load(f)
+            self.assertEqual(preserved["lock_token"], "live-owner-over-10s")
+        finally:
+            if os.path.exists(storage.lock_path):
+                os.remove(storage.lock_path)
+
+        # B. Stale lock held by a terminated PID must be safely reclaimed and recovered
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=10)
+        stale_lock_payload = {
+            "pid": dead_proc.pid,
+            "tid": 1,
+            "host": socket.gethostname(),
+            "lock_token": "dead-owner-token",
+            "acquired_at_epoch": time.time() - 2.0,
+        }
+        with open(storage.lock_path, "w", encoding="utf-8") as f:
+            json.dump(stale_lock_payload, f)
+
+        collector = EODSnapshotCollector(excl_cfg)
+        eod_snap = collector.collect(
+            _sample_eod("NIFTY", "2026-12-07"),
+            collected_at_ist=datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30"),
+        )
+        status, _ = storage.save_eod_snapshot(eod_snap)
+        self.assertEqual(status, "SAVED")
+        self.assertFalse(os.path.exists(storage.lock_path))
+
+        # C. Two real concurrent writer processes using O_EXCL lockfile protocol
+        #    Verify no overlapping critical sections and no corrupted state.
+        conc_root = os.path.join(self.tmp_dir.name, "excl_concurrent_writers")
+        worker_code = (
+            "import datetime, json, os, sys, time\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from shadow_observer.config import ShadowObserverConfig\n"
+            "from shadow_observer.models import ClassificationResult, EODSnapshot\n"
+            "from shadow_observer.storage import ShadowStorage\n"
+            "root = sys.argv[2]\n"
+            "wid = sys.argv[3]\n"
+            "active_marker = os.path.join(root, 'state', 'active_writer.txt')\n"
+            "cfg = ShadowObserverConfig(data_root=root, force_excl_lock=True, lock_acquire_timeout_sec=15.0)\n"
+            "st = ShadowStorage(cfg)\n"
+            "for idx in range(1, 6):\n"
+            "    tdate = f'2026-11-{10 + idx:02d}' if wid == 'A' else f'2026-11-{20 + idx:02d}'\n"
+            "    inst = 'NIFTY' if wid == 'A' else 'SENSEX'\n"
+            "    snap = EODSnapshot(inst, tdate, '2026-12-07T15:30:00+05:30', f'{tdate}T15:30:00+05:30', 26000.0, 26100.0, 25950.0, 26050.0, 150.0, 0.5758)\n"
+            "    res, _ = st.save_eod_snapshot(snap)\n"
+            "    assert res == 'SAVED', res\n"
+            "    with st._locked_transaction():\n"
+            "        assert not os.path.exists(active_marker), 'Overlap detected!'\n"
+            "        with open(active_marker, 'w', encoding='utf-8') as mf: mf.write(wid)\n"
+            "        time.sleep(0.02)\n"
+            "        os.remove(active_marker)\n"
+            "    cls = ClassificationResult(inst, tdate, tdate, 'NORMAL VOLATILITY', 'MEDIUM')\n"
+            "    rstat = st.record_classification(cls, eligible_session=True)\n"
+            "    assert rstat == 'RECORDED', rstat\n"
+        )
+        p_a = subprocess.Popen([sys.executable, "-c", worker_code, REPO_ROOT, conc_root, "A"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p_b = subprocess.Popen([sys.executable, "-c", worker_code, REPO_ROOT, conc_root, "B"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out_a, err_a = p_a.communicate(timeout=30)
+        out_b, err_b = p_b.communicate(timeout=30)
+        self.assertEqual(p_a.returncode, 0, f"Worker A failed: {err_a}")
+        self.assertEqual(p_b.returncode, 0, f"Worker B failed: {err_b}")
+
+        conc_storage = ShadowStorage(ShadowObserverConfig(data_root=conc_root, force_excl_lock=True))
+        final_state = conc_storage.load_state()
+        self.assertEqual(len(final_state["eod_snapshots"]), 10)
+        self.assertEqual(len(final_state["session_classifications"]), 10)
+        with open(conc_storage.history_jsonl_path, "r", encoding="utf-8") as f:
+            jsonl_lines = [ln.strip() for ln in f if ln.strip()]
+        self.assertEqual(len(jsonl_lines), 10)
+        for ln in jsonl_lines:
+            self.assertIsInstance(json.loads(ln), dict)
+
+    def test_25_controlled_crash_recovery_snapshot_state_jsonl_and_concurrent(self) -> None:
+        from unittest.mock import patch
+        from shadow_observer.collectors import EODSnapshotCollector
+        from shadow_observer.storage import ShadowStorage
+
+        storage = ShadowStorage(self.cfg)
+        collector = EODSnapshotCollector(self.cfg)
+        snap1 = collector.collect(
+            _sample_eod("NIFTY", "2026-12-07"),
+            collected_at_ist=datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30"),
+        )
+        self.assertEqual(storage.save_eod_snapshot(snap1)[0], "SAVED")
+
+        # 1. Crash during snapshot persistence (os.replace fails inside save_eod_snapshot)
+        snap2 = collector.collect(
+            _sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0),
+            collected_at_ist=datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30"),
+        )
+        with patch("shadow_observer.storage.os.replace", side_effect=OSError("Simulated crash during snapshot replace")):
+            with self.assertRaises(OSError):
+                storage.save_eod_snapshot(snap2)
+
+        # Target SENSEX snapshot must NOT exist, no .tmp left behind, NIFTY preserved
+        self.assertIsNone(storage.load_eod_snapshot("SENSEX", "2026-12-07"))
+        self.assertIsNotNone(storage.load_eod_snapshot("NIFTY", "2026-12-07"))
+        leftover_tmps = [fn for fn in os.listdir(storage.snapshots_dir) if fn.endswith(".tmp")]
+        self.assertEqual(leftover_tmps, [])
+        self.assertNotIn("SENSEX:2026-12-07", storage.load_state()["eod_snapshots"])
+
+        # 2. Crash between state update and JSONL append:
+        #    State gets updated with NIFTY:2026-12-08 classification, while JSONL append crashes!
+        cls_obj = ClassificationResult(
+            instrument="NIFTY",
+            trading_date="2026-12-08",
+            prev_eod_date="2026-12-07",
+            regime=REGIME_NORMAL_VOL,
+            confidence="HIGH",
+        )
+        real_open = open
+
+        def _fail_jsonl_append(path, mode="r", *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(storage.history_jsonl_path) and "a" in mode:
+                raise OSError("Simulated crash before JSONL append")
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=_fail_jsonl_append):
+            with self.assertRaises(OSError):
+                storage.record_classification(cls_obj, eligible_session=True)
+
+        # Confirm state has the record while JSONL is still missing/empty
+        self.assertIn("NIFTY:2026-12-08", storage.load_state()["session_classifications"])
+        self.assertFalse(os.path.exists(storage.history_jsonl_path))
+
+        # 3. Restart & reconcile_from_disk() repairs JSONL from state cleanly & preserves idempotency
+        storage_restarted = ShadowStorage(self.cfg)
+        reconciled = storage_restarted.reconcile_from_disk()
+        self.assertIn("NIFTY:2026-12-08", reconciled["session_classifications"])
+        self.assertTrue(os.path.isfile(storage_restarted.history_jsonl_path))
+        with open(storage_restarted.history_jsonl_path, "r", encoding="utf-8") as f:
+            rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["instrument"], "NIFTY")
+        self.assertEqual(rows[0]["trading_date"], "2026-12-08")
+        # Subsequent call remains idempotent (no duplicate JSONL entry)
+        self.assertEqual(storage_restarted.record_classification(cls_obj, eligible_session=True), "DUPLICATE_SKIPPED")
+        with open(storage_restarted.history_jsonl_path, "r", encoding="utf-8") as f:
+            rows_after = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rows_after), 1)
 
 
 if __name__ == "__main__":

@@ -178,7 +178,7 @@ class RuleEvaluation:
 
 @dataclass
 class FamilyEvaluation:
-    """Consolidated vote for an independent volatility information family."""
+    """Consolidated vote for a distinct volatility evidence family (not assumed statistically independent)."""
 
     family_id: str
     vote: str  # HIGH | NORMAL | LOW | UNAVAILABLE
@@ -205,7 +205,7 @@ class ClassificationResult:
     missing_optional_metrics: List[str] = field(default_factory=list)
     rule_trace: List[RuleEvaluation] = field(default_factory=list)
     family_votes: List[FamilyEvaluation] = field(default_factory=list)
-    independent_families_count: int = 0
+    distinct_families_count: int = 0
     comparison_metrics: Dict[str, Any] = field(default_factory=dict)
     calibration_status: str = "PROVISIONAL_REQUIRES_10_SESSION_CALIBRATION"
     research_disclaimer: str = RESEARCH_DISCLAIMER

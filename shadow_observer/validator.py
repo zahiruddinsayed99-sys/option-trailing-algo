@@ -151,6 +151,7 @@ def validate_eod_snapshot(
     reference_now_ist: Optional[datetime.datetime] = None,
 ) -> ValidationResult:
     """Validates an EOD snapshot including close window, age freshness, OHLCV, and intraday bars."""
+    ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
     if snapshot is None:
         return ValidationResult(
             is_valid=False,
@@ -205,15 +206,14 @@ def validate_eod_snapshot(
                     f"EOD snapshot timestamp {t_ist.strftime('%H:%M:%S')} IST outside "
                     f"{cfg.eod_window_start.strftime('%H:%M')}-{cfg.eod_window_end.strftime('%H:%M')} IST window"
                 )
-        if reference_now_ist is not None:
-            age_sec = (reference_now_ist.astimezone(IST) - src_ts).total_seconds()
-            if age_sec < -60.0:
-                errors.append(f"EOD source_timestamp_ist is in the future relative to reference clock ({age_sec:.1f}s)")
-            elif age_sec > cfg.max_eod_staleness_sec:
-                stale_fields.append("eod_source_timestamp")
-                errors.append(
-                    f"EOD snapshot is stale ({age_sec:.1f}s > max {cfg.max_eod_staleness_sec:.1f}s)"
-                )
+        age_sec = (ref_now - src_ts).total_seconds()
+        if age_sec < -60.0:
+            errors.append(f"EOD source_timestamp_ist is in the future relative to reference clock ({age_sec:.1f}s)")
+        elif age_sec > cfg.max_eod_staleness_sec:
+            stale_fields.append("eod_source_timestamp")
+            errors.append(
+                f"EOD snapshot is stale ({age_sec:.1f}s > max {cfg.max_eod_staleness_sec:.1f}s)"
+            )
 
     errors.extend(
         validate_ohlcv_values(
@@ -283,6 +283,7 @@ def validate_session_pair(
     reference_now_ist: Optional[datetime.datetime] = None,
 ) -> ValidationResult:
     """Validates paired EOD + Morning snapshots for calendar eligibility, EOD/morning freshness, bars, and OHLCV."""
+    ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
     if morning is None:
         return ValidationResult(
             is_valid=False,
@@ -309,8 +310,8 @@ def validate_session_pair(
             errors=[f"Morning date {morning.trading_date} is a non-trading day ({cal_reason})"],
         )
 
-    # Pass reference_now_ist so EOD timestamp freshness is enforced during morning session validation (P1 fix).
-    eod_val = validate_eod_snapshot(eod, cfg, reference_now_ist=reference_now_ist)
+    # Always enforce EOD timestamp freshness using ref_now (defaults to current IST when omitted).
+    eod_val = validate_eod_snapshot(eod, cfg, reference_now_ist=ref_now)
     if not eod_val.is_valid:
         return ValidationResult(
             is_valid=False,
@@ -359,15 +360,14 @@ def validate_session_pair(
                     f"Morning snapshot timestamp {t_ist.strftime('%H:%M:%S')} IST outside "
                     f"{cfg.morning_window_start.strftime('%H:%M')}-{cfg.morning_window_end.strftime('%H:%M')} IST window"
                 )
-        if reference_now_ist is not None:
-            age_sec = (reference_now_ist.astimezone(IST) - m_ts).total_seconds()
-            if age_sec < -60.0:
-                errors.append(f"Morning timestamp is in the future ({age_sec:.1f}s)")
-            elif age_sec > cfg.max_morning_staleness_sec:
-                stale_fields.append("morning_source_timestamp")
-                errors.append(
-                    f"Morning snapshot is stale ({age_sec:.1f}s > max {cfg.max_morning_staleness_sec:.1f}s)"
-                )
+        age_sec = (ref_now - m_ts).total_seconds()
+        if age_sec < -60.0:
+            errors.append(f"Morning timestamp is in the future ({age_sec:.1f}s)")
+        elif age_sec > cfg.max_morning_staleness_sec:
+            stale_fields.append("morning_source_timestamp")
+            errors.append(
+                f"Morning snapshot is stale ({age_sec:.1f}s > max {cfg.max_morning_staleness_sec:.1f}s)"
+            )
 
     errors.extend(
         validate_ohlcv_values(

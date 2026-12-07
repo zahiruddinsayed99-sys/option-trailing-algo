@@ -61,6 +61,7 @@ class ShadowObserverController:
         reference_now_ist: Optional[datetime.datetime] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Collects, validates, and stores EOD snapshots independently per instrument."""
+        ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
         outcomes: Dict[str, Dict[str, Any]] = {}
         for inst in self.cfg.instruments:
             try:
@@ -76,8 +77,8 @@ class ShadowObserverController:
                     self.logger.warning("EOD missing for %s on %s", inst, trading_date)
                     continue
 
-                snap = self.eod_collector.collect(raw, collected_at_ist=reference_now_ist)
-                val = validate_eod_snapshot(snap, self.cfg, reference_now_ist=reference_now_ist)
+                snap = self.eod_collector.collect(raw, collected_at_ist=ref_now)
+                val = validate_eod_snapshot(snap, self.cfg, reference_now_ist=ref_now)
                 if val.is_valid:
                     save_status, out_path = self.storage.save_eod_snapshot(snap)
                     self._eod_cache[(inst, trading_date)] = snap
@@ -122,7 +123,13 @@ class ShadowObserverController:
                 }
         return outcomes
 
-    def _get_or_load_eod(self, instrument: str, trading_date: str) -> Optional[EODSnapshot]:
+    def _get_or_load_eod(
+        self,
+        instrument: str,
+        trading_date: str,
+        reference_now_ist: Optional[datetime.datetime] = None,
+    ) -> Optional[EODSnapshot]:
+        ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
         cached = self._eod_cache.get((instrument, trading_date))
         if cached is not None:
             return cached
@@ -170,8 +177,8 @@ class ShadowObserverController:
         raw = self.provider.get_eod_input(instrument, trading_date)
         if raw is None:
             return None
-        snap = self.eod_collector.collect(raw)
-        if validate_eod_snapshot(snap, self.cfg).is_valid:
+        snap = self.eod_collector.collect(raw, collected_at_ist=ref_now)
+        if validate_eod_snapshot(snap, self.cfg, reference_now_ist=ref_now).is_valid:
             self.storage.save_eod_snapshot(snap)
             self._eod_cache[(instrument, trading_date)] = snap
         return snap
@@ -186,6 +193,7 @@ class ShadowObserverController:
         reference_now_ist: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """Runs morning 9:20-9:30 IST snapshot collection, validation, classification, and reporting."""
+        ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
         m_dt = parse_trade_date(trading_date)
         if m_dt is not None:
             from shadow_observer.validator import is_trading_day
@@ -214,7 +222,7 @@ class ShadowObserverController:
                 continue
 
             try:
-                eod_snap = self._get_or_load_eod(inst, prev_eod_date)
+                eod_snap = self._get_or_load_eod(inst, prev_eod_date, reference_now_ist=ref_now)
                 raw_morning = self.provider.get_morning_input(inst, trading_date)
                 if eod_snap is None or raw_morning is None:
                     missing_parts = []
@@ -240,10 +248,10 @@ class ShadowObserverController:
                     continue
 
                 morning_snap = self.morning_collector.collect(
-                    raw_morning, prev_eod=eod_snap, collected_at_ist=reference_now_ist
+                    raw_morning, prev_eod=eod_snap, collected_at_ist=ref_now
                 )
                 val = validate_session_pair(
-                    eod_snap, morning_snap, self.cfg, reference_now_ist=reference_now_ist
+                    eod_snap, morning_snap, self.cfg, reference_now_ist=ref_now
                 )
                 save_status = "NOT_SAVED_INVALID"
                 if val.is_valid:
@@ -301,9 +309,9 @@ class ShadowObserverController:
             trading_date=trading_date,
             prev_eod_date=prev_eod_date,
             instrument_outcomes=instrument_outcomes,
-            generated_at_ist=reference_now_ist,
+            generated_at_ist=ref_now,
         )
-        summary_report = self.reporter.generate_experiment_summary(generated_at_ist=reference_now_ist)
+        summary_report = self.reporter.generate_experiment_summary(generated_at_ist=ref_now)
         return {
             "session_report": session_report,
             "experiment_summary": summary_report,

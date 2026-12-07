@@ -101,8 +101,8 @@ def _consolidate_eod_family(r1: RuleEvaluation, r2: RuleEvaluation) -> FamilyEva
     else:
         vote = "NORMAL"
     note = (
-        "R1 (range %) and R2 (EOD RV %) are correlated prior-day volatility measures; "
-        f"consolidated into 1 independent family vote (R1={r1.vote}, R2={r2.vote}, mean_score={mean_score:+.2f})."
+        "R1 (range %) and R2 (EOD RV %) measure closely related prior-day price volatility; "
+        f"consolidated into 1 distinct evidence family vote (R1={r1.vote}, R2={r2.vote}, mean_score={mean_score:+.2f})."
     )
     return FamilyEvaluation(
         family_id="EOD_PRICE_VOLATILITY",
@@ -189,7 +189,7 @@ class VolatilityClassifier:
                 missing_optional_metrics=list(validation.missing_optional_fields),
                 rule_trace=[],
                 family_votes=[],
-                independent_families_count=0,
+                distinct_families_count=0,
                 comparison_metrics={},
                 calibration_status=self.t.calibration_status,
                 research_disclaimer=RESEARCH_DISCLAIMER,
@@ -324,14 +324,15 @@ class VolatilityClassifier:
         available_metrics = [r.metric_name for r in evaluated_rules]
         missing_optional = [r.metric_name for r in rules if r.vote == "UNAVAILABLE"]
 
-        # 2. Consolidate correlated rules into 5 independent volatility families
+        # 2. Consolidate mechanically/directly related rules into 5 distinct evidence families
+        #    (Note: distinct evidence families are NOT assumed statistically independent.)
         family_votes: List[FamilyEvaluation] = [
             _consolidate_eod_family(r1, r2),
             FamilyEvaluation(
                 family_id="OPENING_GAP",
                 vote=r3.vote,
                 contributing_rules=[r3.rule_id] if r3.vote != "UNAVAILABLE" else [],
-                dependence_note="Standalone overnight gap dimension.",
+                dependence_note="Overnight gap evidence family (still cross-correlated with broader market volatility).",
                 rationale=f"Opening gap magnitude vote={r3.vote}.",
             ),
             _consolidate_morning_rv_family(r4, r5),
@@ -339,14 +340,14 @@ class VolatilityClassifier:
                 family_id="INDIA_VIX",
                 vote=r6.vote,
                 contributing_rules=[r6.rule_id] if r6.vote != "UNAVAILABLE" else [],
-                dependence_note="Standalone market-wide implied volatility dimension.",
+                dependence_note="Market-wide implied volatility evidence family (cross-correlated with realized vol and ATM IV).",
                 rationale=f"India VIX vote={r6.vote}." if r6.vote != "UNAVAILABLE" else "Unavailable.",
             ),
             FamilyEvaluation(
                 family_id="ATM_IV",
                 vote=r7.vote,
                 contributing_rules=[r7.rule_id] if r7.vote != "UNAVAILABLE" else [],
-                dependence_note="Standalone option-chain ATM implied volatility dimension.",
+                dependence_note="Option-chain ATM implied volatility evidence family (cross-correlated with VIX and gap).",
                 rationale=f"ATM IV vote={r7.vote}." if r7.vote != "UNAVAILABLE" else "Unavailable.",
             ),
         ]
@@ -376,7 +377,7 @@ class VolatilityClassifier:
             "dte": morning.dte,
         }
 
-        min_fams = max(1, int(self.t.min_independent_families))
+        min_fams = max(1, int(self.t.min_distinct_families))
         min_metrics = max(1, int(self.t.min_required_metrics))
         if len(active_families) < min_fams or len(evaluated_rules) < min_metrics:
             return ClassificationResult(
@@ -386,18 +387,18 @@ class VolatilityClassifier:
                 regime=REGIME_INSUFFICIENT,
                 confidence="NONE",
                 confidence_explanation=(
-                    f"Insufficient independent evidence: {len(active_families)}/{len(family_votes)} families "
+                    f"Insufficient distinct evidence: {len(active_families)}/{len(family_votes)} distinct families "
                     f"(min {min_fams}) and {len(evaluated_rules)}/{len(rules)} metrics (min {min_metrics})."
                 ),
                 summary_reasons=[
-                    f"Only {len(active_families)} independent family/families ({len(evaluated_rules)} metrics) available; "
+                    f"Only {len(active_families)} distinct evidence family/families ({len(evaluated_rules)} metrics) available; "
                     f"minimum {min_fams} families and {min_metrics} metrics required."
                 ],
                 available_metrics=available_metrics,
                 missing_optional_metrics=missing_optional,
                 rule_trace=rules,
                 family_votes=family_votes,
-                independent_families_count=len(active_families),
+                distinct_families_count=len(active_families),
                 comparison_metrics=comparison_metrics,
                 calibration_status=self.t.calibration_status,
                 research_disclaimer=RESEARCH_DISCLAIMER,
@@ -425,12 +426,12 @@ class VolatilityClassifier:
             conflict_note = "Opposing HIGH and LOW family signals reduced confidence to LOW."
         elif total_fams >= 4 and agreement_ratio >= 0.60 and not has_extreme_conflict:
             confidence = "HIGH"
-            conflict_note = "Strong coverage (>=4/5 families) and >=60% agreement without HIGH/LOW conflict."
+            conflict_note = "Strong evidence coverage (>=4/5 distinct families) and >=60% agreement without HIGH/LOW conflict."
         elif (total_fams >= 3 and agreement_ratio >= 0.50) or (
             total_fams >= 2 and agreement_ratio == 1.0 and not has_extreme_conflict
         ):
             confidence = "MEDIUM"
-            conflict_note = "Moderate family coverage or partial disagreement across available families."
+            conflict_note = "Moderate family coverage or partial disagreement across available distinct families."
         else:
             confidence = "LOW"
             conflict_note = (
@@ -440,14 +441,15 @@ class VolatilityClassifier:
             )
 
         confidence_explanation = (
-            f"{confidence}: {total_fams}/{len(family_votes)} independent families active "
+            f"{confidence}: {total_fams}/{len(family_votes)} distinct evidence families active "
             f"(HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}; "
             f"agreement={top_fams}/{total_fams}={agreement_ratio:.0%}). {conflict_note} "
-            "Thresholds remain provisional pending 10-session calibration."
+            "Distinct evidence families are not assumed statistically independent; "
+            "thresholds remain provisional pending 10-session calibration."
         )
 
         summary_reasons = [
-            f"Independent family votes ({total_fams}/{len(family_votes)}): HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}.",
+            f"Distinct evidence family votes ({total_fams}/{len(family_votes)}): HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}.",
             f"Raw rules ({len(evaluated_rules)}/{len(rules)}): EOD range={eod.daily_range_pct:.2f}%, gap={morning.opening_gap_pct:+.2f}%, IV={morning.iv_direction}.",
         ]
         if missing_optional:
@@ -465,7 +467,7 @@ class VolatilityClassifier:
             missing_optional_metrics=missing_optional,
             rule_trace=rules,
             family_votes=family_votes,
-            independent_families_count=total_fams,
+            distinct_families_count=total_fams,
             comparison_metrics=comparison_metrics,
             calibration_status=self.t.calibration_status,
             research_disclaimer=RESEARCH_DISCLAIMER,

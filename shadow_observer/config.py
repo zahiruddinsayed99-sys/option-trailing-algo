@@ -76,9 +76,9 @@ class ThresholdCalibrationConfig:
     iv_expansion_pts_high_min: float = 1.50
     iv_contraction_pts_low_max: float = -1.50
 
-    # Minimum independent volatility families (and raw metrics) required to avoid INSUFFICIENT DATA
+    # Minimum distinct evidence families (and raw metrics) required to avoid INSUFFICIENT DATA
     min_required_metrics: int = 2
-    min_independent_families: int = 2
+    min_distinct_families: int = 2
 
     # Annualization factor: 252 trading days * 375 market minutes (75 5-min or 125 3-min bars/day)
     trading_days_per_year: int = 252
@@ -121,6 +121,8 @@ class ShadowObserverConfig:
         os.path.join(REPO_ROOT, "backups"),
     )
 
-    # Live collection safety guard (remains False during offline development & Phase 1)
+    # Storage lock & live collection safety guard (allow_live_api remains False during Phase 1)
+    force_excl_lock: bool = False
+    lock_acquire_timeout_sec: float = 30.0
     allow_live_api: bool = False
     thresholds: ThresholdCalibrationConfig = field(default_factory=ThresholdCalibrationConfig)
