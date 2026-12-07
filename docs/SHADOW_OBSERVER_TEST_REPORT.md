@@ -11,7 +11,7 @@
 
 Executed across **both** environments after all Run 5 targeted corrections:
 - **WSL Python 3.12.3 (`venv/bin/python -m unittest tests/test_shadow_observer_p1.py -v`):** **`25 / 25` PASSED** (`OK`)
-- **Windows Python 3.12 (`python.exe .../tests/test_shadow_observer_p1.py -v`):** **`25 / 25` PASSED** (`OK`)
+- **Windows Python 3.12 (`python.exe .../tests/test_shadow_observer_p1.py -v`):** **`25 / 25` PASSED** in `58.821s` (`OK`)
 
 ### Covered Offline Scenarios (`25` Tests)
 
@@ -35,7 +35,7 @@ Executed across **both** environments after all Run 5 targeted corrections:
 ## 2. Full Existing Regression Suite (WSL Python 3.12.3 `venv`)
 
 - **Command:** `/home/zahsay/trading-projects/option-trailing-algo/venv/bin/python -m unittest discover -s tests -v` (in `/home/zahsay/trading-projects/option-trailing-algo-p1`)
-- **Result:** **`121 / 121` tests PASSED** in `7.740s` (`OK`) — comprising all `96` existing baseline tests plus all `25` P1 Shadow Observer tests, with `0` skips and `0` modifications to existing tests or dependencies.
+- **Result:** **`121 / 121` tests PASSED** in `7.738s` (`OK`) — comprising all `96` existing baseline tests plus all `25` P1 Shadow Observer tests, with `0` skips and `0` modifications to existing tests or dependencies.
 - **Note on Windows Python 3.12:** Existing engine tests were not run on Windows Python 3.12 because project dependencies (`tzdata`, `openalgo`, etc.) reside in the WSL Linux `venv`. All `25` stdlib-only P1 tests (including native `os.name == 'nt'` `O_EXCL` lockfile & 2-process concurrency tests) ran and passed on Windows Python 3.12 as well as WSL `venv`.
 
 ---

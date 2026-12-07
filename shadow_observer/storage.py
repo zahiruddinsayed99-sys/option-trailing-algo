@@ -178,6 +178,24 @@ class ShadowStorage:
         except Exception:
             return None
 
+    @staticmethod
+    def _remove_with_sharing_retry(path: str, timeout_sec: float = 1.0) -> bool:
+        """Removes a lockfile, retrying briefly on transient Windows sharing violations."""
+        deadline = time.monotonic() + max(0.05, timeout_sec)
+        while True:
+            try:
+                os.remove(path)
+                return True
+            except FileNotFoundError:
+                return True
+            except PermissionError:
+                # Another contender may briefly hold the lockfile open to inspect its owner PID.
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.005)
+            except OSError:
+                return False
+
     def _try_reclaim_dead_lock(self, expected_token: str, expected_pid: int) -> bool:
         """Safely removes a confirmed-stale lockfile using an exclusive reclaim guard."""
         reclaim_path = f"{self.lock_path}.reclaim"
@@ -192,14 +210,11 @@ class ShadowStorage:
                 )
             finally:
                 os.close(rfd)
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             # Clean abandoned reclaim guard only if its owner PID is dead
             r_meta = self._read_lock_metadata(reclaim_path)
             if r_meta and _is_process_alive(int(r_meta.get("pid", 0) or 0)) is False:
-                try:
-                    os.remove(reclaim_path)
-                except OSError:
-                    pass
+                self._remove_with_sharing_retry(reclaim_path, timeout_sec=0.2)
             return False
 
         try:
@@ -210,17 +225,13 @@ class ShadowStorage:
                 return False
             if _is_process_alive(expected_pid) is not False:
                 return False
-            os.remove(self.lock_path)
-            return True
+            return self._remove_with_sharing_retry(self.lock_path, timeout_sec=0.5)
         except OSError:
             return False
         finally:
             r_cur = self._read_lock_metadata(reclaim_path)
             if r_cur and r_cur.get("token") == reclaim_token:
-                try:
-                    os.remove(reclaim_path)
-                except OSError:
-                    pass
+                self._remove_with_sharing_retry(reclaim_path, timeout_sec=0.5)
 
     @contextlib.contextmanager
     def _excl_lock_transaction(self, acquire_timeout_sec: Optional[float] = None) -> Iterator[None]:
@@ -234,6 +245,8 @@ class ShadowStorage:
         local_host = socket.gethostname()
         my_token = uuid.uuid4().hex
         acquired = False
+        last_meta_check = 0.0
+        last_info: Optional[Dict[str, Any]] = None
 
         while not acquired:
             try:
@@ -252,22 +265,34 @@ class ShadowStorage:
                     os.close(fd)
                 acquired = True
             except FileExistsError:
-                info = self._read_lock_metadata(self.lock_path)
-                if info is not None and info.get("host") == local_host:
-                    owner_pid = int(info.get("pid", 0) or 0)
-                    owner_token = str(info.get("lock_token") or "")
-                    alive = _is_process_alive(owner_pid)
-                    if alive is False and owner_token:
-                        if self._try_reclaim_dead_lock(owner_token, owner_pid):
-                            continue
-                if time.monotonic() >= deadline:
+                now_mono = time.monotonic()
+                if last_info is None or (now_mono - last_meta_check) >= 0.05:
+                    last_meta_check = now_mono
+                    info = self._read_lock_metadata(self.lock_path)
+                    if info is not None:
+                        last_info = info
+                        if info.get("host") == local_host:
+                            owner_pid = int(info.get("pid", 0) or 0)
+                            owner_token = str(info.get("lock_token") or "")
+                            if _is_process_alive(owner_pid) is False and owner_token:
+                                if self._try_reclaim_dead_lock(owner_token, owner_pid):
+                                    last_info = None
+                                    continue
+                if now_mono >= deadline:
                     owner_desc = (
-                        f"PID {info.get('pid')} on {info.get('host')}"
-                        if isinstance(info, dict)
+                        f"PID {last_info.get('pid')} on {last_info.get('host')}"
+                        if isinstance(last_info, dict)
                         else "unreadable/initializing owner"
                     )
                     raise TimeoutError(
                         f"Timed out after {timeout_s:.2f}s waiting for active shadow storage lock ({owner_desc})"
+                    )
+                time.sleep(0.01)
+            except PermissionError:
+                # Windows raises PermissionError transiently if lockfile is delete-pending.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out after {timeout_s:.2f}s waiting for Windows lockfile deletion"
                     )
                 time.sleep(0.01)
 
@@ -276,10 +301,7 @@ class ShadowStorage:
         finally:
             cur = self._read_lock_metadata(self.lock_path)
             if cur is not None and cur.get("lock_token") == my_token:
-                try:
-                    os.remove(self.lock_path)
-                except OSError:
-                    pass
+                self._remove_with_sharing_retry(self.lock_path, timeout_sec=1.5)
 
     @contextlib.contextmanager
     def _locked_transaction(self, acquire_timeout_sec: Optional[float] = None) -> Iterator[None]:
