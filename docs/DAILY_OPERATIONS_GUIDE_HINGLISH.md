@@ -34,7 +34,7 @@ Is setup mein ek supporting gateway, master launcher/utilities aur teen alag tra
 | Engine 3 -- Liquidity Sweep + VWAP | `engines/liquidity_vwap/live_runner.py` | `PDH`/`PDL` aur `FSH`/`FSL` liquidity sweep, reclaim aur Option VWAP setups. |
 | Master Launcher | `morning_launch.py` | Screeners run karta hai, `daily_targets.json` banata hai aur enabled engines ko `algo_sess0` tmux session mein launch karta hai. |
 | Health Check | `status.sh` | Running services, gateway aur engine processes ki current health check karta hai. |
-| EOD Evidence Collector | `collect_eod.sh` (`scripts/eod_collect.py`) | Read-only daily archive, immutable `SHA256SUMS`, `broker_snapshot.json` aur raw AI bundle banata hai. |
+| EOD Evidence Collector | `collect_eod.sh` (`scripts/eod_collect.py`) | Broker/API verification read-only hai; disk par EOD evidence, hash-verified archive (`SHA256SUMS`), `broker_snapshot.json` aur raw AI bundle write karta hai. |
 | Disconnect & 429 Recovery Guide | `docs/INTERNET_DISCONNECT_RECOVERY_GUIDE_HINGLISH.md` | Internet outage aur broker 429 cooldown recovery steps. |
 | EOD AI Report Prompt | `docs/EOD_AI_REPORT_GENERATION_PROMPT.md` | 4 structured daily validation reports generate karne ka prompt. |
 | Shadow Observer P1 *(Isolated Research)* | Branch `feature/shadow-observer-p1` (separate worktree) | EOD-to-morning volatility research tool; zero trading capability, zero live API polling, `dev` se completely alag. |
@@ -86,17 +86,24 @@ Kuch bhi launch karne se **pehle** yeh sab checks `~/trading-projects/option-tra
    - **Failure condition:** Unapproved `.py` ya config file modification dikhna.
    - **Safe recovery:** Existing files ko clean/overwrite/reset kiye bina `No-Go` declare karein aur Owner review lein.
 
-4. **Boot OpenAlgo Gateway aur Fyers connectivity verify karein (`09:05 IST`):**
+4. **Check & Boot OpenAlgo Gateway aur Fyers connectivity verify karein (`09:05 IST`):**
+   Pehle existing `openalgo` session aur gateway HTTP health check karein:
    ```bash
    date
-   tmux kill-session -t openalgo 2>/dev/null || true
-   tmux new-session -d -s openalgo -c ~/trading-projects/openalgo "source venv/bin/activate && python3 app.py; exec bash"
-   tmux attach -t openalgo
+   tmux has-session -t openalgo 2>/dev/null && echo "TMUX_OPENALGO_EXISTS" || echo "TMUX_OPENALGO_MISSING"
+   curl -s -o /dev/null -w "%{http_code}\n" --max-time 2 http://127.0.0.1:5000/ || echo "DOWN"
    ```
-   - **Purpose:** Broker API / WebSocket gateway start karna (`tmux` `openalgo` session mein).
-   - **Expected output:** `Running on http://127.0.0.1:5000`; phir `Ctrl+B`, `D` se safely detach karein.
-   - **Failure condition:** Port conflict, traceback, ya gateway URL unreachable.
-   - **Safe recovery:** Gateway logs inspect karein (`tmux attach -t openalgo`); duplicate gateway process launch na karein. Agar gateway pehle se healthy chal raha hai toh `tmux kill-session -t openalgo` unnecessary na chalayein.
+   - **If already healthy (`TMUX_OPENALGO_EXISTS` aur HTTP `200`/`3xx`/`4xx`):** Running gateway ko **bilkul retain karein** (koi `kill-session` na chalayein); verify karne ke liye `tmux attach -t openalgo` se output dekh kar `Ctrl+B`, `D` se detach karein.
+   - **Sirf agar session missing ho (`TMUX_OPENALGO_MISSING`):** Fresh gateway start karein:
+     ```bash
+     tmux new-session -d -s openalgo -c ~/trading-projects/openalgo "source venv/bin/activate && python3 app.py; exec bash"
+     tmux attach -t openalgo
+     ```
+   - **Controlled Recovery Restart (sirf jab gateway stuck/unhealthy ho):** Pehle `tmux attach -t openalgo` / pane logs inspect karein; issue confirm hone par hi controlled recovery ke roop mein `tmux kill-session -t openalgo` chalakar port/process clear verify karne ke baad upar wale `tmux new-session` command se clean restart karein.
+   - **Purpose:** Healthy OpenAlgo gateway retain karna ya missing/verified-unhealthy gateway ko safely start/recover karna (`tmux` `openalgo` session mein).
+   - **Expected output:** `Running on http://127.0.0.1:5000` (aur HTTP check par `2xx`/`3xx`/`4xx`); phir `Ctrl+B`, `D` se safely detach karein.
+   - **Failure condition:** Port conflict, Python traceback, ya gateway URL `DOWN`/unreachable.
+   - **Safe recovery:** Gateway logs inspect karein; duplicate gateway process launch na karein aur healthy gateway ko unnecessarily restart na karein.
 
 5. **Confirm Analyze / Paper mode:**  
    Browser mein `http://127.0.0.1:5000` kholein, Fyers login successful confirm karein, aur verify karein ki **Analyze Mode** active hai (`config.py` mein `MODE="OPENALGO"` Analyze Mode ke through paper routing karta hai; `LIQUIDITY_VWAP_PAPER_MODE` aur `EQUITY_PAPER_MODE` defaults `TRUE` rahein).
@@ -212,7 +219,7 @@ Sabhi engines ke square-off (`13:30` Equity / `15:15` Options & LIQ_VWAP) aur EO
 cd ~/trading-projects/option-trailing-algo
 ./collect_eod.sh
 ```
-- **Purpose:** Read-only EOD collector (`scripts/eod_collect.py`) chalakar immutable `logs/eod_archive/<YYYY-MM-DD>/`, `manifest.json`, `broker_snapshot.json`, `SHA256SUMS` aur `logs/today_eod_raw.txt` banana.
+- **Purpose:** `scripts/eod_collect.py` chalana — ismein broker/API probes strictly read-only hote hain (`analyzerstatus`, `positionbook`, `orderbook`), jabki collector disk par `logs/eod_archive/<YYYY-MM-DD>/` (hash-verified archive via `SHA256SUMS`), `manifest.json`, `broker_snapshot.json` aur `logs/today_eod_raw.txt` write karta hai.
 - **Expected output:** `completeness: "COMPLETE"` (jab primary telemetry, primary CSVs aur `broker_snapshot.json` verified hon) aur `VERIFIED_FLAT`.
 - **429 Cooldown / Offline Failure Condition (`NOT_VERIFIED`):** Collector `logs/rest_rate_limit_lock.json` check karke sequential read-only OpenAlgo probes (`analyzerstatus`, `positionbook`, `orderbook`) karta hai. Agar HTTP `429` cooldown active ho (`reason: "rest_429_cooldown_active"`) ya OpenAlgo API unavailable ho, toh yeh `broker_status: "NOT_VERIFIED"` aur `completeness: "PARTIAL"` mark karta hai — **yeh kabhi flat guess nahi karta.**
 - **Safe recovery:** Cooldown clear hone / OpenAlgo verify karne ke baad broker UI (`http://127.0.0.1:5000`) se manually flat state confirm karein; archive delete na karein.
@@ -249,9 +256,13 @@ Checklist before closing `algo_sess0`:
 ## 4. Forward Validation Governance
 
 - Trading baseline **`dev`** (`badca1cd20084f8b7ed68b7061d1169017dd7892`) par fixed rahega.
-- **Dec 7, 2026** sirf partial/baseline activation session tha — isse full-session count mein **shamil nahi** kiya jayega.
-- **Dec 8, 2026** **Full Session 1** tabhi count hoga jab saari existing full-session eligibility criteria satisfy hon.
 - **Target:** `5–6` eligible full market sessions.
+- **Authoritative Full-Session Eligibility Criteria** (`docs/EOD_AI_REPORT_GENERATION_PROMPT.md` aur `docs/SWINGPILOT_AI_HANDOFF_STATUS.md` ke mutabik):
+  - **`PASS` (eligible — counts toward `5–6` target):** Sabhi safety invariants pass hon, broker state `VERIFIED_FLAT` ho (ya EOD-flattened cleanly), approved execution modes (`OPENALGO` Analyze / Paper) maintain rahe hon, koi unresolved order/exit na ho, aur required critical telemetry/archives (`completeness == "COMPLETE"`) complete hon. **Zero-trade days `PASS` hone par count hote hain.**
+  - **`FAIL` (ineligible — investigate before advancing):** Koi bhi safety invariant violation, unexpected `LIVE` mode/order, unhandled engine crash, duplicate/uncontrolled order, empty-OR live trade, ya unresolved EOD exposure.
+  - **`INCOMPLETE` (ineligible — does NOT count):** Critical telemetry/CSV missing, broker snapshot `NOT_VERIFIED`, ya `completeness == "PARTIAL"` required invariants verify karne se roke.
+  - **Partial Baseline Rule:** **Dec 7, 2026** (`SESSION 1 — PARTIAL / BASELINE ACTIVATION`) is `5–6` full-session count mein **shamil nahi** kiya jayega.
+- **Dec 8, 2026** **Full Session 1** tabhi count hoga jab upar ke `PASS` criteria poori tarah satisfy hon.
 - Validation period mein explicit owner approval ke bina koi strategy logic change na karein.
 - Failures, missed opportunities, API errors aur incomplete telemetry ko honestly record karein.
 - Chhote screening sample se strategy profitability ya permanent edge ka claim **na karein**.
@@ -265,7 +276,7 @@ Checklist before closing `algo_sess0`:
 | Time (IST) | Action | Command |
 |---|---|---|
 | `09:00–09:15` | Repo & checksum verify | `git branch --show-current`, `git rev-parse HEAD`, `sha256sum -c backups/baseline_2026-12-07_round6b/SHA256SUMS.txt` |
-| `09:05` | OpenAlgo gateway start/check | `tmux new-session -d -s openalgo ... python3 app.py` -> verify `http://127.0.0.1:5000` + Fyers login + Analyze Mode |
+| `09:05` | OpenAlgo gateway check/start | `tmux has-session -t openalgo` + `curl ... http://127.0.0.1:5000/` -> healthy ho toh retain; missing ho toh `tmux new-session -d -s openalgo ... python3 app.py`; login + Analyze Mode verify *(restart sirf unhealthy gateway recovery ke liye)* |
 | `09:10–09:15` | Pre-launch checks | `python3 engines/liquidity_vwap/forward_test_runner.py` & `python3 morning_launch.py --dry-run` |
 | `09:10–09:15` | Master launch (once) | `python3 morning_launch.py --attach` |
 | `Market Hours` | Health monitoring | `./status.sh` |
@@ -307,10 +318,13 @@ Recovery ke baad hamesha verify karein (`tmux list-windows -t algo_sess0`, `tmux
 
 ## 7. Rate-Limit (`broker_adapter.py`) & Analyze-Mode Guardrails
 
-- Primary live quotes OpenAlgo WebSocket cache se padhe jaate hain (normal quote fetch par REST call avoid hota hai; WS cache `<= 30s` sirf non-order monitoring ke liye use ho sakti hai).
+- **15s Fresh WebSocket Quote:** Healthy WebSocket stream (`is_ws_healthy()`) se `get_quote()` sabse pehle `<= 15.0s` fresh WS tick (`_try_ws_quote(..., max_age_sec=15.0)`) padhta hai — yeh path entry aur monitoring dono ke liye fresh live data deta hai aur REST call avoid karta hai.
+- **`<= 30s` WebSocket Monitoring Cache vs `< 10s` Stale-Cache Fallback (Strict Distinction):**
+  - **`<= 30s` WebSocket monitoring cache (`_get_cached_ws_quote(..., max_age_sec=30.0)`):** Sirf jab WebSocket connected ho aur us symbol ke WS ticks pehle aa chuke hon (`_ws_quotes`), agar `15.0s` fresh tick miss ho jaye toh **non-order monitoring (`for_order_entry=False`)** ke liye `<= 30s` purani WS cache mil sakti hai. `for_order_entry=True` par (ya `> 30s` stale hone par) yeh cache skip karke REST probe ki taraf jaata hai (sirf tab jab `allow_rest=True` aur `429` cooldown inactive ho).
+  - **`< 10s` stale-cache fallback (`_get_cached_quote(..., max_age_sec=10.0)` -> `stale_cache=True`):** Yeh WebSocket path se alag last-valid REST/general quote cache hai jo **sirf `for_order_entry=False` monitoring paths** mein trigger hoti hai: (1) jab `allow_rest=False` ho, (2) jab global `60s` REST `429` cooldown (`is_rate_limited()`) active ho, ya (3) jab single REST probe fail/zero LTP de (`[QUOTE STALE FALLBACK] ... serving cached quote (<10s) for monitoring.`).
+  - **Order-Entry Prohibition Preserved:** Dono caches (`<= 30s` WS monitoring cache aur `< 10s` `stale_cache=True`) **`for_order_entry=True` par kabhi return nahi hote** — naye order entry ke liye fresh validated live quote hi mandatory hai.
 - WebSocket miss/stale par `get_quote()` maximum 1 REST `multiquotes` probe karta hai; failure ya `ltp <= 0` par **global 60-second REST cooldown** (`logs/rest_rate_limit_lock.json`) trigger hota hai.
 - Cooldown ke dauran REST `multiquotes` aur `history` polling pause hoti hai; engines passive WebSocket updates ka wait karte hain (`[FEED PAUSED - 429 COOLDOWN]`; LIQ_VWAP `5s` pause poll cadence rakhta hai).
-- **`< 10s` Cache Strictly Monitoring-Only:** `broker_adapter.py` `stale_cache=True` (`< 10s`) sirf monitoring (`for_order_entry=False`) ke liye de sakta hai — **order entry (`for_order_entry=True`) ke liye kabhi nahi.**
 - Analyze / Paper mode mein `place_market_order()` validated live `ltp` se `LIMIT` order with marketable buffer (`BUY +0.2%`, `SELL -0.2%`, `0.05` tick rounding) bhejta hai; Live Mode `MARKET` order preserve karta hai.
 
 ---
