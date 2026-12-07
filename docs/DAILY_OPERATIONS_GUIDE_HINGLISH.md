@@ -4,7 +4,7 @@
 > monitoring, recovery aur end-of-day audit ka practical runbook.
 >
 > **Project:** `option-trailing-algo`\
-> **Branch:** `feat/eod-hardening-and-strategy-v2`\
+> **Branch:** `dev` (`feat/phase2-engine-alignment` merged)\
 > **Timezone:** IST\
 > **Operating mode:** Paper / Analyze Mode unless explicitly validated
 > and authorized for live trading.
@@ -27,9 +27,9 @@ Is setup mein ek supporting gateway aur teen trading engines hain.
   Momentum V4.0                                                     VWAP + 9/21 EMA +
                                                                     volume confirmation
 
-  Engine 2 -- Cash Equity `engines/equity_intraday/engine.py`       Selected cash stocks
-  Intraday V1.0                                                     mein intraday
-                                                                    opportunities
+  Engine 2 -- Cash Equity `engines/equity_intraday/engine.py`       Selected Sensex-30
+  Liquidity Sweep V2.1                                              stocks mein intraday
+                                                                    liquidity sweep setups
 
   Engine 3 -- Liquidity   `engines/liquidity_vwap/live_runner.py`   PDH/PDL liquidity
   Sweep + VWAP                                                      sweep, reclaim aur
@@ -44,6 +44,20 @@ Is setup mein ek supporting gateway aur teen trading engines hain.
   Health Check            `status.sh`                               Running
                                                                     services/engines ki
                                                                     status checking
+
+  EOD Evidence Collector  `collect_eod.sh`                          Read-only daily raw
+                          (`scripts/eod_collect.py`)                bundle, immutable
+                                                                    archive aur SHA256
+                                                                    snapshot banata hai
+
+  EOD AI Prompt           `docs/EOD_AI_REPORT_GENERATION_PROMPT.md` 4 structured daily
+                                                                    validation reports
+                                                                    generate karne ka
+                                                                    prompt
+
+  Disconnect Recovery     `docs/INTERNET_DISCONNECT_RECOVERY_GUIDE_HINGLISH.md` Internet outage aur
+                                                                    429 cooldown recovery
+                                                                    checklist
   -----------------------------------------------------------------------------------------
 
 **Important:** OpenAlgo khud trading strategy engine nahi hai. Ye
@@ -57,7 +71,7 @@ broker/gateway layer hai. Trading logic teen alag engines mein hai.
                                                                          (IST)                          
   ----------- ----------------------- ---------------------------------- -------------- --------------- ---------------------------------------
   Options     `algo_sess0:options`    1 lot; ₹4,000--₹5,500 per lot     09:15--09:30   Max 3           `v3_paper_trades_log.csv`
-  Momentum                            (re-checked at order trigger);     observe and    trades/day; max 
+  Momentum                            (re-checked at order trigger);     observe and    trades/day; max `logs/v3_telemetry.jsonl`
   V4.0                                expiry day par ₹1,500--₹2,500;     hydrate 3m     25% SL cap;     
                                       SENSEX 20 (Dec 26) / 25 (>=Jan27), data;          -₹1,200 daily   
                                       NIFTY 65; `MIN_DTE=2`              09:30--11:00   cap + pre-trade 
@@ -67,16 +81,15 @@ broker/gateway layer hai. Trading logic teen alag engines mein hai.
                                                                          + Close>Open;                  
                                                                          15:15 squareoff                
 
-  Cash Equity `algo_sess0:equity`     Up to ₹25,000 MIS notional; ₹400   09:15 VWAP     Max 2           `equity_paper_trades_log.csv`
-  Intraday                            fixed risk/trade; SL up to 0.8%;   hydrate;       trades/day; max 
-  V1.0                                top 3 Sensex-30 movers (NSE,       10:15--11:00   1 open          
-                                      <= 1.5x ATR14 pre-10:15)           IST Freeze Box position; -₹800 
-                                                                         (locked 11:00); daily cap; 4-state
-                                                                         11:00--13:30   dead-feed       
-                                                                         bi-dir LONG/   verified exit   
-                                                                         SHORT (1.2x                    
-                                                                         20-bar Vol);                   
-                                                                         15:10 MIS                      
+  Cash Equity `algo_sess0:equity`     Up to ₹25,000 MIS notional; ₹400   09:15--10:15   Max 2           `equity_paper_trades_log.csv`
+  Liquidity                           fixed risk/trade; SL up to 0.8%;   OR observe &   trades/day; max `logs/equity_sweep_telemetry.jsonl`
+  Sweep V2.1                          regime-agnostic top 4 Sensex-30    VWAP hydrate;  1 open          
+                                      stocks (`NSE`,                     10:15--13:15   position; -₹800 
+                                      `EQUITY_DIRECTION="BOTH"`)         OR lock &      daily cap; 4-state
+                                                                         bi-dir sweep/  dead-feed       
+                                                                         reclaim;       verified exit   
+                                                                         13:30 hard                     
+                                                                         flatten / MIS                  
                                                                          square-off                     
 
   Liquidity   `algo_sess0:liq_vwap`   Strictly 1 lot closest-to-ATM in   09:15--09:30   Max 3           `logs/liquidity_vwap_telemetry.jsonl`
@@ -96,12 +109,12 @@ broker/gateway layer hai. Trading logic teen alag engines mein hai.
 
 **Engine selection:** - Sirf options strategy test karni hai:
 launcher/configuration mein sirf Options engine enabled rakhein. - Cash
-equity bhi test karni hai: Equity engine ko enable karein. Documented
-launcher condition ke mutabik ye `|avg_move| > 0.30%` hone par
-auto-launch hota hai. - Liquidity strategy test karni hai:
-`ENABLE_LIQUIDITY_VWAP_ENGINE` setting check karein. - Teeno strategies
-ka paper forward test karna hai: OpenAlgo ke baad master launcher use
-karein, phir confirm karein ki expected windows start hue.
+equity bhi test karni hai: `morning_launch.py` regime-agnostic Top-4
+watchlist non-empty hone par Equity engine auto-launch karta hai. -
+Liquidity strategy test karni hai: `ENABLE_LIQUIDITY_VWAP_ENGINE` setting
+check karein. - Teeno strategies ka paper forward test karna hai:
+OpenAlgo ke baad master launcher use karein, phir confirm karein ki
+expected windows start hue.
 
 **Note:** Engine ka enabled hona aur us din trade milna alag baatein
 hain. Valid setup na ho toh no trade normal outcome hai.
@@ -198,7 +211,7 @@ entry window ka wait karein.
   ----------------------------------- -----------------------------------
   Options Momentum                    09:30--13:30
 
-  Cash Equity                         11:00--13:30
+  Cash Equity Liquidity Sweep V2.1    10:15--13:15 (hard flatten 13:30)
 
   Liquidity Sweep + VWAP              PDH/PDL sweep phase 09:30--11:30;
                                       fresh swing sweep phase
@@ -219,20 +232,30 @@ cd ~/trading-projects/option-trailing-algo
 
 Detailed tmux navigation Section 6 mein hai.
 
-### Step 7 -- 03:20 PM: End-of-day audit
+### Step 7 -- 03:20 PM: End-of-day collection aur audit
+
+Sabhi engines ke EOD handover complete hone ke baad (aur `algo_sess0` kill karne se **pehle**) read-only EOD collector run karein:
 
 ``` bash
 cd ~/trading-projects/option-trailing-algo
-
-cat v3_paper_trades_log.csv
-cat equity_paper_trades_log.csv
-tail -n 30 logs/liquidity_vwap_telemetry.jsonl
+./collect_eod.sh
 ```
 
-Verify: - OpenAlgo mein zero open positions bachi hon. - Fills, SL,
-breakeven aur targets logs se reconcile hon. - Daily trade limits aur
-kill-switches follow hue hon. - Koi unexpected order ya unexplained
-position na ho.
+Ye command automatically:
+- `logs/eod_archive/<YYYY-MM-DD>/` mein immutable evidence archive, `manifest.json`, `broker_snapshot.json`, aur `SHA256SUMS` banati hai.
+- `logs/today_eod_raw.txt` mein AI assistant ke liye convenience bundle export karti hai.
+- Active `429` cooldown (`logs/rest_rate_limit_lock.json`) check karke sirf safe sequential read-only OpenAlgo snapshot leti hai (cooldown active ho toh `NOT_VERIFIED` mark karti hai, guess nahi karti).
+
+Archive checksums aur trade/telemetry logs inspect karein:
+
+``` bash
+(cd logs/eod_archive/$(date +%Y-%m-%d) && sha256sum -c SHA256SUMS)
+cat v3_paper_trades_log.csv
+cat equity_paper_trades_log.csv
+tail -n 30 logs/liquidity_vwap_telemetry.jsonl logs/equity_sweep_telemetry.jsonl logs/v3_telemetry.jsonl
+```
+
+Verify: - `broker_snapshot.json` aur OpenAlgo dashboard dono mein `VERIFIED_FLAT` (zero open positions, zero pending orders) dikhe. - [`docs/EOD_AI_REPORT_GENERATION_PROMPT.md`](./EOD_AI_REPORT_GENERATION_PROMPT.md) ke saath `logs/today_eod_raw.txt` / archived files dekar 4 structured daily audit reports generate karein. - Fills, SL, breakeven aur targets logs se reconcile hon. - Daily trade limits aur kill-switches follow hue hon.
 
 Positions close hone ki confirmation ke baad engines stop karein:
 
@@ -260,8 +283,9 @@ OpenAlgo session automatically stop nahi hota.
 
   Market hours            Health check            `./status.sh`
 
-  03:20 PM                Audit                   CSV and JSONL logs; zero open
-                                                  positions
+  03:20 PM                EOD Collect & Audit `./collect_eod.sh`, SHA256 check,
+                                                  `docs/EOD_AI_REPORT_GENERATION_PROMPT.md`,
+                                                  zero open positions
 
   After audit             Stop engines            `tmux kill-session -t algo_sess0`
   --------------------------------------------------------------------------------------
@@ -574,14 +598,14 @@ hi normal shutdown complete samjhein.
 
 ## 9. End-of-day audit checklist
 
--   [ ] Options Momentum log reviewed.
--   [ ] Cash Equity log reviewed.
--   [ ] Liquidity VWAP telemetry reviewed.
--   [ ] Broker/OpenAlgo positions show zero open quantity.
--   [ ] Pending orders checked and reconciled.
--   [ ] Fills, SL, breakeven and target events reconciled.
--   [ ] Daily trade limits and loss safeguards respected.
--   [ ] Any errors or feed pauses recorded for review.
+-   [ ] `./collect_eod.sh` run completed (`logs/eod_archive/<YYYY-MM-DD>/` + `SHA256SUMS` `OK`).
+-   [ ] Options Momentum (`v3_paper_trades_log.csv` + `logs/v3_telemetry.jsonl`) reviewed.
+-   [ ] Cash Equity (`equity_paper_trades_log.csv` + `logs/equity_sweep_telemetry.jsonl`) reviewed.
+-   [ ] Liquidity VWAP (`logs/liquidity_vwap_telemetry.jsonl`) reviewed (`forward_test_telemetry.jsonl` isolated).
+-   [ ] Broker/OpenAlgo `broker_snapshot.json` confirmed `VERIFIED_FLAT` (zero open quantity / open orders).
+-   [ ] 4 daily validation reports generated via `docs/EOD_AI_REPORT_GENERATION_PROMPT.md`.
+-   [ ] Fills, SL, breakeven, feed-health, and daily kill-switches reconciled.
+-   [ ] Any errors, 429 events, or feed pauses recorded for review.
 -   [ ] `algo_sess0` stopped after audit.
 -   [ ] OpenAlgo stopped only if no longer required.
 
@@ -640,6 +664,9 @@ tmux list-windows -t algo_sess0
 
 # Inspect recent Options window output
 tmux capture-pane -pt algo_sess0:options -S -60
+
+# Collect EOD evidence archive & raw bundle (before killing algo_sess0)
+./collect_eod.sh
 
 # Stop all engine windows after EOD audit
 tmux kill-session -t algo_sess0

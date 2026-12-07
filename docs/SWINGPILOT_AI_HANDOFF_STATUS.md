@@ -1,10 +1,10 @@
 # SwingPilot – AI Handoff Update
-## Connectivity, Outage Recovery & Round 6B Validation Status
+## Connectivity, Outage Recovery, Round 6B & EOD Reporting Status
 
-**Update date:** 6 December 2026 (`15:49 IST`)  
-**Branch:** `feat/phase2-engine-alignment`  
+**Update date:** 7 December 2026 (`15:52 IST`)  
+**Branch:** `dev` (merging `feat/phase2-engine-alignment`)  
 **Project:** SwingPilot – `option-trailing-algo`  
-**Purpose:** Canonical knowledge-base & NotebookLM status handoff covering all completed software/connectivity remediations, current validation status, outstanding risks, and Round 6B next steps.
+**Purpose:** Canonical knowledge-base & NotebookLM status handoff covering all completed software/connectivity remediations, Round 6B verification, the EOD evidence & AI reporting pipeline, current forward-validation baseline, and remaining gates.
 
 ---
 
@@ -111,54 +111,40 @@ Fyers daily OAuth token was expired during the weekend probe (`Failed to extract
 
 ---
 
-## 3. Round 6B – Latest Status (6 December 2026)
+## 3. Round 6B Execution & Dec 7 Baseline Activation (7 December 2026)
 
-Round 6B was scoped to perform authenticated OpenAlgo/Fyers Analyze-Mode validation across all three engines on a market weekday.
+### Round 6B Authenticated Validation & Equity Startup/Outage Fixes (`PASS` — Paper/Analyze)
 
-On **Sunday, 6 December 2026 (~15:42 IST)**, precondition verification showed:
+On **Monday, 7 December 2026**, authenticated OpenAlgo Analyze Mode (`analyze_mode: true`) and live market-hours checks ran across the system:
 
-| Check | Observed Result |
-|---|---|
-| Market availability | Blocked – Sunday (weekend; NSE/BSE/NFO/BFO closed) |
-| Fyers authentication | Blocked – stored daily OAuth token expired; interactive user login required |
-| OpenAlgo gateway | Stopped (`no server running on /tmp/tmux-1001/default`, `HTTP=000`) |
-| `config.py` safety defaults | `EQUITY_PAPER_MODE = True`, `LIQUIDITY_VWAP_PAPER_MODE = True` (Options Momentum uses `is_analyze_or_paper_mode(strategy="V3_Momentum_Engine")` / OpenAlgo `analyze_mode`) |
-| Options Momentum validation | **NOT RUN** |
-| Equity Intraday validation | **NOT RUN** |
-| LIQ_VWAP validation | **NOT RUN** |
+- Fixed Equity V2.1 outage-recovery coalescing, 429 retry handling, and startup Opening Range (`09:15–10:15 IST`) candle hydration recovery (`engines/equity_intraday/engine.py`, tests `tests/test_equity_sweep_v2.py`, `tests/test_internet_outage_recovery.py`).
+- Verified isolated OpenAlgo connectivity, clean live Equity engine restart, and Phase 5 WAN outage-recovery retest.
+- Latest full unit test suite after all code edits: **`96/96` unit tests passed** (`./venv/bin/python -m unittest discover -s tests`: Ran 96 tests in `5.803s`, `OK`), including 4 new EOD collector unit tests (`tests/test_eod_collector.py`).
 
-Preconditions were not met, so execution cleanly stopped without declaring mocked tests as live validation.
+### EOD Data Collection & 4-Report AI Validation Framework (`PASS` — Implemented & First Production Archive Verified)
 
-**Round 6B verdict: PENDING – Preconditions not met (Not a software regression).**
+Implemented read-only daily evidence collection and standardized reporting:
+- `collect_eod.sh` + `scripts/eod_collect.py` (`tests/test_eod_collector.py`): captures `tmux` scrollback (`complete` vs `PARTIAL` tracking), IST-filtered CSV/JSONL telemetry, runtime states, `forward_test_telemetry.jsonl` isolation, sequential 429-aware one-shot OpenAlgo broker snapshot (`VERIFIED_FLAT` / `VERIFIED_OPEN` / `NOT_VERIFIED`), immutable `logs/eod_archive/<YYYY-MM-DD>/` + `SHA256SUMS`, and convenience bundle `logs/today_eod_raw.txt`.
+- `docs/EOD_AI_REPORT_GENERATION_PROMPT.md`: standardized 4-report audit framework (`Options Momentum`, `Equity Intraday`, `LIQ_VWAP`, `Consolidated SwingPilot System Audit`) with strict `NOT_CAPTURED` / `NOT_VERIFIED` grounding, event lifecycle separation (`DETECTED`, `QUALIFIED_OR_REJECTED`, `EXECUTED`), `MSS_LEVELS_PRUNED` structural classification, 429 monitoring, and `Opportunity Visibility / Feed Availability` metrics.
+- Controlled first production run executed for `2026-12-07`: `logs/eod_archive/2026-12-07/` archived (`30/30` files `SHA256` `OK`), `broker_status = VERIFIED_FLAT`, `completeness = COMPLETE`.
+
+### December 7 Session Classification (`SESSION 1 — PARTIAL / BASELINE ACTIVATION`)
+
+- Active forward-testing tracking began at **`12:26:50 IST`** on `2026-12-07` after live monitoring handover and Round 6B baseline stabilization.
+- Per audit review, `2026-12-07` is classified strictly as **`SESSION 1 — PARTIAL / BASELINE ACTIVATION`** and does **not** count toward the **`5–6` full forward-validation sessions** (`0 / 5–6` full sessions completed so far).
+- Accepted `2026-12-07` partial-session reports, Round 6B baseline checksums (`backups/baseline_2026-12-07_round6b/SHA256SUMS.txt`, `3/3 OK`), and the `2026-12-07` archive (`30/30 OK`) remain immutable.
 
 ---
 
-## 4. Next Action – Round 6B Authenticated Validation (Next Market Weekday)
+## 4. Next Action – Full Forward-Validation Sessions (`5–6` Eligible Sessions)
 
-During live Indian market hours (`09:15–15:30 IST`):
+At the next eligible market open (`08:55–09:14 IST`, pre-market readiness checks only before explicit user launch authorization):
 
-1. Start OpenAlgo in an interactive `tmux` PTY:
-   ```bash
-   tmux new-session -d -s openalgo -c ~/trading-projects/openalgo "source venv/bin/activate && python3 app.py; exec bash"
-   ```
-2. Complete the daily Fyers OAuth login through the OpenAlgo web UI (`http://127.0.0.1:5000`).
-3. Verify OpenAlgo reports an authenticated Fyers session and **Analyze Mode** is active (`analyze_mode: true`).
-4. Confirm effective Paper/Analyze routing for all three engines before starting.
-5. Verify live quotes, `positionbook`, and `orderbook`.
-6. Start all three engines and verify live tick ingestion, CPU/memory stability, logs, and REST rate-limit behavior.
-7. Execute controlled WebSocket disconnect/reconnect validation: bounded backoff, single subscription replay, `FEED_DEAD` -> `FEED_LIVE` (`FEED_RESUMED`) recovery, and broker reconciliation + historical candle backfill before entries unlock.
-8. Validate Analyze-mode entry/exit submissions, pending cancellation/partial-fill/ambiguous-response handling, and confirm zero duplicate BUY/SELL orders with matching final broker/engine state.
-9. Only after phases 1–4 pass, run a controlled home-network interruption test in Paper/Analyze mode verifying process survival, entry blocking, position tracking, and post-outage reconciliation.
-
-### Mandatory Evidence for Round 6B Sign-Off
-
-- Timestamped logs for all three engines.
-- OpenAlgo connection and Fyers authentication status.
-- Live quote timestamps and WebSocket tick evidence.
-- Before/after broker `positionbook` and `orderbook`.
-- Reconnection, backoff, and subscription replay traces.
-- Feed-health state transition logs and post-outage reconciliation evidence.
-- Explicit separate **PASS / FAIL** verdict for Options Momentum, Equity Intraday, and LIQ_VWAP (plus Stage FT-2 tracking: `>= 10` sessions **AND** `>= 10` completed paper trades).
+1. Verify OpenAlgo Analyze Mode (`analyze_mode: true`) and authenticated Fyers session at `http://127.0.0.1:5000`.
+2. Re-verify immutable Round 6B baseline and `2026-12-07` archive `SHA256` checksums.
+3. Confirm broker `positionbook` and `orderbook` are `VERIFIED_FLAT`, REST `429` lock (`logs/rest_rate_limit_lock.json`) is inactive, and all three engines remain in approved Paper/Analyze defaults without strategy/risk/sizing/cooldown modifications.
+4. Only after explicit user review and launch authorization, start `morning_launch.py` (`algo_sess0`), monitor live feed health/429 behavior across the full market day, run `./collect_eod.sh` at `~15:20 IST`, and generate the four EOD validation reports toward the `5–6` full forward-validation session target.
+5. Keep Options candidate-level rejection telemetry documented as a future telemetry-only backlog item (no strategy logic changes during forward validation).
 
 ---
 
@@ -189,30 +175,31 @@ Do not mark broker-side protective SL resolved merely because `place_stoploss_or
 | Software outage remediation (Round 5) | Substantial improvements implemented (`83` mocked tests) |
 | Initial localhost connectivity attempt (Round 6) | Failed – environment + 120s SDK timeout discovered |
 | Critical connectivity remediation (Round 6A) | **PASS** (Software + Localhost PTY gateway boot; `87/87` unit tests) |
-| Authenticated Analyze-mode validation (Round 6B) | **PENDING** (Weekend / expired Fyers token) |
-| Three-engine live outage recovery validation | **PENDING** (Round 6B) |
+| Authenticated Analyze-mode validation & WAN retest (Round 6B) | **PASS** (Paper/Analyze mode; `96/96` unit tests passing) |
+| Read-only EOD collector & 4-report framework (`collect_eod.sh`) | **PASS** (`2026-12-07` archive `30/30` SHA256 `OK`, `VERIFIED_FLAT`) |
+| Forward-validation full sessions (`5–6` eligible sessions) | **`0 / 5–6` FULL SESSIONS** (`2026-12-07` = `SESSION 1 — PARTIAL / BASELINE ACTIVATION`, not counted) |
 | Master Phase 2 Stage FT-2 gate (`>= 10` sessions & `>= 10` trades) | **PENDING** |
-| Broker-side protective SL integration | **PENDING** (Unwired helper only) |
+| Broker-side protective SL integration | **PENDING** (Unwired helper only; mandatory before live trading) |
 | Master Phase 3 (`stock_liq_vwap`) | **PENDING** (Blocked on Phase 2 gate) |
 | Live trading approval | **NOT APPROVED** (Paper/Analyze only) |
 
 ### Key Guardrails Against Premature Sign-Off
 
-- Unit-test PASS (`87/87`) does **not** prove authenticated broker connectivity.
-- Localhost gateway boot (`HTTP=200`) does **not** prove Fyers authentication or live WebSocket ticks.
-- Broker WS connection alone does **not** prove all three engines recover independently.
-- Analyze/Paper validation does **not** authorize live real-money trading without separate approval.
+- Unit-test PASS (`96/96`) does **not** by itself substitute for multi-session forward validation.
+- Partial baseline activation (`2026-12-07`) does **not** count toward the `5–6` full forward-validation sessions.
+- Broker-side protective SL integration remains a mandatory separate workstream before any live-trading approval.
+- Analyze/Paper validation does **not** authorize live real-money trading without separate explicit authorization.
 
 ---
 
 ## 7. Instructions for NotebookLM / AI Assistants
 
-Use this document as the latest authoritative project status snapshot (`2026-12-06`):
+Use this document as the latest authoritative project status snapshot (`2026-12-07`):
 
-1. Preserve the exact boundary between implemented fixes, mocked/unit tests (`87/87`), localhost unauthenticated PTY gateway checks, and pending authenticated market-hours validation.
-2. Never report Round 6B or live outage-recovery validation as passed yet.
+1. Preserve the exact boundary between implemented fixes/tests (`96/96`), Round 6B Paper/Analyze verification, `2026-12-07` partial baseline activation (`0 / 5–6` full sessions counted), and remaining multi-session forward validation.
+2. Never mark `2026-12-07` (`SESSION 1 — PARTIAL / BASELINE ACTIVATION`) as a full forward-validation session.
 3. Never report broker-side protective SL (`place_stoploss_order()`) as integrated.
 4. Never recommend enabling live real-money trading (`LIVE` mode).
-5. Do not alter existing strategy rules, risk caps, or position-sizing parameters unless explicitly authorized.
-6. Keep pending work (`Round 6B`, `Stage FT-2`, `Protective SL`, `Master Phase 3`) clearly separated from completed software milestones (`Rounds 5 & 6A`).
+5. Do not alter existing strategy rules, risk caps, cooldown settings, or position-sizing parameters unless explicitly authorized.
+6. Keep pending work (`5–6` Full Forward-Validation Sessions, `Stage FT-2`, `Protective SL`, `Master Phase 3`) clearly separated from completed milestones (`Rounds 5, 6A, 6B`, `EOD Collector Framework`).
 7. When explaining progress to the project owner, use clear, beginner-friendly Hinglish while keeping technical status exact.
