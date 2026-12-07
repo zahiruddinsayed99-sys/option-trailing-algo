@@ -5,8 +5,8 @@
 - [`docs/SWINGPILOT_LIQUIDITY_SWEEP_BA_SPEC_V1.md`](./SWINGPILOT_LIQUIDITY_SWEEP_BA_SPEC_V1.md)
 - [`docs/LIQ_VWAP_GAP_ANALYSIS_REPORT.md`](./LIQ_VWAP_GAP_ANALYSIS_REPORT.md)
 
-**Date:** 2026-12-04  
-**Status:** **Master Phase 2 Conditionally Approved** (after Phase 1 `3–5` session gate); **Master Phase 3 Pending** — **NO CODE, CONFIG, BRANCH, OR ENGINE MODIFICATIONS YET**
+**Date:** 2026-12-06 (Updated from 2026-12-04 baseline)  
+**Status:** **Master Phase 2 Code + Round 5/6A Connectivity Remediation Complete (`87/87` unit tests passing)**; **Round 6B Authenticated Market-Weekday Validation & Stage FT-2 Pending**; **Master Phase 3 Pending**; **Live Trading NOT APPROVED**
 
 ---
 
@@ -14,8 +14,8 @@
 
 | Master Phase | Branch / Scope | Current Status (`2026-12-04`) | Core Rule |
 |---|---|---|---|
-| **Master Phase 1** | `feat/equity-liquidity-sweep`: Cash Equity Liquidity Sweep V2.1 (`engines/equity_intraday/`) + `engines/common/` (`FeedHealthMachine`, `_verify_protective_exit`, `TelemetryWriter`) | **LIVE IN PAPER/ANALYZE MODE** — Day 1 completed cleanly (`0` trades, `₹0.00`, `13:15` handover); EOD polish (`3c4c763`) committed | Complete **3–5 clean Paper Mode sessions** (Days 2–4) before merging `feat/equity-liquidity-sweep` -> `dev`. |
-| **Master Phase 2** | `feat/phase2-engine-alignment` (cut from `dev` after Phase 1 merge):<br>Workstream A (`liquidity_vwap` alignment + BA P0 safety fixes)<br>Workstream B (`options_momentum` alignment; `10:00`/`11:30` `CE/PE` reassessment disabled by default)<br>Workstream C (`status.sh` unified summary)<br>Workstream D (`tests/test_phase2_alignment.py` + `tests/test_liq_vwap_acceptance.py`) | **CONDITIONALLY APPROVED (2026-12-04)** — queued after Phase 1 `3–5` session merge to `dev` | **Preserve existing `liq_vwap` index strategy rules** (`1m` bars, `5/7`-bar reclaim, `2`-bar reversal, `₹1,200` daily/1-lot policy, single-fire level consumption) unless explicitly approved otherwise. |
+| **Master Phase 1** | `feat/equity-liquidity-sweep`: Cash Equity Liquidity Sweep V2.1 (`engines/equity_intraday/`) + `engines/common/` (`FeedHealthMachine`, `_verify_protective_exit`, `TelemetryWriter`) | **COMPLETE & MERGED TO `dev`** — Phase 1 `43/43` tests passed and merged prior to Phase 2 branch cut | Complete **3–5 clean Paper Mode sessions** (Days 2–4) before merging `feat/equity-liquidity-sweep` -> `dev`. |
+| **Master Phase 2** | `feat/phase2-engine-alignment` (cut from `dev` after Phase 1 merge):<br>Workstream A (`liquidity_vwap` alignment + BA P0 safety fixes)<br>Workstream B (`options_momentum` alignment; `10:00`/`11:30` `CE/PE` reassessment disabled by default)<br>Workstream C (`status.sh` unified summary)<br>Workstream D (`tests/test_phase2_alignment.py` + `tests/test_liq_vwap_acceptance.py`) + Outage/Connectivity (`Rounds 5 & 6A`) | **SOFTWARE & LOCALHOST BOOT COMPLETE (`2026-12-06`) — ROUND 6B & STAGE FT-2 PENDING** (`87/87` unit tests + offline forward test passing) | **Preserve existing `liq_vwap` index strategy rules** (`1m` bars, `5/7`-bar reclaim, `2`-bar reversal, `₹1,200` daily/1-lot policy, single-fire level consumption) unless explicitly approved otherwise. |
 | **Master Phase 3** | Shared Risk/Execution Layer (`engines/common/{risk,execution}.py`) + **New `engines/stock_liq_vwap/` package** (`INFY`-type individual-stock options reversal) + Forward Validation | **CONDITIONAL ON PHASE 2 VALIDATION + SIGN-OFF** | Separate package (`engines/stock_liq_vwap/`); never overload `LiquidityVWAPEngine`. Enforces strict `₹500/trade` cap, actual contract-aware costs/slippage, `3m` context + `1m` entry, and separated cooldown/retry level lifecycle. |
 
 ---
@@ -214,3 +214,16 @@ To preserve 100% of existing transitions, invariants, and test assertions (`test
 - **Scope Exclusions:** Keep `options_momentum` `10:00`/`11:30` `CE/PE` reassessment **disabled by default** behind a config flag until separately validated; do **not** implement `stock_liq_vwap` or change `D-05`/`D-06`/`D-10` defaults.
 - **Completion Gate:** `43` existing tests + all new Phase 2 acceptance tests passing; evidence for `15:15`, feed-drop SL, exit verification, partial fills, restart recovery, and `13:30` MSS replay; `>= 10` clean paper sessions **AND** `>= 10` completed trades (continue testing if trade count is short; zero missed square-offs, orphaned positions, or unresolved exit failures).
 - **Change Control:** Before coding, confirm final Phase 2 task breakdown, affected files/tests, baseline branch/commit, and rollback tag/point. After coding, report changed files, test results, acceptance evidence, and known limitations; do **not** merge to `dev` or enable live trading without separate approval.
+
+---
+
+## 10. Progress & Validation Status Update (`2026-12-06` — `feat/phase2-engine-alignment`)
+
+| Milestone / Round | Outcome (`2026-12-06`) | Key Evidence & Notes |
+|---|---|---|
+| **Master Phase 2 Core + Adversarial P0/P1** | **Implemented** | `RECOVERY_REQUIRED` multi-orphan state, `EXIT_SUBMISSION_UNKNOWN` non-duplication, `15:15` runner lock, `CONFLICTING_SIGNALS_REJECT` (`T18`), `13:30` MSS pruning, `11:30`/`14:45` sweep cleanup, `status.sh` unified telemetry. |
+| **Round 4 & Round 5 (Outage Recovery)** | **Software Complete** | Bounded WS reconnect/backoff & subscription replay in `broker_adapter.py`; `FeedHealthMachine` recovery probes past `FEED_DEAD`; duplicate BUY/SELL guards and pending LIMIT preservation across all three engines; historical candle backfill; [`docs/INTERNET_DISCONNECT_RECOVERY_GUIDE_HINGLISH.md`](./INTERNET_DISCONNECT_RECOVERY_GUIDE_HINGLISH.md). |
+| **Round 6 & Round 6A (Critical Connectivity)** | **PASS (Software + Localhost PTY Boot)** | Configured `openalgo.api(..., timeout=8.0)` (`OPENALGO_HTTP_TIMEOUT`), synced `is_ws_healthy()` with SDK `connected` & `authenticated`, added single-flight reconnect generation tracking, verified `openalgo` PTY/`tmux` startup (`HTTP=200` in 5s, Analyze Mode active, clean `SIGINT` shutdown), and added [`tests/test_round6a_connectivity.py`](../tests/test_round6a_connectivity.py). Full suite: **`87/87` unit tests passing (`OK`)** + offline `forward_test_runner.py` passing. |
+| **Round 6B (Authenticated Market-Weekday Validation)** | **PENDING (Blocked at Preconditions)** | Checked `2026-12-06` (`Sun Dec 6 15:42 IST`): market closed (weekend), OpenAlgo stopped (`HTTP=000`), and Fyers daily access token expired (requires interactive OAuth login on next market weekday). Paper/Analyze defaults remain enabled. |
+| **Broker-Side Protective SL Integration** | **PENDING (Separate Workstream)** | `BrokerAdapter.place_stoploss_order()` exists as an unintegrated helper; normal workflows still use software-managed SL monitoring until dedicated lifecycle validation (placement on confirmed fill, exact qty, breakeven/trailing modification, cancellation before exit, and unknown-status recovery) is completed. |
+| **Master Phase 3 & Live Trading Approval** | **PENDING / NOT APPROVED** | `engines/stock_liq_vwap/` remains unstarted; live trading remains disabled until Round 6B, Stage FT-2 (`>= 10` sessions **AND** `>= 10` completed trades), and formal sign-off complete. |

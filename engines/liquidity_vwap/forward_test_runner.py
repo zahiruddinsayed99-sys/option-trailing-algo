@@ -25,6 +25,7 @@ def run_synthetic_forward_test() -> None:
         paper_mode=True,
         telemetry_mode_tag="FORWARD_TEST",
         telemetry_log_path=forward_test_log,
+        state_path=os.path.join(REPO_ROOT, "logs", "forward_test_state.json"),
     )
     broker = SharedBrokerBridge(cfg, offline_sim=True)
     broker.sim_option_vwap = 68.0  # Strike-chart Option VWAP < entry premiums (75.0 / 78.0)

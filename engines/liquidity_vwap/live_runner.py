@@ -11,8 +11,17 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 import config as root_config
+from engines.common.feed_health import (
+    FEED_DEAD,
+    FEED_DEAD_TIMEOUT_SEC,
+    FEED_LIVE,
+    FEED_MAX_RECOVERY_ATTEMPTS,
+    FEED_RECOVERING,
+    FEED_STALE,
+    FeedHealthMachine,
+)
 from engines.liquidity_vwap.engine import LiquidityVWAPEngine, SharedBrokerBridge
-from engines.liquidity_vwap.models import Candle, EngineConfig, EngineState
+from engines.liquidity_vwap.models import Candle, EngineConfig, EngineState, LiquidityType
 
 MAX_QUOTE_FAILURES = 10
 FEED_PAUSE_POLL_SEC = 5.0
@@ -38,10 +47,21 @@ class FeedHealthWatchdog:
         stale_threshold_sec: float = FEED_STALE_THRESHOLD_SEC,
         resubscribe_cooldown_sec: float = FEED_RESUBSCRIBE_COOLDOWN_SEC,
         rest_cooldown_sec: float = FEED_REST_COOLDOWN_SEC,
+        dead_timeout_sec: float = FEED_DEAD_TIMEOUT_SEC,
+        max_recovery_attempts: int = FEED_MAX_RECOVERY_ATTEMPTS,
     ):
         self.stale_threshold_sec = float(stale_threshold_sec)
         self.resubscribe_cooldown_sec = float(resubscribe_cooldown_sec)
         self.rest_cooldown_sec = float(rest_cooldown_sec)
+        self.dead_timeout_sec = float(dead_timeout_sec)
+        self.max_recovery_attempts = int(max_recovery_attempts)
+        self.machine = FeedHealthMachine(
+            stale_threshold_sec=self.stale_threshold_sec,
+            dead_timeout_sec=self.dead_timeout_sec,
+            recovery_cooldown_sec=self.resubscribe_cooldown_sec,
+            rest_cooldown_sec=self.rest_cooldown_sec,
+            max_recovery_attempts=self.max_recovery_attempts,
+        )
         self._symbols: Dict[Tuple[str, str], Dict] = {}
 
     def _ensure(self, symbol: str, exchange: str) -> Dict:
@@ -51,13 +71,29 @@ class FeedHealthWatchdog:
                 "last_valid_tick_ts": None,
                 "last_ws_tick_ts": None,
                 "stale": False,
+                "feed_state": FEED_LIVE,
                 "stale_since": None,
                 "last_stale_log_ts": 0.0,
                 "last_rest_fallback_ts": 0.0,
                 "resub_attempts": 0,
                 "rest_fallback_attempts": 0,
+                "reconcile_pending": False,
+                "last_outage_sec": 0.0,
             }
         return self._symbols[key]
+
+    def needs_reconciliation(self, symbol: str, exchange: str) -> bool:
+        return bool(self._ensure(symbol, exchange).get("reconcile_pending", False))
+
+    def mark_reconciled(self, symbol: str, exchange: str) -> float:
+        rec = self._ensure(symbol, exchange)
+        dur = float(rec.get("last_outage_sec", 0.0) or 0.0)
+        rec["reconcile_pending"] = False
+        rec["last_outage_sec"] = 0.0
+        return dur
+
+    def is_feed_dead(self, symbol: str, exchange: str) -> bool:
+        return self._ensure(symbol, exchange).get("feed_state") == FEED_DEAD
 
     def mark_initialized(self, symbol: str, exchange: str, now_mono: Optional[float] = None) -> None:
         rec = self._ensure(symbol, exchange)
@@ -100,7 +136,12 @@ class FeedHealthWatchdog:
             return ltp, True
 
         rb = bridge.root_broker
-        ws_connected = bool(rb is not None and getattr(rb, "ws_connected", False))
+        ws_connected = bool(
+            rb is not None and (rb.is_ws_healthy() if hasattr(rb, "is_ws_healthy") else getattr(rb, "ws_connected", False))
+        )
+        if not ws_connected and rb is not None and hasattr(rb, "maybe_reconnect_ws"):
+            if rb.maybe_reconnect_ws(now_mono=now_m):
+                ws_connected = bool(getattr(rb, "ws_connected", False))
 
         if ws_connected:
             ws_ltp = bridge.fetch_ws_ltp(symbol, exchange)
@@ -119,11 +160,16 @@ class FeedHealthWatchdog:
                 )
                 if confirmed_fresh:
                     was_stale = rec["stale"]
+                    outage_sec = max(0.0, now_m - rec["stale_since"]) if (was_stale and rec["stale_since"] is not None) else 0.0
                     rec["stale"] = False
+                    rec["feed_state"] = FEED_LIVE
                     rec["stale_since"] = None
                     rec["last_valid_tick_ts"] = now_m
                     rec["last_ws_tick_ts"] = ws_tick_ts or now_m
+                    self.machine.process_quote(symbol, {"ltp": float(ws_ltp)}, now_ist=now_dt, now_mono=now_m)
                     if was_stale:
+                        rec["reconcile_pending"] = True
+                        rec["last_outage_sec"] = max(float(rec.get("last_outage_sec", 0.0) or 0.0), outage_sec)
                         print(f"\n[FEED RESUMED] Fresh WebSocket ticks confirmed for {exchange}:{symbol} @ {ws_ltp:.2f}.")
                     return float(ws_ltp), True
 
@@ -143,6 +189,7 @@ class FeedHealthWatchdog:
             ):
                 if not rec["stale"]:
                     rec["stale"] = True
+                    rec["feed_state"] = FEED_STALE
                     rec["stale_since"] = now_m
 
                 if (now_m - rec["last_stale_log_ts"]) >= 15.0:
@@ -155,6 +202,8 @@ class FeedHealthWatchdog:
                 if hasattr(rb, "resubscribe_quote"):
                     if rb.resubscribe_quote(symbol, exchange, cooldown_sec=self.resubscribe_cooldown_sec):
                         rec["resub_attempts"] += 1
+                        if rec["feed_state"] == FEED_STALE:
+                            rec["feed_state"] = FEED_RECOVERING
 
                 # Controlled REST fallback strictly honoring 60s global REST cooldown (never a 15s bypass)
                 if (
@@ -173,6 +222,18 @@ class FeedHealthWatchdog:
                         )
                     except Exception:
                         pass
+
+                stale_elapsed = max(0.0, now_m - rec["stale_since"]) if rec["stale_since"] is not None else 0.0
+                if (
+                    stale_elapsed >= self.dead_timeout_sec
+                    and rec["resub_attempts"] >= self.max_recovery_attempts
+                    and rec["feed_state"] != FEED_DEAD
+                ):
+                    rec["feed_state"] = FEED_DEAD
+                    print(
+                        f"\n[FEED DEAD] {exchange}:{symbol} recovery exhausted "
+                        f"({rec['resub_attempts']} attempts, {stale_elapsed:.1f}s stale)."
+                    )
 
             return None, False
 
@@ -316,7 +377,7 @@ def _recover_daily_stats_from_telemetry(
                     and rec.get("event") == "POSITION_CLOSED"
                 ):
                     trade_count += 1
-                    daily_pnl += float(rec.get("pnl", 0.0) or 0.0)
+                    daily_pnl += float(rec.get("pnl_net", rec.get("pnl", 0.0)) or 0.0)
                     if rec.get("reason") == "FULL_STOP_LOSS":
                         full_sls += 1
     except Exception:
@@ -547,6 +608,151 @@ def _hydrate_today_1m_bars(
     return hydrated
 
 
+def _process_live_tick_step(
+    *,
+    engine: LiquidityVWAPEngine,
+    bridge: SharedBrokerBridge,
+    watchdog: FeedHealthWatchdog,
+    cfg: EngineConfig,
+    idx: str,
+    spot_symbol: str,
+    spot_exchange: str,
+    now: datetime,
+    current_bar: Optional[Candle],
+    fallback_sim_ltp: Optional[float] = None,
+) -> Tuple[Optional[Candle], bool, float]:
+    """
+    Executes one live-runner polling iteration.
+    Returns (updated_current_bar, should_break, sleep_seconds).
+    """
+    now_t = now.time()
+
+    if engine.state == EngineState.DAILY_HALT and not engine.has_unresolved_exposure:
+        print("\n[HALT] Engine reached DAILY_HALT. Stopping cleanly.")
+        return current_bar, True, 0.0
+
+    # 1. Hard 15:15 IST square-off (P0-1): never break while position/recovered exposure remains unresolved
+    if now_t >= cfg.hard_squareoff_time:
+        if current_bar is not None and current_bar.timestamp.time() < cfg.hard_squareoff_time:
+            engine.on_1m_bar(current_bar)
+        engine.force_squareoff_eod(now, exit_reason="HARD_SQUAREOFF_1515")
+        if engine.has_unresolved_exposure:
+            syms = [p.option_symbol for p in (engine.recovered_positions or ([engine.position] if engine.position else []))]
+            print(
+                f"\n[EOD CRITICAL] Exposure still open ({syms}) — retrying exit/reconciliation before shutdown."
+            )
+            return current_bar, False, FEED_PAUSE_POLL_SEC
+        print(f"\n[EOD] Reached {cfg.hard_squareoff_time.strftime('%H:%M')} IST square-off. Exiting.")
+        return current_bar, True, 0.0
+
+    if now_t < cfg.market_open:
+        return current_bar, False, cfg.quote_cooldown_sec
+
+    # P1-4 / Session-boundary expiry: expire ALL active morning sweeps (including FSH/FSL) at 11:30 & all sweeps at 14:45
+    if engine.active_sweep is not None:
+        sess = getattr(engine.active_sweep, "session_window", "") or (
+            "MORNING" if engine.active_sweep.sweep_candle_time.time() <= cfg.morning_window_end else "AFTERNOON"
+        )
+        morning_expired = sess == "MORNING" and now_t >= cfg.morning_window_end
+        afternoon_expired = now_t >= cfg.afternoon_window_end
+        if morning_expired or afternoon_expired:
+            engine.expire_stale_window_sweep(now)
+
+    # 2. Poll spot feed; if stale, decouple open-position option SL/Target monitoring from spot skip
+    spot_ltp, is_fresh_tick = watchdog.poll_fresh_ltp(
+        spot_symbol,
+        spot_exchange,
+        bridge=bridge,
+        now_dt=now,
+        fallback_sim_ltp=fallback_sim_ltp,
+    )
+    spot_valid = bool(is_fresh_tick and spot_ltp is not None and spot_ltp > 0.0)
+
+    if not spot_valid:
+        if engine.has_unresolved_exposure:
+            opt_sym = engine.position.option_symbol if engine.position else engine.recovered_positions[0].option_symbol
+            watchdog.mark_initialized(opt_sym, engine.opt_exchange)
+            if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
+                watchdog.poll_fresh_ltp(
+                    opt_sym,
+                    engine.opt_exchange,
+                    bridge=bridge,
+                    now_dt=now,
+                )
+            if watchdog.is_feed_dead(opt_sym, engine.opt_exchange):
+                engine.force_squareoff_eod(now, exit_reason="FEED_DEAD_EMERGENCY_EXIT")
+            else:
+                # Keep option SL / BE / Target monitoring active with spot_ltp=None (index SL paused)
+                engine.check_open_position_tick(now, spot_ltp=None)
+        sleep_sec = FEED_PAUSE_POLL_SEC if (
+            bridge.is_rate_limited() or watchdog.get_record(spot_symbol, spot_exchange).get("stale")
+        ) else cfg.quote_cooldown_sec
+        return current_bar, False, sleep_sec
+
+    assert spot_ltp is not None
+    # Post-outage broker reconciliation & 1m bar backfill BEFORE processing the resumed candle
+    if watchdog.needs_reconciliation(spot_symbol, spot_exchange):
+        outage_sec = watchdog.mark_reconciled(spot_symbol, spot_exchange)
+        engine.reconcile_after_outage(now)
+        if (
+            outage_sec >= 60.0
+            and not bridge.is_rate_limited()
+            and hasattr(bridge.root_broker, "fetch_intraday_history")
+        ):
+            _hydrate_today_1m_bars(engine, bridge, spot_symbol, spot_exchange, now.date(), retry_delays=())
+
+    # 3. Update 1m spot bar continuously (even if option feed pauses)
+    bar_minute = now.replace(second=0, microsecond=0)
+    if current_bar is None:
+        current_bar = Candle(
+            timestamp=bar_minute,
+            open=spot_ltp,
+            high=spot_ltp,
+            low=spot_ltp,
+            close=spot_ltp,
+            volume=0.0,
+        )
+    elif bar_minute > current_bar.timestamp:
+        engine.on_1m_bar(current_bar)
+        current_bar = Candle(
+            timestamp=bar_minute,
+            open=spot_ltp,
+            high=spot_ltp,
+            low=spot_ltp,
+            close=spot_ltp,
+            volume=0.0,
+        )
+    else:
+        current_bar.high = max(current_bar.high, spot_ltp)
+        current_bar.low = min(current_bar.low, spot_ltp)
+        current_bar.close = spot_ltp
+
+    # 4. Monitor active/recovered option positions (refresh option watchdog, then run tick checks)
+    if engine.has_unresolved_exposure:
+        opt_sym = engine.position.option_symbol if engine.position else engine.recovered_positions[0].option_symbol
+        watchdog.mark_initialized(opt_sym, engine.opt_exchange)
+        if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
+            watchdog.poll_fresh_ltp(
+                opt_sym,
+                engine.opt_exchange,
+                bridge=bridge,
+                now_dt=now,
+            )
+        if engine.has_unresolved_exposure:
+            if watchdog.is_feed_dead(opt_sym, engine.opt_exchange):
+                engine.force_squareoff_eod(now, spot_ltp=spot_ltp, exit_reason="FEED_DEAD_EMERGENCY_EXIT")
+            else:
+                engine.check_open_position_tick(now, spot_ltp=spot_ltp)
+
+    pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
+    print(
+        f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | Levels {len(engine.tracker.levels)} | {engine.state.value}{pos_s}   ",
+        end="\r",
+        flush=True,
+    )
+    return current_bar, False, cfg.quote_cooldown_sec
+
+
 def run_live(
     auto_mode: bool = False,
     preferred_index: str = "AUTO",
@@ -586,10 +792,14 @@ def run_live(
         engine.daily_realized_pnl = rec_pnl
         engine.daily_full_sls = rec_sls
         engine.trade_counter = rec_trades
-        if rec_pnl <= cfg.daily_max_loss or rec_sls >= cfg.max_daily_full_sls:
+        if (
+            rec_pnl <= cfg.daily_max_loss
+            or rec_sls >= cfg.max_daily_full_sls
+            or rec_trades >= cfg.max_daily_trades
+        ):
             print(
                 f"[DAILY CAP REACHED] Recovered today P&L ₹{rec_pnl:.2f} (cap ₹{cfg.daily_max_loss:.2f}) "
-                f"| Full SLs: {rec_sls}/{cfg.max_daily_full_sls}. Halting."
+                f"| Full SLs: {rec_sls}/{cfg.max_daily_full_sls} | Trades: {rec_trades}/{cfg.max_daily_trades}. Halting."
             )
             return
 
@@ -603,9 +813,16 @@ def run_live(
             cli_pdl=cli_pdl,
         )
         now = datetime.now()
+        engine.reconcile_on_startup(now)
         if pdh is not None and pdl is not None:
             engine.initialize_pre_market(pdh=pdh, pdl=pdl, ts=now)
             print(f"[PRE-MARKET | {pdh_source.upper()}] Prior Day ({prev_ts}) -> PDH: {pdh:.2f} | PDL: {pdl:.2f}")
+        elif engine.has_unresolved_exposure or engine.state == EngineState.RECOVERY_REQUIRED:
+            engine._entry_blocked_unreconciled = True
+            print(
+                f"[STARTUP OUTAGE RECOVERY] 1D PDH/PDL unavailable for {spot_exchange}:{spot_symbol}, "
+                "but open broker/persisted exposure exists — blocking new entries and entering position recovery loop."
+            )
         elif now.time() > engine.cfg.morning_window_end:
             # Past 11:30 IST, PDH/PDL morning window is closed; afternoon trades use Fresh Swing levels only
             print(
@@ -635,10 +852,17 @@ def run_live(
         else:
             hydrated = _hydrate_today_1m_bars(engine, bridge, spot_symbol, spot_exchange, today)
             now = datetime.now()
-        if engine.cfg.market_open <= now.time() < engine.cfg.morning_window_start:
-            engine.state = EngineState.OPENING_COOLDOWN
-        elif now.time() >= engine.cfg.morning_window_start:
-            engine.state = EngineState.SCANNING_LIQUIDITY
+        if (engine._daily_halt_reason or engine.state == EngineState.DAILY_HALT) and not engine.has_unresolved_exposure:
+            engine.state = EngineState.DAILY_HALT
+            print(
+                f"[HALT RESTORED] Persisted DAILY_HALT ({engine._daily_halt_reason or 'DAILY_HALT'}). Halting."
+            )
+            return
+        if not engine.has_unresolved_exposure and engine.state != EngineState.RECOVERY_REQUIRED:
+            if engine.cfg.market_open <= now.time() < engine.cfg.morning_window_start:
+                engine.state = EngineState.OPENING_COOLDOWN
+            elif now.time() >= engine.cfg.morning_window_start:
+                engine.state = EngineState.SCANNING_LIQUIDITY
         print(
             f"[HYDRATED] {hydrated} 1m bars | Levels: {list(engine.tracker.levels.keys())} "
             f"| Daily P&L: ₹{engine.daily_realized_pnl:.2f} (Cap: ₹{cfg.daily_max_loss:.0f})"
@@ -649,90 +873,30 @@ def run_live(
         watchdog.mark_initialized(spot_symbol, spot_exchange)
 
         while True:
-            now = datetime.now()
-            now_t = now.time()
-
-            if engine.state == EngineState.DAILY_HALT:
-                print("\n[HALT] Engine reached DAILY_HALT. Stopping cleanly.")
-                break
-
-            if now_t >= cfg.hard_squareoff_time:
-                if current_bar is not None:
-                    engine.on_1m_bar(current_bar)
-                elif engine.position is not None:
-                    engine.check_open_position_tick(now, current_bar.close if current_bar else 0.0)
-                print(f"\n[EOD] Reached {cfg.hard_squareoff_time.strftime('%H:%M')} IST square-off. Exiting.")
-                break
-
-            if now_t < cfg.market_open:
-                pytime.sleep(cfg.quote_cooldown_sec)
-                continue
-
-            spot_ltp, is_fresh_tick = watchdog.poll_fresh_ltp(
-                spot_symbol,
-                spot_exchange,
-                bridge=bridge,
-                now_dt=now,
-                fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
-            )
-            if not is_fresh_tick or spot_ltp is None or spot_ltp <= 0.0:
-                sleep_sec = FEED_PAUSE_POLL_SEC if (
-                    bridge.is_rate_limited() or watchdog.get_record(spot_symbol, spot_exchange).get("stale")
-                ) else cfg.quote_cooldown_sec
+            try:
+                now = datetime.now()
+                current_bar, should_break, sleep_sec = _process_live_tick_step(
+                    engine=engine,
+                    bridge=bridge,
+                    watchdog=watchdog,
+                    cfg=cfg,
+                    idx=idx,
+                    spot_symbol=spot_symbol,
+                    spot_exchange=spot_exchange,
+                    now=now,
+                    current_bar=current_bar,
+                    fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
+                )
+                if should_break:
+                    break
                 pytime.sleep(sleep_sec)
-                continue
-
-            if engine.position is not None:
-                opt_sym = engine.position.option_symbol
-                watchdog.mark_initialized(opt_sym, engine.opt_exchange)
-                if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
-                    _, opt_fresh = watchdog.poll_fresh_ltp(
-                        opt_sym,
-                        engine.opt_exchange,
-                        bridge=bridge,
-                        now_dt=now,
-                    )
-                    if not opt_fresh and watchdog.get_record(opt_sym, engine.opt_exchange).get("stale"):
-                        pytime.sleep(cfg.quote_cooldown_sec)
-                        continue
-
-            bar_minute = now.replace(second=0, microsecond=0)
-            if current_bar is None:
-                current_bar = Candle(
-                    timestamp=bar_minute,
-                    open=spot_ltp,
-                    high=spot_ltp,
-                    low=spot_ltp,
-                    close=spot_ltp,
-                    volume=0.0,
-                )
-            elif bar_minute > current_bar.timestamp:
-                # Finalize previous 1m candle and feed deterministic state machine
-                engine.on_1m_bar(current_bar)
-                current_bar = Candle(
-                    timestamp=bar_minute,
-                    open=spot_ltp,
-                    high=spot_ltp,
-                    low=spot_ltp,
-                    close=spot_ltp,
-                    volume=0.0,
-                )
-            else:
-                current_bar.high = max(current_bar.high, spot_ltp)
-                current_bar.low = min(current_bar.low, spot_ltp)
-                current_bar.close = spot_ltp
-
-            # Monitor active option position on live ticks between bar closes
-            if engine.position is not None:
-                engine.check_open_position_tick(now, spot_ltp)
-
-            pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
-            print(
-                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | Levels {len(engine.tracker.levels)} | {engine.state.value}{pos_s}   ",
-                end="\r",
-                flush=True,
-            )
-            pytime.sleep(cfg.quote_cooldown_sec)
+            except Exception as loop_exc:
+                print(f"\n[LOOP EXCEPTION GUARD] LIQ_VWAP iteration error: {loop_exc} — retaining state & retrying in {FEED_PAUSE_POLL_SEC:.0f}s.")
+                try:
+                    engine.save_state(datetime.now())
+                except Exception:
+                    pass
+                pytime.sleep(FEED_PAUSE_POLL_SEC)
     except KeyboardInterrupt:
         print("\n[SHUTDOWN] Interrupted by user.")
     finally:

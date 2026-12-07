@@ -163,6 +163,7 @@ class FeedHealthMachine:
         dead_timeout_sec: float = FEED_DEAD_TIMEOUT_SEC,
         recovery_cooldown_sec: float = FEED_RECOVERY_COOLDOWN_SEC,
         rest_cooldown_sec: float = FEED_REST_COOLDOWN_SEC,
+        dead_probe_cooldown_sec: Optional[float] = None,
         max_recovery_attempts: int = FEED_MAX_RECOVERY_ATTEMPTS,
         rate_limit_lock_path: Optional[str] = REST_RATE_LIMIT_LOCK_PATH,
     ):
@@ -170,6 +171,9 @@ class FeedHealthMachine:
         self.dead_timeout_sec = float(dead_timeout_sec)
         self.recovery_cooldown_sec = float(recovery_cooldown_sec)
         self.rest_cooldown_sec = float(rest_cooldown_sec)
+        self.dead_probe_cooldown_sec = float(
+            dead_probe_cooldown_sec if dead_probe_cooldown_sec is not None else max(self.rest_cooldown_sec, 60.0)
+        )
         self.max_recovery_attempts = int(max_recovery_attempts)
         self.rate_limit_lock_path = rate_limit_lock_path
         self._symbols = {}
@@ -188,7 +192,10 @@ class FeedHealthMachine:
                 "recovery_attempts": 0,
                 "last_recovery_mono": None,
                 "last_rest_probe_mono": None,
+                "last_dead_probe_mono": None,
                 "last_reject_reason": None,
+                "reconcile_pending": False,
+                "last_outage_sec": 0.0,
             }
         return self._symbols[sym]
 
@@ -201,6 +208,21 @@ class FeedHealthMachine:
     def is_live(self, sym: str) -> bool:
         rec = self._ensure(sym)
         return rec["state"] == FEED_LIVE and rec["last_valid_ltp"] is not None
+
+    def needs_reconciliation(self, sym: Optional[str] = None) -> bool:
+        if sym is not None:
+            return bool(self._ensure(sym).get("reconcile_pending", False))
+        return any(bool(r.get("reconcile_pending", False)) for r in self._symbols.values())
+
+    def mark_reconciled(self, sym: Optional[str] = None) -> float:
+        """Clears post-outage reconciliation flags and returns max resumed outage duration in seconds."""
+        max_outage = 0.0
+        targets = [self._ensure(sym)] if sym is not None else list(self._symbols.values())
+        for rec in targets:
+            max_outage = max(max_outage, float(rec.get("last_outage_sec", 0.0) or 0.0))
+            rec["reconcile_pending"] = False
+            rec["last_outage_sec"] = 0.0
+        return max_outage
 
     def validate_quote(
         self,
@@ -304,10 +326,18 @@ class FeedHealthMachine:
             rec["last_valid_ltp"] = result
             if ex_ts is not None:
                 rec["last_exchange_ts"] = ex_ts
+            stale_dur = (
+                max(0.0, now_m - float(rec["stale_since_mono"]))
+                if rec.get("stale_since_mono") is not None
+                else 0.0
+            )
             rec["stale_since_mono"] = None
             rec["recovery_attempts"] = 0
+            rec["last_dead_probe_mono"] = None
             rec["last_reject_reason"] = None
             if prev_state != FEED_LIVE:
+                rec["reconcile_pending"] = True
+                rec["last_outage_sec"] = max(float(rec.get("last_outage_sec", 0.0) or 0.0), stale_dur)
                 print(f"\n[FEED RESUMED | {sym}] {prev_state} -> FEED_LIVE @ ₹{result:.2f}")
             return FEED_LIVE
 
@@ -347,31 +377,45 @@ class FeedHealthMachine:
         now_ist: Optional[datetime.datetime] = None,
         now_mono: Optional[float] = None,
     ) -> str:
-        """Controlled WS resubscription + 60s-cooldown-respecting REST probe for stale/recovering feeds."""
+        """Controlled WS reconnect/resubscription + cooldown-respecting REST probe (continues slowly in FEED_DEAD)."""
         rec = self._ensure(sym)
-        if rec["state"] in (FEED_LIVE, FEED_DEAD):
-            return rec["state"]
+        if rec["state"] == FEED_LIVE:
+            return FEED_LIVE
 
         now_m = time.monotonic() if now_mono is None else float(now_mono)
-        if rec["state"] == FEED_STALE:
-            rec["state"] = FEED_RECOVERING
-
-        if rec["last_recovery_mono"] is not None and (now_m - rec["last_recovery_mono"]) < self.recovery_cooldown_sec:
-            return rec["state"]
+        if rec["state"] == FEED_DEAD:
+            last_dead = rec.get("last_dead_probe_mono")
+            if last_dead is None:
+                rec["last_dead_probe_mono"] = now_m
+                return FEED_DEAD
+            if (now_m - float(last_dead)) < self.dead_probe_cooldown_sec:
+                return FEED_DEAD
+            rec["last_dead_probe_mono"] = now_m
+        else:
+            if rec["state"] == FEED_STALE:
+                rec["state"] = FEED_RECOVERING
+            if rec["last_recovery_mono"] is not None and (now_m - rec["last_recovery_mono"]) < self.recovery_cooldown_sec:
+                return rec["state"]
 
         rec["last_recovery_mono"] = now_m
         rec["recovery_attempts"] += 1
 
-        if getattr(broker, "ws_connected", False) and getattr(broker, "client", None):
+        if getattr(broker, "client", None):
             try:
-                if hasattr(broker, "resubscribe_quote"):
-                    broker.resubscribe_quote(sym, exchange)
-                else:
-                    with getattr(broker, "_sub_lock", _NullLock()):
-                        if hasattr(broker, "subscribed"):
-                            broker.subscribed.discard((sym, exchange))
-                    if hasattr(broker, "ensure_subscribed"):
-                        broker.ensure_subscribed(sym, exchange)
+                if not getattr(broker, "ws_connected", False) and hasattr(broker, "maybe_reconnect_ws"):
+                    broker.maybe_reconnect_ws(now_mono=now_m)
+                if getattr(broker, "ws_connected", False):
+                    if hasattr(broker, "resubscribe_quote"):
+                        try:
+                            broker.resubscribe_quote(sym, exchange, now_mono=now_m)
+                        except TypeError:
+                            broker.resubscribe_quote(sym, exchange)
+                    else:
+                        with getattr(broker, "_sub_lock", _NullLock()):
+                            if hasattr(broker, "subscribed"):
+                                broker.subscribed.discard((sym, exchange))
+                        if hasattr(broker, "ensure_subscribed"):
+                            broker.ensure_subscribed(sym, exchange)
             except Exception:
                 pass
 
@@ -566,3 +610,147 @@ def _verify_protective_exit(
         return False, f"Position verification error: {exc}"
 
     return True, f"VERIFIED:{orderid}:{order_status or 'ok'}"
+
+
+def inspect_broker_exposure(
+    broker: Any,
+    symbol: Optional[str] = None,
+    exchange: Optional[str] = None,
+) -> Tuple[str, int, float, Optional[list]]:
+    """
+    Inspects signed broker net quantity and returns (status, signed_qty, avg_price, all_positions).
+    status is 'OPEN', 'FLAT', or 'API_ERROR' (when positions cannot be fetched cleanly).
+    """
+    if getattr(broker, "mode", "").upper() == "SIMULATION":
+        if hasattr(broker, "get_positions"):
+            rows = broker.get_positions()
+            if not isinstance(rows, list):
+                return "FLAT", 0, 0.0, []
+        else:
+            return "FLAT", 0, 0.0, []
+    else:
+        if not hasattr(broker, "get_positions"):
+            return "API_ERROR", 0, 0.0, None
+        try:
+            rows = broker.get_positions()
+        except Exception:
+            return "API_ERROR", 0, 0.0, None
+        if not isinstance(rows, list):
+            return "API_ERROR", 0, 0.0, None
+
+    if symbol is None:
+        non_zero = [
+            r for r in rows
+            if isinstance(r, dict) and int(float(r.get("quantity") or r.get("netqty") or r.get("net_quantity") or 0)) != 0
+        ]
+        if non_zero:
+            r0 = non_zero[0]
+            q0 = int(float(r0.get("quantity") or r0.get("netqty") or r0.get("net_quantity") or 0))
+            p0 = float(r0.get("average_price") or r0.get("avg_price") or 0.0)
+            return "OPEN", q0, p0, rows
+        return "FLAT", 0, 0.0, rows
+
+    sym_u = str(symbol).strip().upper()
+    exch_u = str(exchange).strip().upper() if exchange else None
+    signed_total = 0
+    avg_px = 0.0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        r_sym = str(r.get("symbol") or "").strip().upper()
+        r_exch = str(r.get("exchange") or (exch_u or "")).strip().upper()
+        if r_sym == sym_u and (exch_u is None or r_exch == exch_u):
+            signed_total += int(float(r.get("quantity") or r.get("netqty") or r.get("net_quantity") or 0))
+            rp = float(r.get("average_price") or r.get("avg_price") or 0.0)
+            if rp > 0.0:
+                avg_px = rp
+    if signed_total != 0:
+        return "OPEN", signed_total, avg_px, rows
+    return "FLAT", 0, 0.0, rows
+
+
+def reconcile_exit_before_submit(
+    broker: Any,
+    symbol: str,
+    exchange: str,
+    expected_action: str,
+    expected_qty: int,
+) -> dict:
+    """
+    Reconciles broker positions and orderbook before submitting any protective/market exit.
+    Prevents duplicate exits when an earlier exit already executed or remains open/pending.
+    """
+    if getattr(broker, "mode", "").upper() == "SIMULATION":
+        return {
+            "decision": "PROCEED_EXIT",
+            "effective_action": str(expected_action).upper(),
+            "effective_qty": int(expected_qty),
+            "open_exit_order": None,
+            "filled_avg_price": 0.0,
+        }
+
+    pos_status, signed_qty, _, _ = inspect_broker_exposure(broker, symbol=symbol, exchange=exchange)
+    if pos_status == "API_ERROR":
+        return {
+            "decision": "API_ERROR",
+            "effective_action": str(expected_action).upper(),
+            "effective_qty": int(expected_qty),
+            "open_exit_order": None,
+            "filled_avg_price": 0.0,
+        }
+
+    try:
+        orders = broker.get_orderbook() if hasattr(broker, "get_orderbook") else None
+    except Exception:
+        orders = None
+    if not isinstance(orders, list):
+        return {
+            "decision": "API_ERROR",
+            "effective_action": str(expected_action).upper(),
+            "effective_qty": abs(int(signed_qty)) or int(expected_qty),
+            "open_exit_order": None,
+            "filled_avg_price": 0.0,
+        }
+
+    sym_u = str(symbol).strip().upper()
+    exch_u = str(exchange).strip().upper()
+    eff_action = ("BUY" if signed_qty < 0 else "SELL") if signed_qty != 0 else str(expected_action).upper()
+    last_fill_px = 0.0
+    for o in orders:
+        if not isinstance(o, dict):
+            continue
+        if str(o.get("symbol") or "").strip().upper() != sym_u:
+            continue
+        if str(o.get("exchange") or exch_u).strip().upper() != exch_u:
+            continue
+        if str(o.get("action") or "").strip().upper() != eff_action:
+            continue
+        st = str(o.get("order_status") or "").strip().lower()
+        avg_p = float(o.get("average_price") or o.get("price") or 0.0)
+        if int(o.get("filled_quantity", 0) or 0) > 0 and avg_p > 0.0:
+            last_fill_px = avg_p
+        if st in ("open", "pending", "partial", "trigger pending"):
+            return {
+                "decision": "WAIT_OPEN_EXIT",
+                "effective_action": eff_action,
+                "effective_qty": abs(int(signed_qty)) or int(expected_qty),
+                "open_exit_order": o,
+                "filled_avg_price": last_fill_px,
+            }
+
+    if pos_status == "FLAT":
+        return {
+            "decision": "ALREADY_FLAT",
+            "effective_action": eff_action,
+            "effective_qty": 0,
+            "open_exit_order": None,
+            "filled_avg_price": last_fill_px,
+        }
+
+    return {
+        "decision": "PROCEED_EXIT",
+        "effective_action": eff_action,
+        "effective_qty": abs(int(signed_qty)),
+        "open_exit_order": None,
+        "filled_avg_price": last_fill_px,
+    }

@@ -362,9 +362,31 @@ def _build_screener_result(
     }
 
 
+def resolve_regime_direction(default: str = "PE", regime_path: str = None, today: datetime.date = None) -> str:
+    """Reads today's market_regime_state.json if available to infer CE/PE when opt_type='AUTO'."""
+    target = regime_path or getattr(config, "MARKET_REGIME_STATE_PATH", None)
+    if not target or not os.path.isfile(target):
+        return default
+    ref_today = (today or datetime.date.today()).strftime("%Y-%m-%d")
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("date") != ref_today:
+            return default
+        reg = str(data.get("regime") or data.get("market_regime") or "").strip().upper()
+        if "BULL" in reg:
+            return "CE"
+        if "BEAR" in reg:
+            return "PE"
+    except Exception:
+        pass
+    return default
+
+
 def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = None, auto: bool = False, broker=None):
     """Screens up to 4 OTM strikes in the target capital band and returns structured result dict."""
-    opt_in = opt_type.strip().upper()
+    raw_opt = (opt_type or "PE").strip().upper()
+    opt_in = resolve_regime_direction(default="PE") if raw_opt == "AUTO" else raw_opt
     if opt_in not in ("CE", "PE"):
         print(f"[ERROR] Unsupported direction '{opt_in}'. Use CE or PE.")
         return None

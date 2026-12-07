@@ -21,12 +21,22 @@ class BrokerAdapter:
     self._sub_lock = threading.Lock()
     self._quote_lock = threading.Lock()
     self._order_lock = threading.Lock()
+    self._reconnect_lock = threading.Lock()
     self._quote_cache = {}
     self._ws_quotes = {}
     self._ws_last_valid_ts = {}
     self._last_resub_ts = {}
     self._last_rest_quote_ts = 0.0
     self._rate_limit_until = 0.0
+    self._ws_reconnect_attempts = 0
+    self._ws_next_reconnect_mono = 0.0
+    self._ws_conn_generation = 0
+    self._ws_replayed_generation = -1
+    self._last_ws_connect_err = None
+    self._rest_timeout_sec = max(
+        1.0,
+        float(getattr(config, "OPENALGO_HTTP_TIMEOUT", os.getenv("OPENALGO_HTTP_TIMEOUT", "8.0"))),
+    )
     self._rate_limit_lock_path = REST_RATE_LIMIT_LOCK_PATH
     self._analyze_mode_cache = None
     self._analyze_mode_checked_ts = 0.0
@@ -109,18 +119,172 @@ class BrokerAdapter:
       from openalgo import api
 
       self.client = api(
-          api_key=config.OPENALGO_API_KEY, host=config.OPENALGO_HOST
+          api_key=config.OPENALGO_API_KEY,
+          host=config.OPENALGO_HOST,
+          timeout=self._rest_timeout_sec,
       )
       try:
-        self.client.connect()
-        self.ws_connected = True
-        print("[BROKER] OpenAlgo WebSocket connected (Zero-429 real-time stream).")
+        connected = self.client.connect()
+        sdk_conn = getattr(self.client, "connected", True)
+        sdk_auth = getattr(self.client, "authenticated", True)
+        ok_init = (
+            connected is not False
+            and (not isinstance(sdk_conn, bool) or sdk_conn)
+            and (not isinstance(sdk_auth, bool) or sdk_auth)
+        )
+        self.ws_connected = bool(ok_init)
+        if self.ws_connected:
+          self._ws_conn_generation = 1
+          print(
+              f"[BROKER] OpenAlgo WebSocket connected (Zero-429 real-time stream, "
+              f"REST timeout={self._rest_timeout_sec:.1f}s)."
+          )
+        else:
+          self._last_ws_connect_err = f"connect={connected},connected={sdk_conn},authenticated={sdk_auth}"
+          print(f"[BROKER WARNING:] WebSocket not authenticated/connected ({self._last_ws_connect_err}); fallback to REST/retry.")
       except Exception as e:
         self.ws_connected = False
+        self._last_ws_connect_err = str(e)
         print(f"[BROKER WARNING:] WebSocket connect fallback to REST: {e}")
 
+  def is_ws_healthy(self) -> bool:
+    """Synchronizes cached ws_connected with SDK's live connected and authenticated flags."""
+    if self.mode == "SIMULATION":
+      return bool(self.ws_connected)
+    if not self.ws_connected or not self.client:
+      return False
+    sdk_conn = getattr(self.client, "connected", None)
+    sdk_auth = getattr(self.client, "authenticated", None)
+    desync_conn = isinstance(sdk_conn, bool) and not sdk_conn
+    desync_auth = isinstance(sdk_auth, bool) and not sdk_auth
+    if desync_conn or desync_auth:
+      self.ws_connected = False
+      err = f"sdk_desync(connected={sdk_conn},authenticated={sdk_auth})"
+      if getattr(self, "_last_ws_connect_err", None) != err:
+        self._last_ws_connect_err = err
+        print(f"[WS DESYNC] SDK reports connected={sdk_conn}, authenticated={sdk_auth} — marking WS disconnected for recovery.")
+      return False
+    return True
+
+  def _replay_subscriptions(self) -> bool:
+    """Replays unique (symbol, exchange) WS subscriptions once per socket generation."""
+    if not self.is_ws_healthy():
+      return False
+    conn_gen = int(getattr(self, "_ws_conn_generation", 0) or 0)
+    if getattr(self, "_ws_replayed_generation", -1) == conn_gen and conn_gen > 0:
+      return True
+    with self._sub_lock:
+      pending = sorted(self.subscribed)
+    if not pending:
+      self._ws_replayed_generation = conn_gen
+      return True
+    try:
+      payload = [{"symbol": sym, "exchange": ex} for sym, ex in pending]
+      self.client.subscribe_quote(payload)
+      self._ws_replayed_generation = conn_gen
+      print(f"[WS RECONNECT] Re-subscribed {len(pending)} instruments after reconnect.")
+      return True
+    except Exception as e:
+      self._last_ws_connect_err = str(e)
+      print(f"[WS RECONNECT WARNING] Batch resubscribe failed: {e}")
+      return False
+
+  def _attempt_single_ws_connect(self) -> bool:
+    """Performs a single clean disconnect -> connect -> SDK health verify -> replay sequence."""
+    try:
+      if hasattr(self.client, "disconnect"):
+        try:
+          self.client.disconnect()
+        except Exception:
+          pass
+      connected = self.client.connect()
+      sdk_conn = getattr(self.client, "connected", True)
+      sdk_auth = getattr(self.client, "authenticated", True)
+      ok = (
+          connected is not False
+          and (not isinstance(sdk_conn, bool) or sdk_conn)
+          and (not isinstance(sdk_auth, bool) or sdk_auth)
+      )
+      if ok:
+        self.ws_connected = True
+        self._ws_conn_generation = int(getattr(self, "_ws_conn_generation", 0) or 0) + 1
+        self._ws_reconnect_attempts = 0
+        self._ws_next_reconnect_mono = 0.0
+        self._last_ws_connect_err = None
+        self._replay_subscriptions()
+        return True
+      self._last_ws_connect_err = f"connect={connected},connected={sdk_conn},authenticated={sdk_auth}"
+    except Exception as e:
+      self._last_ws_connect_err = str(e)
+    self.ws_connected = False
+    return False
+
+  def reconnect_ws(
+      self,
+      max_attempts: int = 3,
+      backoff_delays=(2.0, 5.0, 15.0),
+      sleep_fn=time.sleep,
+  ) -> bool:
+    """Bounded blocking WebSocket reconnect with single-flight lock, exponential backoff, and replay."""
+    if self.mode == "SIMULATION":
+      self.ws_connected = True
+      return True
+    if not self.client or not hasattr(self.client, "connect"):
+      self.ws_connected = False
+      return False
+
+    lock = getattr(self, "_reconnect_lock", None)
+    if lock is not None:
+      lock.acquire()
+    try:
+      attempts = max(1, int(max_attempts))
+      for idx in range(attempts):
+        if self._attempt_single_ws_connect():
+          return True
+        if idx + 1 < attempts and backoff_delays:
+          delay = float(backoff_delays[min(idx, len(backoff_delays) - 1)])
+          if delay > 0:
+            sleep_fn(delay)
+      return False
+    finally:
+      if lock is not None:
+        lock.release()
+
+  def maybe_reconnect_ws(
+      self,
+      backoff_schedule=(2.0, 5.0, 15.0, 30.0),
+      now_mono=None,
+  ) -> bool:
+    """Non-blocking cooldown-paced single WebSocket reconnect attempt (duplicate-safe)."""
+    if self.mode == "SIMULATION":
+      self.ws_connected = True
+      return True
+    if not self.client or not hasattr(self.client, "connect"):
+      self.ws_connected = False
+      return False
+    if self.is_ws_healthy():
+      return True
+
+    lock = getattr(self, "_reconnect_lock", None)
+    if lock is not None and not lock.acquire(blocking=False):
+      return bool(self.is_ws_healthy())
+    try:
+      now_m = time.monotonic() if now_mono is None else float(now_mono)
+      next_due = float(getattr(self, "_ws_next_reconnect_mono", 0.0) or 0.0)
+      if now_m < next_due:
+        return False
+
+      attempt_idx = int(getattr(self, "_ws_reconnect_attempts", 0) or 0)
+      delay = float(backoff_schedule[min(attempt_idx, len(backoff_schedule) - 1)]) if backoff_schedule else 5.0
+      self._ws_next_reconnect_mono = now_m + delay
+      self._ws_reconnect_attempts = attempt_idx + 1
+      return self._attempt_single_ws_connect()
+    finally:
+      if lock is not None:
+        lock.release()
+
   def ensure_subscribed(self, symbol, exchange):
-    if not self.ws_connected:
+    if not self.is_ws_healthy():
       return
     with self._sub_lock:
       if (symbol, exchange) in self.subscribed:
@@ -130,7 +294,7 @@ class BrokerAdapter:
         self.subscribed.add((symbol, exchange))
         time.sleep(0.8)  # Allow initial WebSocket snapshot to populate
       except Exception:
-        pass
+        self.ws_connected = False
 
   def subscribe_batch(self, symbols, exchange=None):
     """Upfront batch WebSocket subscription supporting mixed-exchange (symbol, exchange) tuples."""
@@ -157,7 +321,7 @@ class BrokerAdapter:
         for pair in pairs:
           self.subscribed.add(pair)
       return
-    if not self.ws_connected or not self.client:
+    if not self.is_ws_healthy():
       return
     with self._sub_lock:
       pending = [pair for pair in pairs if pair not in self.subscribed]
@@ -195,7 +359,7 @@ class BrokerAdapter:
     high = float(data.get("high", 0) or 0)
     low = float(data.get("low", 0) or 0)
 
-    return {
+    out = {
         "ltp": ltp,
         "bid": bid,
         "ask": ask,
@@ -207,6 +371,10 @@ class BrokerAdapter:
         "high": high,
         "low": low,
     }
+    for ts_k in ("exchange_ts", "timestamp", "ltt"):
+      if data.get(ts_k) not in (None, ""):
+        out[ts_k] = data[ts_k]
+    return out
 
   def _get_sim_history(self, symbol, exchange="NSE", interval="3m"):
     """Generates synthetic 3m morning session candles (09:15-11:30) for simulation."""
@@ -392,8 +560,8 @@ class BrokerAdapter:
     return None
 
   def _try_ws_quote(self, symbol, exchange, max_age_sec=15.0):
-    """Reads latest WebSocket quote snapshot if within max_age_sec (default 15.0s)."""
-    if not self.ws_connected or not self.client:
+    """Reads latest WebSocket quote snapshot if WS is healthy and within max_age_sec (default 15.0s)."""
+    if not self.is_ws_healthy():
       return None
     try:
       ws_q = self.client.get_quotes(symbol=symbol, exchange=exchange)
@@ -444,17 +612,25 @@ class BrokerAdapter:
     now_m = time.monotonic() if now_mono is None else float(now_mono)
     return max(0.0, now_m - ts)
 
-  def resubscribe_quote(self, symbol, exchange, cooldown_sec=30.0):
-    """Controlled per-symbol WS resubscription with cooldown to avoid subscribe storms."""
-    if not self.ws_connected or not self.client:
+  def resubscribe_quote(self, symbol, exchange, cooldown_sec=30.0, now_mono=None):
+    """Controlled per-symbol WS resubscription + SDK-synced socket reconnect when disconnected."""
+    if not self.client:
       return False
-    now_m = time.monotonic()
-    with self._sub_lock:
-      last_ts = getattr(self, "_last_resub_ts", {}).get((symbol, exchange), 0.0)
-      if (now_m - last_ts) < float(cooldown_sec):
+    now_m = time.monotonic() if now_mono is None else float(now_mono)
+    was_healthy = self.is_ws_healthy()
+    if not was_healthy:
+      if not self.maybe_reconnect_ws(now_mono=now_m):
         return False
+    with self._sub_lock:
       if not hasattr(self, "_last_resub_ts"):
         self._last_resub_ts = {}
+      if not was_healthy and (symbol, exchange) in self.subscribed:
+        # _replay_subscriptions already re-subscribed this symbol on the new socket
+        self._last_resub_ts[(symbol, exchange)] = now_m
+        return True
+      last_ts = self._last_resub_ts.get((symbol, exchange), 0.0)
+      if (now_m - last_ts) < float(cooldown_sec):
+        return False
       self._last_resub_ts[(symbol, exchange)] = now_m
       try:
         if hasattr(self.client, "unsubscribe_quote"):
@@ -467,6 +643,8 @@ class BrokerAdapter:
         self.subscribed.add((symbol, exchange))
         return True
       except Exception:
+        self.ws_connected = False
+        self.maybe_reconnect_ws(now_mono=now_m)
         return False
 
   def _get_cached_ws_quote(self, symbol, exchange=None, max_age_sec=30.0):
@@ -633,7 +811,7 @@ class BrokerAdapter:
       }
 
     # 1. Primary: Zero-REST OpenAlgo WebSocket cache (15.0s fresh window)
-    if self.ws_connected:
+    if self.is_ws_healthy():
       self.ensure_subscribed(symbol, exchange)
       parsed_ws = self._try_ws_quote(symbol, exchange, max_age_sec=15.0)
       if parsed_ws:
@@ -827,8 +1005,9 @@ class BrokerAdapter:
       if hasattr(hist, "to_dict"):
         rows = hist.reset_index().to_dict("records")
       elif isinstance(hist, dict):
-        if hist.get("status") == "error" and self._is_429_error(hist.get("message", "")):
-          self._trigger_429_cooldown(60.0)
+        if hist.get("status") == "error":
+          if self._is_429_error(hist.get("message", "")):
+            self._trigger_429_cooldown(60.0)
           return []
         rows = hist.get("data", [])
       elif isinstance(hist, list):
@@ -1343,6 +1522,140 @@ class BrokerAdapter:
       if self._is_429_error(e):
         self._trigger_429_cooldown(60.0)
       return {"status": "error", "message": str(e)}
+
+  def modify_order(
+      self,
+      orderid,
+      symbol,
+      exchange,
+      action,
+      qty,
+      price,
+      strategy="Liquidity_VWAP_1Lot_V1",
+      product="MIS",
+      pricetype="LIMIT",
+      trigger_price=None,
+  ):
+    """Modifies an existing open order via bounded REST client without placing duplicate orders."""
+    oid = str(orderid or "").strip()
+    if not oid:
+      return {"status": "error", "message": "Missing orderid"}
+    if self.mode == "SIMULATION":
+      with self._order_lock:
+        o = self._sim_orders.get(oid)
+        if not o or o["order_status"] in ("complete", "cancelled", "rejected"):
+          return {"status": "error", "message": f"Order {oid} not modifiable"}
+        o["price"] = self._round_to_tick(price, tick_size=0.05)
+        o["quantity"] = int(qty)
+        if trigger_price is not None:
+          o["trigger_price"] = self._round_to_tick(trigger_price, tick_size=0.05)
+        return {"status": "success", "orderid": oid, "price": o["price"]}
+
+    if self.is_rate_limited() or not self.client or not hasattr(self.client, "modifyorder"):
+      return {"status": "error", "message": "429 cooldown active or client unavailable"}
+    try:
+      kwargs = {
+          "order_id": oid,
+          "strategy": strategy,
+          "symbol": symbol,
+          "action": str(action).strip().upper(),
+          "exchange": exchange,
+          "price_type": pricetype,
+          "product": product,
+          "quantity": str(int(qty)),
+          "price": f"{self._round_to_tick(price, tick_size=0.05):.2f}",
+      }
+      if trigger_price is not None:
+        kwargs["trigger_price"] = f"{self._round_to_tick(trigger_price, tick_size=0.05):.2f}"
+      resp = self.client.modifyorder(**kwargs)
+      if isinstance(resp, dict) and self._is_429_error(resp.get("message", "")):
+        self._trigger_429_cooldown(60.0)
+      return resp if isinstance(resp, dict) else {"status": "error", "message": str(resp)}
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+      return {"status": "error", "message": str(e)}
+
+  def place_stoploss_order(
+      self,
+      symbol,
+      exchange,
+      action,
+      qty,
+      trigger_price,
+      limit_price=None,
+      strategy="Liquidity_Sweep_VWAP_V1",
+      product="MIS",
+  ):
+    """
+    Places a broker-side protective SL/SL-M order where supported.
+    Note: OpenAlgo Analyze/Paper mode requires LIMIT-like execution (no exchange SL matching engine);
+    in Analyze mode this logs protection metadata and only sends live SL/SL-M orders in Live mode.
+    """
+    act = str(action or "").strip().upper()
+    qty_i = int(qty or 0)
+    trig_px = self._round_to_tick(trigger_price, tick_size=0.05)
+    if act not in ("BUY", "SELL") or qty_i <= 0 or trig_px <= 0.0:
+      return None
+
+    lim_px = self._round_to_tick(limit_price, tick_size=0.05) if limit_price else (
+        self._round_to_tick(trig_px * (1.005 if act == "BUY" else 0.995), tick_size=0.05)
+    )
+
+    if self.mode == "SIMULATION":
+      oid = self._next_sim_orderid("SIM-SL")
+      with self._order_lock:
+        self._sim_orders[oid] = {
+            "orderid": oid,
+            "symbol": symbol,
+            "exchange": exchange,
+            "action": act,
+            "product": product,
+            "pricetype": "SL",
+            "price": lim_px,
+            "trigger_price": trig_px,
+            "average_price": 0.0,
+            "quantity": qty_i,
+            "filled_quantity": 0,
+            "pending_quantity": qty_i,
+            "order_status": "trigger pending",
+            "manual_only": True,
+        }
+      return {"status": "success", "orderid": oid, "order_status": "trigger pending", "trigger_price": trig_px}
+
+    if self.is_rate_limited() or not self.client:
+      return None
+    if self._is_analyze_or_paper_mode(strategy=strategy):
+      print(
+          f"[PROTECTIVE SL NOTE] {symbol}: Analyze/Paper mode uses software SL monitoring "
+          f"(Trigger ₹{trig_px:.2f}; broker SL-M not active in Analyze mode)."
+      )
+      return {"status": "analyze_software_sl", "trigger_price": trig_px}
+
+    try:
+      resp = self.client.placeorder(
+          strategy=strategy,
+          symbol=symbol,
+          action=act,
+          exchange=exchange,
+          price_type="SL",
+          price=f"{lim_px:.2f}",
+          trigger_price=f"{trig_px:.2f}",
+          product=product,
+          quantity=str(qty_i),
+      )
+      if isinstance(resp, dict) and self._is_429_error(resp.get("message", "")):
+        self._trigger_429_cooldown(60.0)
+        return None
+      if not isinstance(resp, dict) or resp.get("status") != "success":
+        print(f"[PROTECTIVE SL REJECTED] {act} {qty_i} {symbol} @ trig ₹{trig_px:.2f} -> {resp}")
+        return None
+      return {"status": "success", "orderid": str(resp.get("orderid", "UNKNOWN")), "trigger_price": trig_px, "price": lim_px}
+    except Exception as e:
+      if self._is_429_error(e):
+        self._trigger_429_cooldown(60.0)
+      print(f"[PROTECTIVE SL ERROR] {act} {symbol} failed: {e}")
+      return None
 
   @staticmethod
   def _normalize_order_row(row):

@@ -1,0 +1,31 @@
+{
+  "date": "2026-11-30",
+  "updated_at": "2026-11-30T15:15:00+05:30",
+  "index_name": "NIFTY",
+  "expiry_str": "03DEC26",
+  "state": "DAILY_HALT",
+  "daily_halt_reason": "SESSION_END",
+  "daily_realized_pnl": 5675.0,
+  "daily_full_sls": 0,
+  "trade_counter": 2,
+  "used_levels": [
+    "FSH_0925",
+    "FSH_0926",
+    "FSH_0927",
+    "FSH_0928",
+    "FSH_0929",
+    "FSH_1205",
+    "FSL_0931",
+    "PDL"
+  ],
+  "mss_invalidated_levels": [
+    "FSH_0925",
+    "FSH_0926",
+    "FSH_0927",
+    "FSH_0928",
+    "FSH_0929",
+    "FSL_0931"
+  ],
+  "active_position": null,
+  "recovered_positions": []
+}
