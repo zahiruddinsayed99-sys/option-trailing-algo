@@ -1,0 +1,551 @@
+"""Offline unit and scenario tests for SwingPilot P1 Shadow Observer."""
+
+from __future__ import annotations
+
+import ast
+import datetime
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+from typing import List
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from shadow_observer import (
+    ClassificationResult,
+    ShadowObserverConfig,
+    ShadowObserverController,
+)
+from shadow_observer.config import IST
+from shadow_observer.models import (
+    REGIME_HIGH_VOL,
+    REGIME_INSUFFICIENT,
+    REGIME_LOW_VOL,
+    REGIME_NORMAL_VOL,
+    FuturesContext,
+    OHLCVBar,
+)
+from shadow_observer.providers import (
+    MockDataProvider,
+    RawEODInput,
+    RawMorningInput,
+    StaticFixtureProvider,
+)
+
+
+def _make_bars(
+    date_str: str,
+    start_hhmm: str,
+    closes: List[float],
+    step_min: int = 3,
+    spread: float = 4.0,
+) -> List[OHLCVBar]:
+    hh, mm = map(int, start_hhmm.split(":"))
+    base_dt = datetime.datetime.fromisoformat(f"{date_str}T{hh:02d}:{mm:02d}:00+05:30")
+    bars: List[OHLCVBar] = []
+    prev_c = closes[0]
+    for idx, c in enumerate(closes):
+        ts = base_dt + datetime.timedelta(minutes=idx * step_min)
+        o = prev_c
+        h = max(o, c) + spread
+        l = min(o, c) - spread
+        bars.append(
+            OHLCVBar(
+                timestamp_ist=ts.isoformat(),
+                open=round(o, 2),
+                high=round(h, 2),
+                low=round(l, 2),
+                close=round(c, 2),
+                volume=1000.0 + idx * 100.0,
+            )
+        )
+        prev_c = c
+    return bars
+
+
+def _sample_eod(
+    instrument: str = "NIFTY",
+    trading_date: str = "2026-12-07",
+    base_price: float = 26000.0,
+    range_pts: float = 220.0,
+    bar_closes: List[float] | None = None,
+    india_vix: float | None = 14.5,
+    india_vix_prev: float | None = 14.2,
+    atm_iv: float | None = 14.8,
+    expiry_date: str = "2026-12-10",
+    dte: int = 3,
+) -> RawEODInput:
+    closes = bar_closes or [
+        base_price - 20,
+        base_price,
+        base_price + 15,
+        base_price - 10,
+        base_price + 5,
+        base_price + 18,
+    ]
+    bars = _make_bars(trading_date, "15:00", closes, spread=5.0)
+    return RawEODInput(
+        instrument=instrument,
+        trading_date=trading_date,
+        source_timestamp_ist=f"{trading_date}T15:30:00+05:30",
+        index_open=base_price - 40.0,
+        index_high=base_price + range_pts / 2.0,
+        index_low=base_price - range_pts / 2.0,
+        index_close=base_price,
+        bars=bars,
+        india_vix=india_vix,
+        india_vix_prev_close=india_vix_prev,
+        atm_strike=round(base_price / 100.0) * 100.0,
+        atm_iv_pct=atm_iv,
+        expiry_date=expiry_date,
+        dte=dte,
+        futures_context=FuturesContext(
+            symbol=f"{instrument}29DEC26FUT",
+            exchange="NFO" if instrument == "NIFTY" else "BFO",
+            close=base_price + 45.0,
+            volume=150000.0,
+        ),
+        provider_name="mock_offline",
+    )
+
+
+def _sample_morning(
+    instrument: str = "NIFTY",
+    trading_date: str = "2026-12-08",
+    open_price: float = 26060.0,
+    morning_price: float = 26085.0,
+    bar_closes: List[float] | None = None,
+    india_vix: float | None = 14.9,
+    atm_iv: float | None = 15.1,
+    ce_prem: float | None = 185.0,
+    pe_prem: float | None = 175.0,
+    expiry_date: str = "2026-12-10",
+    dte: int = 2,
+    ts_str: str | None = None,
+    index_volume: float | None = 0.0,
+    fut_opt_volume: float | None = 42000.0,
+) -> RawMorningInput:
+    closes = bar_closes or [
+        open_price,
+        open_price + 10.0,
+        open_price + 5.0,
+        open_price + 18.0,
+        morning_price,
+    ]
+    bars = _make_bars(trading_date, "09:15", closes, spread=4.0)
+    hi = max(open_price, morning_price, max(closes)) + 15.0
+    lo = min(open_price, morning_price, min(closes)) - 15.0
+    return RawMorningInput(
+        instrument=instrument,
+        trading_date=trading_date,
+        source_timestamp_ist=ts_str if ts_str is not None else f"{trading_date}T09:28:00+05:30",
+        open_price=open_price,
+        morning_high=hi,
+        morning_low=lo,
+        morning_price=morning_price,
+        bars=bars,
+        index_volume=index_volume,
+        futures_or_option_volume=fut_opt_volume,
+        india_vix=india_vix,
+        atm_strike=round(morning_price / 100.0) * 100.0 if math.isfinite(morning_price) else None,
+        atm_ce_symbol=f"{instrument}10DEC2626100CE",
+        atm_pe_symbol=f"{instrument}10DEC2626100PE",
+        atm_ce_premium=ce_prem,
+        atm_pe_premium=pe_prem,
+        atm_iv_pct=atm_iv,
+        expiry_date=expiry_date,
+        dte=dte,
+        provider_name="mock_offline",
+    )
+
+
+class TestShadowObserverP1(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.cfg = ShadowObserverConfig(data_root=os.path.join(self.tmp_dir.name, "shadow_p1"))
+        self.provider = MockDataProvider()
+        self.ref_now = datetime.datetime.fromisoformat("2026-12-08T09:29:00+05:30")
+
+    def tearDown(self) -> None:
+        import logging
+
+        logger = logging.getLogger("shadow_observer.p1")
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+        self.tmp_dir.cleanup()
+
+    def test_01_valid_complete_snapshots_and_regimes(self) -> None:
+        # NORMAL VOLATILITY across NIFTY & SENSEX
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07", base_price=26000.0, range_pts=220.0))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08", open_price=26065.0, morning_price=26085.0))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0))
+        self.provider.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84260.0))
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        eod_res = ctrl.collect_eod("2026-12-07", reference_now_ist=datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30"))
+        self.assertEqual(eod_res["NIFTY"]["status"], "SAVED")
+        self.assertEqual(eod_res["SENSEX"]["status"], "SAVED")
+
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        instruments = out["session_report"]["instruments"]
+        self.assertEqual(instruments["NIFTY"]["classification"]["regime"], REGIME_NORMAL_VOL)
+        self.assertEqual(instruments["SENSEX"]["classification"]["regime"], REGIME_NORMAL_VOL)
+        self.assertTrue(os.path.isfile(out["session_report"]["report_files"]["json"]))
+        self.assertTrue(os.path.isfile(out["session_report"]["report_files"]["markdown"]))
+
+    def test_02_high_and_low_volatility_classifications(self) -> None:
+        # HIGH VOLATILITY day
+        hi_closes_eod = [26000.0, 26120.0, 25940.0, 26180.0, 25990.0, 26240.0]
+        hi_closes_morn = [26480.0, 26390.0, 26520.0, 26410.0, 26590.0]
+        self.provider.register_eod(
+            _sample_eod(
+                "NIFTY",
+                "2026-12-07",
+                base_price=26000.0,
+                range_pts=450.0,
+                bar_closes=hi_closes_eod,
+                india_vix=19.8,
+                india_vix_prev=18.2,
+                atm_iv=21.5,
+            )
+        )
+        self.provider.register_morning(
+            _sample_morning(
+                "NIFTY",
+                "2026-12-08",
+                open_price=26250.0,
+                morning_price=26590.0,
+                bar_closes=hi_closes_morn,
+                india_vix=21.2,
+                atm_iv=23.5,
+            )
+        )
+        # LOW VOLATILITY day on SENSEX
+        lo_closes_eod = [84000.0, 84005.0, 84002.0, 84008.0, 84006.0, 84010.0]
+        lo_closes_morn = [84040.0, 84042.0, 84041.0, 84044.0, 84045.0]
+        self.provider.register_eod(
+            _sample_eod(
+                "SENSEX",
+                "2026-12-07",
+                base_price=84000.0,
+                range_pts=250.0,
+                bar_closes=lo_closes_eod,
+                india_vix=10.8,
+                india_vix_prev=11.0,
+                atm_iv=10.2,
+            )
+        )
+        self.provider.register_morning(
+            _sample_morning(
+                "SENSEX",
+                "2026-12-08",
+                open_price=84040.0,
+                morning_price=84045.0,
+                bar_closes=lo_closes_morn,
+                india_vix=10.6,
+                atm_iv=9.8,
+            )
+        )
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_HIGH_VOL)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_LOW_VOL)
+
+    def test_03_missing_india_vix_still_classifies_gracefully(self) -> None:
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07", india_vix=None, india_vix_prev=None))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08", india_vix=None))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, india_vix=None))
+        self.provider.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84120.0, india_vix=None))
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        nifty_cls = out["session_report"]["instruments"]["NIFTY"]["classification"]
+        self.assertIn(nifty_cls["regime"], (REGIME_LOW_VOL, REGIME_NORMAL_VOL, REGIME_HIGH_VOL))
+        self.assertIn("india_vix", nifty_cls["missing_optional_metrics"])
+
+    def test_04_missing_atm_iv_still_classifies_gracefully(self) -> None:
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07", atm_iv=None))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08", atm_iv=None))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, atm_iv=None))
+        self.provider.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84120.0, atm_iv=None))
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        nifty_cls = out["session_report"]["instruments"]["NIFTY"]["classification"]
+        self.assertIn(nifty_cls["regime"], (REGIME_LOW_VOL, REGIME_NORMAL_VOL, REGIME_HIGH_VOL))
+        self.assertEqual(nifty_cls["comparison_metrics"]["iv_direction"], "UNAVAILABLE")
+        self.assertIn("atm_iv_pct", nifty_cls["missing_optional_metrics"])
+
+    def test_05_stale_data_and_outside_window_rejected(self) -> None:
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        # Stale morning snapshot (09:21:00 checked at 09:29:00 -> 480s > 300s max staleness)
+        self.provider.register_morning(
+            _sample_morning("NIFTY", "2026-12-08", ts_str="2026-12-08T09:21:00+05:30")
+        )
+        # Outside 09:20-09:30 observation window (09:42:00)
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0))
+        self.provider.register_morning(
+            _sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84120.0, ts_str="2026-12-08T09:42:00+05:30")
+        )
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        nifty_out = out["session_report"]["instruments"]["NIFTY"]
+        sensex_out = out["session_report"]["instruments"]["SENSEX"]
+        self.assertEqual(nifty_out["validation"]["status_code"], "STALE_DATA")
+        self.assertEqual(nifty_out["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(sensex_out["validation"]["status_code"], "OUTSIDE_OBSERVATION_WINDOW")
+        self.assertEqual(sensex_out["classification"]["regime"], REGIME_INSUFFICIENT)
+
+    def test_06_missing_timestamps_rejected(self) -> None:
+        eod = _sample_eod("NIFTY", "2026-12-07")
+        eod.source_timestamp_ist = None
+        self.provider.register_eod(eod)
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08", ts_str=""))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0))
+        self.provider.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84120.0, ts_str=""))
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["validation"]["status_code"], "MISSING_TIMESTAMP")
+
+    def test_07_invalid_or_incomplete_ohlcv_rejected(self) -> None:
+        bad_eod = _sample_eod("NIFTY", "2026-12-07")
+        bad_eod.index_high = bad_eod.index_low - 10.0  # high < low
+        self.provider.register_eod(bad_eod)
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0))
+        bad_morn = _sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84150.0)
+        bad_morn.morning_price = math.nan
+        self.provider.register_morning(bad_morn)
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["validation"]["status_code"], "INVALID_OHLCV")
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+        # Negative volume must also be rejected as INVALID_OHLCV
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08", index_volume=-50.0, fut_opt_volume=None))
+        out_neg = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out_neg["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "INVALID_OHLCV")
+        ctrl.close()
+
+    def test_08_different_trading_dates_and_expiry_contexts(self) -> None:
+        # 0-DTE expiry context vs weekly expiry + date ordering check
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-09", expiry_date="2026-12-10", dte=1))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-10", expiry_date="2026-12-10", dte=0))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-09", base_price=84000.0, expiry_date="2026-12-10", dte=1))
+        self.provider.register_morning(_sample_morning("SENSEX", "2026-12-10", open_price=84100.0, morning_price=84150.0, expiry_date="2026-12-10", dte=0))
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        ref_dec10 = datetime.datetime.fromisoformat("2026-12-10T09:29:00+05:30")
+        out = ctrl.run_morning_session("2026-12-10", "2026-12-09", reference_now_ist=ref_dec10)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["comparison_metrics"]["dte"], 0)
+        # Inverted dates (morning <= eod) must fail validation
+        out_inv = ctrl.run_morning_session("2026-12-09", "2026-12-10", reference_now_ist=ref_dec10)
+        self.assertEqual(out_inv["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+    def test_09_market_holidays_and_weekends_excluded(self) -> None:
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        # Saturday 2026-12-12
+        out_wknd = ctrl.run_morning_session("2026-12-12", "2026-12-11")
+        self.assertEqual(out_wknd["session_report"]["instruments"]["NIFTY"]["status"], "WEEKEND_SATURDAY")
+        self.assertEqual(out_wknd["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        # Configured holiday Christmas 2026-12-25
+        out_hol = ctrl.run_morning_session("2026-12-25", "2026-12-24")
+        self.assertEqual(out_hol["session_report"]["instruments"]["NIFTY"]["status"], "MARKET_HOLIDAY")
+        self.assertEqual(out_hol["experiment_summary"]["eligible_sessions_completed"], 0)
+
+    def test_10_duplicate_snapshots_and_restart_idempotency(self) -> None:
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0))
+        self.provider.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84150.0))
+
+        ctrl1 = ShadowObserverController(self.provider, self.cfg)
+        e1 = ctrl1.collect_eod("2026-12-07")
+        self.assertEqual(e1["NIFTY"]["status"], "SAVED")
+        e2 = ctrl1.collect_eod("2026-12-07")
+        self.assertEqual(e2["NIFTY"]["status"], "DUPLICATE_IDENTICAL")
+
+        # Simulate restart: new controller instance with empty provider for EOD reads persisted disk EOD
+        provider_restart = MockDataProvider()
+        provider_restart.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+        provider_restart.register_morning(_sample_morning("SENSEX", "2026-12-08", open_price=84100.0, morning_price=84150.0))
+
+        ctrl2 = ShadowObserverController(provider_restart, self.cfg)
+        run1 = ctrl2.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(run1["session_report"]["instruments"]["NIFTY"]["record_status"], "RECORDED")
+        # Repeated execution for same trading_date must deduplicate cleanly
+        run2 = ctrl2.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(run2["session_report"]["instruments"]["NIFTY"]["status"], "DUPLICATE_IDENTICAL")
+        self.assertEqual(run2["session_report"]["instruments"]["NIFTY"]["record_status"], "DUPLICATE_SKIPPED")
+        self.assertEqual(run2["experiment_summary"]["eligible_sessions_completed"], 1)
+
+    def test_11_partial_collection_failure_and_recovery(self) -> None:
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0))
+        self.provider.register_morning_error("SENSEX", "2026-12-08", RuntimeError("Simulated fixture read timeout"))
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_NORMAL_VOL)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["status"], "PARTIAL_FAILURE")
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+        # Next session recovers cleanly after clearing error
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-08"))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-09"))
+        self.provider.register_eod(
+            _sample_eod(
+                "SENSEX",
+                "2026-12-08",
+                base_price=84000.0,
+                range_pts=720.0,
+                bar_closes=[83920.0, 84000.0, 84060.0, 83960.0, 84030.0, 84080.0],
+            )
+        )
+        self.provider.register_morning(
+            _sample_morning(
+                "SENSEX",
+                "2026-12-09",
+                open_price=84220.0,
+                morning_price=84310.0,
+                bar_closes=[84220.0, 84260.0, 84240.0, 84290.0, 84310.0],
+            )
+        )
+        ref_dec09 = datetime.datetime.fromisoformat("2026-12-09T09:29:00+05:30")
+        out_rec = ctrl.run_morning_session("2026-12-09", "2026-12-08", reference_now_ist=ref_dec09)
+        self.assertEqual(out_rec["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_NORMAL_VOL)
+
+    def test_12_insufficient_data_when_below_min_metrics(self) -> None:
+        # Remove intraday bars, VIX, and ATM IV -> only EOD range + gap (2 metrics) would pass,
+        # so require min_required_metrics=3 in custom config to verify threshold gate.
+        strict_t = ShadowObserverConfig(
+            data_root=os.path.join(self.tmp_dir.name, "strict_p1"),
+        )
+        from dataclasses import replace
+
+        strict_cfg = replace(strict_t, thresholds=replace(strict_t.thresholds, min_required_metrics=3))
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07", bar_closes=[], india_vix=None, atm_iv=None))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08", bar_closes=[], india_vix=None, atm_iv=None))
+        # Empty bars in _sample_eod defaults via `or`, so explicitly clear bars:
+        raw_eod = _sample_eod("NIFTY", "2026-12-07", india_vix=None, atm_iv=None)
+        raw_eod.bars = []
+        raw_morn = _sample_morning("NIFTY", "2026-12-08", india_vix=None, atm_iv=None)
+        raw_morn.bars = []
+        self.provider.register_eod(raw_eod)
+        self.provider.register_morning(raw_morn)
+
+        ctrl = ShadowObserverController(self.provider, strict_cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+    def test_13_static_fixture_provider_replay(self) -> None:
+        fixture_dir = os.path.join(self.tmp_dir.name, "fixtures")
+        os.makedirs(os.path.join(fixture_dir, "eod"), exist_ok=True)
+        os.makedirs(os.path.join(fixture_dir, "morning"), exist_ok=True)
+
+        eod_payload = {
+            "instrument": "NIFTY",
+            "trading_date": "2026-12-07",
+            "source_timestamp_ist": "2026-12-07T15:30:00+05:30",
+            "index_open": 26000.0,
+            "index_high": 26150.0,
+            "index_low": 25920.0,
+            "index_close": 26080.0,
+            "india_vix": 14.2,
+            "india_vix_prev_close": 13.9,
+            "atm_iv_pct": 14.5,
+            "bars": [
+                {"timestamp_ist": "2026-12-07T15:00:00+05:30", "open": 26050, "high": 26070, "low": 26040, "close": 26060},
+                {"timestamp_ist": "2026-12-07T15:03:00+05:30", "open": 26060, "high": 26080, "low": 26055, "close": 26072},
+                {"timestamp_ist": "2026-12-07T15:06:00+05:30", "open": 26072, "high": 26085, "low": 26068, "close": 26080},
+            ],
+        }
+        morn_payload = {
+            "instrument": "NIFTY",
+            "trading_date": "2026-12-08",
+            "source_timestamp_ist": "2026-12-08T09:27:00+05:30",
+            "open_price": 26140.0,
+            "morning_high": 26165.0,
+            "morning_low": 26120.0,
+            "morning_price": 26155.0,
+            "india_vix": 14.4,
+            "atm_iv_pct": 14.7,
+            "atm_ce_premium": 180.0,
+            "atm_pe_premium": 170.0,
+            "bars": [
+                {"timestamp_ist": "2026-12-08T09:15:00+05:30", "open": 26140, "high": 26150, "low": 26130, "close": 26145},
+                {"timestamp_ist": "2026-12-08T09:18:00+05:30", "open": 26145, "high": 26160, "low": 26140, "close": 26150},
+                {"timestamp_ist": "2026-12-08T09:21:00+05:30", "open": 26150, "high": 26165, "low": 26145, "close": 26155},
+            ],
+        }
+        with open(os.path.join(fixture_dir, "eod", "NIFTY_2026-12-07.json"), "w", encoding="utf-8") as f:
+            json.dump(eod_payload, f)
+        with open(os.path.join(fixture_dir, "morning", "NIFTY_2026-12-08.json"), "w", encoding="utf-8") as f:
+            json.dump(morn_payload, f)
+
+        provider = StaticFixtureProvider(fixture_dir)
+        ctrl = ShadowObserverController(provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_NORMAL_VOL)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["status"], "MISSING_EOD_SNAPSHOT")
+
+    def test_14_isolation_and_zero_trading_dependency_guards(self) -> None:
+        # 1. Live API must remain blocked
+        with self.assertRaises(RuntimeError):
+            ShadowObserverController(self.provider, ShadowObserverConfig(allow_live_api=True, data_root=self.cfg.data_root))
+
+        # 2. Protected write paths must be rejected
+        with self.assertRaises(ValueError):
+            ShadowObserverController(self.provider, ShadowObserverConfig(data_root=os.path.join(REPO_ROOT, "logs", "bad")))
+
+        # 3. AST import audit: shadow_observer must NOT import broker/engine/openalgo modules
+        forbidden_modules = {"broker_adapter", "config", "openalgo", "engines", "morning_launch"}
+        pkg_dir = os.path.join(REPO_ROOT, "shadow_observer")
+        for fname in os.listdir(pkg_dir):
+            if not fname.endswith(".py"):
+                continue
+            with open(os.path.join(pkg_dir, fname), "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertNotIn(top, forbidden_modules, f"Forbidden import {alias.name} in {fname}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertNotIn(top, forbidden_modules, f"Forbidden import {node.module} in {fname}")
+
+        # 4. Existing engines must NOT import shadow_observer
+        for rel in (
+            os.path.join("engines", "options_momentum", "engine.py"),
+            os.path.join("engines", "equity_intraday", "engine.py"),
+            os.path.join("engines", "liquidity_vwap", "engine.py"),
+            os.path.join("engines", "liquidity_vwap", "live_runner.py"),
+            "broker_adapter.py",
+            "config.py",
+        ):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
+                content = f.read()
+            self.assertNotIn("shadow_observer", content, f"Protected module {rel} references shadow_observer")
+
+
+if __name__ == "__main__":
+    unittest.main()
