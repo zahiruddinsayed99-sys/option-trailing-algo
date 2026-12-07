@@ -1031,6 +1031,400 @@ class TestInternetOutageRecovery(unittest.TestCase):
         self.assertEqual(sent[0]["price_type"], "SL")
         self.assertEqual(sent[0]["trigger_price"], "65.00")
 
+    def test_equity_5_symbol_coalesced_reconcile_429_retry_partial_backfill_and_concurrency(self):
+        """Verifies 5-symbol outage recovery coalesces to 1 reconcile, handles mid-backfill 429 retry cleanly, and stays fail-closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rb = _OutageAwareRootBroker()
+            rb._analyze_mode = True
+            rb.pos_calls = 0
+            rb.ob_calls = 0
+            rb.history_calls = []
+            rb.fail_history_on_sym = None
+
+            orig_pos = rb.get_positions
+            orig_ob = rb.get_orderbook
+
+            def _counted_pos():
+                rb.pos_calls += 1
+                return orig_pos()
+
+            def _counted_ob():
+                rb.ob_calls += 1
+                return orig_ob()
+
+            def _counted_hist(sym, exch, interval="3m", start_date=None, end_date=None):
+                rb.history_calls.append(sym)
+                if rb.fail_history_on_sym == sym:
+                    rb.rate_limited = True
+                    return []
+                if not rb.internet_up or rb.rate_limited:
+                    return []
+                return list(rb.hist_candles)
+
+            rb.get_positions = _counted_pos
+            rb.get_orderbook = _counted_ob
+            rb.fetch_intraday_history = _counted_hist
+
+            t0 = datetime.datetime(2026, 12, 7, 10, 45, 0, tzinfo=IST)
+            eq = EquitySweepEngine(
+                broker=rb,
+                watchlist=["TECHM", "TCS", "INFY", "HCLTECH"],
+                exchange="NSE",
+                index_symbol="SENSEX",
+                index_exchange="BSE_INDEX",
+                state_path=os.path.join(tmp, "eq_state.json"),
+                regime_path=os.path.join(tmp, "eq_regime.json"),
+                telemetry_path=os.path.join(tmp, "eq_tel.jsonl"),
+                pdh_pdl_cache_path=os.path.join(tmp, "eq_pdh_pdl.json"),
+            )
+            eq._history_pace_sec = 0.0
+            self.assertTrue(
+                eq.initialize_session(
+                    pdh_pdl_override={
+                        s: {"pdh": 1500.0, "pdl": 1450.0}
+                        for s in ("TECHM", "TCS", "INFY", "HCLTECH")
+                    },
+                    now_dt=t0,
+                    hydrate_history=False,
+                )
+            )
+            for s in eq.watchlist:
+                eq.level_engines[s].lock_opening_range("10:15_TEST")
+            eq.phase = eq.phase.HUNTING_SETUP
+            rb.pos_calls = 0
+            rb.ob_calls = 0
+            rb.history_calls = []
+
+            all_syms = ["SENSEX", "TECHM", "TCS", "INFY", "HCLTECH"]
+            for s in all_syms:
+                q_ok = {"ltp": 1460.0 if s != "SENSEX" else 83800.0, "valid_depth": True, "spread": 0.2, "exchange_ts": t0.isoformat()}
+                eq.on_live_tick(s, q_ok, t0, now_mono=100.0, defer_reconcile=True)
+                self.assertEqual(eq.feed_health.get_state(s), FEED_LIVE)
+
+            # Blackout past 60s dead timeout across all 5 instruments
+            rb.internet_up = False
+            for sec in (35, 65, 95, 125):
+                t_out = t0 + datetime.timedelta(seconds=sec)
+                for s in all_syms:
+                    eq.on_live_tick(s, None, t_out, now_mono=100.0 + sec, defer_reconcile=True)
+            for s in all_syms:
+                self.assertEqual(eq.feed_health.get_state(s), FEED_DEAD)
+
+            # Restore feed on all 5 simultaneously, but inject HTTP 429 on 2nd watchlist symbol ("TCS")
+            rb.internet_up = True
+            rb.fail_history_on_sym = "TCS"
+            rb.hist_candles = [{"timestamp": "2026-12-07 10:42:00", "open": 1458.0, "high": 1462.0, "low": 1455.0, "close": 1460.0, "volume": 20000.0}]
+            t_rec = t0 + datetime.timedelta(seconds=140)
+            for s in all_syms:
+                q_rec = {"ltp": 1460.0 if s != "SENSEX" else 83820.0, "valid_depth": True, "spread": 0.2, "exchange_ts": t_rec.isoformat()}
+                eq.on_live_tick(s, q_rec, t_rec, now_mono=240.0, defer_reconcile=True)
+            self.assertFalse(eq.process_pending_reconciliation(t_rec, now_mono=240.0))
+
+            # Verify fail-closed state & partial backfill preserved without wiping needs_reconciliation
+            self.assertEqual(rb.pos_calls, 1)
+            self.assertEqual(rb.ob_calls, 1)
+            self.assertEqual(rb.history_calls, ["TECHM", "TCS"])
+            self.assertTrue(eq.entry_blocked_unreconciled)
+            self.assertTrue(eq.reconcile_required_after_outage)
+            self.assertTrue(eq.feed_health.needs_reconciliation())
+            self.assertEqual(eq._backfilled_outage_syms, {"TECHM"})
+
+            # During 429 cooldown: subsequent ticks make zero REST calls and entries remain strictly blocked
+            t_cool = t0 + datetime.timedelta(seconds=150)
+            for s in all_syms:
+                q_rec = {"ltp": 1460.0 if s != "SENSEX" else 83820.0, "valid_depth": True, "spread": 0.2, "exchange_ts": t_cool.isoformat()}
+                eq.on_live_tick(s, q_rec, t_cool, now_mono=250.0, defer_reconcile=True)
+            self.assertFalse(eq.process_pending_reconciliation(t_cool, now_mono=250.0))
+            self.assertEqual(rb.pos_calls, 1)
+            self.assertEqual(rb.history_calls, ["TECHM", "TCS"])
+            bar = Candle3m(timestamp=t_cool, open=1451.0, high=1456.0, low=1448.0, close=1453.0, volume=30000.0)
+            ok_gate, _, rej = eq._plan_execution_and_gates("INFY", "LONG", eq.level_engines["INFY"].levels["PDL"], 1448.0, bar, t_cool)
+            self.assertFalse(ok_gate)
+            self.assertEqual(rej, "RECONCILIATION_REQUIRED")
+
+            # Cooldown expires (still blocked BEFORE retry runs!), then automatic retry succeeds once for remaining symbols only
+            rb.rate_limited = False
+            rb.fail_history_on_sym = None
+            t_ok = t0 + datetime.timedelta(seconds=165)
+            # Even before retry executes, gate stays blocked
+            ok_before, _, rej_before = eq._plan_execution_and_gates("INFY", "LONG", eq.level_engines["INFY"].levels["PDL"], 1448.0, bar, t_ok)
+            self.assertFalse(ok_before)
+            self.assertEqual(rej_before, "RECONCILIATION_REQUIRED")
+
+            # Concurrency check: simulate concurrent process_pending_reconciliation calls during slow broker check -> only 1 runs
+            gate_entered = threading.Event()
+            release_gate = threading.Event()
+            orig_pos2 = rb.get_positions
+
+            def _slow_pos():
+                gate_entered.set()
+                release_gate.wait(timeout=2.0)
+                return orig_pos2()
+
+            rb.get_positions = _slow_pos
+            results = []
+            t_thread = threading.Thread(
+                target=lambda: results.append(eq.process_pending_reconciliation(t_ok, now_mono=265.0))
+            )
+            t_thread.start()
+            self.assertTrue(gate_entered.wait(timeout=1.0))
+            self.assertFalse(eq.process_pending_reconciliation(t_ok, now_mono=265.0))
+            release_gate.set()
+            t_thread.join(timeout=3.0)
+            self.assertEqual(results, [True])
+
+            self.assertEqual(rb.pos_calls, 2)
+            self.assertEqual(rb.ob_calls, 2)
+            self.assertEqual(rb.history_calls, ["TECHM", "TCS", "TCS", "INFY", "HCLTECH"])
+            self.assertFalse(eq.entry_blocked_unreconciled)
+            self.assertFalse(eq.reconcile_required_after_outage)
+            self.assertFalse(eq.feed_health.needs_reconciliation())
+            self.assertEqual(eq._backfilled_outage_syms, set())
+            self.assertEqual(len(rb.placed_orders), 0)
+
+            # Subsequent live ticks make zero extra history or positionbook bursts
+            t_next = t0 + datetime.timedelta(seconds=170)
+            for s in all_syms:
+                q_next = {"ltp": 1460.5 if s != "SENSEX" else 83825.0, "valid_depth": True, "spread": 0.2, "exchange_ts": t_next.isoformat()}
+                eq.on_live_tick(s, q_next, t_next, now_mono=270.0)
+            self.assertEqual(rb.pos_calls, 2)
+            self.assertEqual(rb.history_calls, ["TECHM", "TCS", "TCS", "INFY", "HCLTECH"])
+
+    def test_equity_restart_preserves_incomplete_outage_reconcile_until_completed(self):
+        """Verifies pending outage reconciliation & partial backfill survive restart and stay fail-closed until completed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rb = _OutageAwareRootBroker()
+            rb._analyze_mode = True
+            t0 = datetime.datetime(2026, 12, 7, 10, 50, 0, tzinfo=IST)
+            rb.hist_candles = [
+                {"timestamp": "2026-12-07 09:15:00", "open": 1460.0, "high": 1472.0, "low": 1455.0, "close": 1468.0, "volume": 12000},
+                {"timestamp": "2026-12-07 09:18:00", "open": 1468.0, "high": 1475.0, "low": 1462.0, "close": 1470.0, "volume": 11000},
+            ]
+            eq1 = EquitySweepEngine(
+                broker=rb,
+                watchlist=["TECHM", "TCS", "INFY", "HCLTECH"],
+                exchange="NSE",
+                state_path=os.path.join(tmp, "eq_state.json"),
+                regime_path=os.path.join(tmp, "eq_regime.json"),
+                telemetry_path=os.path.join(tmp, "eq_tel.jsonl"),
+                pdh_pdl_cache_path=os.path.join(tmp, "eq_pdh_pdl.json"),
+            )
+            eq1._history_pace_sec = 0.0
+            eq1.entry_blocked_unreconciled = True
+            eq1.reconcile_required_after_outage = True
+            eq1._pending_outage_sec = 95.0
+            eq1._backfilled_outage_syms = {"TECHM"}
+            eq1.save_state(now_dt=t0)
+
+            # Restart while 429 cooldown is still active -> must preserve blocked + partial backfill state
+            rb.rate_limited = True
+            eq2 = EquitySweepEngine(
+                broker=rb,
+                watchlist=["TECHM", "TCS", "INFY", "HCLTECH"],
+                exchange="NSE",
+                state_path=os.path.join(tmp, "eq_state.json"),
+                regime_path=os.path.join(tmp, "eq_regime.json"),
+                telemetry_path=os.path.join(tmp, "eq_tel.jsonl"),
+                pdh_pdl_cache_path=os.path.join(tmp, "eq_pdh_pdl.json"),
+            )
+            eq2._history_pace_sec = 0.0
+            self.assertTrue(eq2.initialize_session(now_dt=t0 + datetime.timedelta(seconds=5), hydrate_history=True))
+            self.assertTrue(eq2.entry_blocked_unreconciled)
+            self.assertTrue(eq2.reconcile_required_after_outage)
+            self.assertEqual(eq2._backfilled_outage_syms, {"TECHM"})
+            bar = Candle3m(timestamp=t0 + datetime.timedelta(minutes=1), open=1451.0, high=1456.0, low=1448.0, close=1453.0, volume=30000.0)
+            eq2.level_engines["INFY"].set_pdh_pdl(1500.0, 1450.0)
+            eq2.level_engines["INFY"].lock_opening_range("TEST")
+            ok_gate, _, rej = eq2._plan_execution_and_gates("INFY", "LONG", eq2.level_engines["INFY"].levels["PDL"], 1448.0, bar, t0)
+            self.assertFalse(ok_gate)
+            self.assertEqual(rej, "RECONCILIATION_REQUIRED")
+
+            # Once cooldown clears, pending reconciliation finishes cleanly and clears blocked state
+            rb.rate_limited = False
+            self.assertTrue(eq2.process_pending_reconciliation(t0 + datetime.timedelta(seconds=70), now_mono=500.0))
+            self.assertFalse(eq2.entry_blocked_unreconciled)
+            self.assertFalse(eq2.reconcile_required_after_outage)
+            self.assertFalse(eq2.startup_history_pending)
+            self.assertEqual(eq2._backfilled_outage_syms, set())
+            for s in ["TECHM", "TCS", "INFY", "HCLTECH"]:
+                self.assertEqual(eq2.level_engines[s].orh, 1475.0)
+                self.assertEqual(eq2.level_engines[s].orl, 1455.0)
+                self.assertTrue(eq2.level_engines[s].or_locked)
+
+    def test_equity_startup_429_deferred_hydration_auto_recovers_after_cooldown(self):
+        """Verifies startup during active 429 defers history hydration, blocks entries, survives empty retries, and recovers ORH/ORL chronologically."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rb = _OutageAwareRootBroker()
+            rb._analyze_mode = True
+            rb.rate_limited = True
+            hist_calls = []
+            morning_bars = [
+                {"timestamp": "2026-12-07 09:15:00", "open": 1460.0, "high": 1480.0, "low": 1450.0, "close": 1472.0, "volume": 20000},
+                {"timestamp": "2026-12-07 09:18:00", "open": 1472.0, "high": 1485.0, "low": 1465.0, "close": 1478.0, "volume": 18000},
+                {"timestamp": "2026-12-07 11:12:00", "open": 1466.0, "high": 1471.0, "low": 1460.0, "close": 1469.0, "volume": 16000},
+            ]
+            orig_fetch = rb.fetch_intraday_history
+            def _tracked_hist(sym, exch, interval="3m", start_date=None, end_date=None):
+                hist_calls.append(sym)
+                return orig_fetch(sym, exch, interval=interval, start_date=start_date, end_date=end_date)
+            rb.fetch_intraday_history = _tracked_hist
+
+            t_boot = datetime.datetime(2026, 12, 7, 11, 12, 36, tzinfo=IST)
+            syms = ["TECHM", "TCS", "INFY", "HCLTECH"]
+            eq = EquitySweepEngine(
+                broker=rb,
+                watchlist=syms,
+                exchange="NSE",
+                state_path=os.path.join(tmp, "eq_state.json"),
+                regime_path=os.path.join(tmp, "eq_regime.json"),
+                telemetry_path=os.path.join(tmp, "eq_tel.jsonl"),
+                pdh_pdl_cache_path=os.path.join(tmp, "eq_pdh_pdl.json"),
+            )
+            eq._history_pace_sec = 0.0
+            eq.max_spread_pct = 1.0
+            self.assertTrue(
+                eq.initialize_session(
+                    pdh_pdl_override={s: {"pdh": 1500.0, "pdl": 1452.0} for s in syms},
+                    now_dt=t_boot,
+                    hydrate_history=True,
+                )
+            )
+            self.assertTrue(eq.startup_history_pending)
+            self.assertTrue(eq.reconcile_required_after_outage)
+            self.assertTrue(eq.entry_blocked_unreconciled)
+            self.assertEqual(hist_calls, [])
+            for s in syms:
+                self.assertFalse(eq.level_engines[s].or_locked)
+                self.assertIsNone(eq.level_engines[s].orh)
+                self.assertIsNone(eq.level_engines[s].orl)
+                self.assertEqual(eq.level_engines[s].or_bar_count, 0)
+
+            # Live ticks arrive with a short 1.5s quote recovery + a 3m bar closes at 11:15 while still pending
+            t_tick = datetime.datetime(2026, 12, 7, 11, 15, 0, tzinfo=IST)
+            for s in syms + ["SENSEX"]:
+                exch = "BSE" if s == "SENSEX" else "NSE"
+                rb.ws_quotes[(s, exch)] = {
+                    "ltp": 83820.0 if s == "SENSEX" else 1468.0,
+                    "valid_depth": True,
+                    "spread": 0.2,
+                    "exchange_ts": t_tick.isoformat(),
+                }
+                eq.on_live_tick(s, rb.ws_quotes[(s, exch)], t_tick, now_mono=100.0)
+            eq.on_3m_bar_close(
+                "TECHM",
+                Candle3m(
+                    timestamp=t_tick,
+                    open=1468.0,
+                    high=1473.0,
+                    low=1464.0,
+                    close=1470.0,
+                    volume=15000.0,
+                ),
+                t_tick,
+            )
+            # OR must remain unlocked & entry blocked while startup history hydration is still pending
+            self.assertFalse(eq.level_engines["TECHM"].or_locked)
+            eq.level_engines["TECHM"].mark_level_used("PDH")
+
+            # Cooldown expires, but OpenAlgo temporarily returns [] -> retry fails closed and stays pending
+            rb.rate_limited = False
+            rb.hist_candles = []
+            self.assertFalse(eq.process_pending_reconciliation(t_tick + datetime.timedelta(seconds=2), now_mono=102.0))
+            self.assertTrue(eq.startup_history_pending)
+            self.assertTrue(eq.reconcile_required_after_outage)
+            self.assertTrue(eq.entry_blocked_unreconciled)
+
+            # Backoff elapses and OpenAlgo returns today's 3m bars -> recovers despite outage_sec < 60s
+            rb.hist_candles = list(morning_bars)
+            hist_calls.clear()
+            t_ok = t_tick + datetime.timedelta(seconds=10)
+            eq.feed_health._symbols["TECHM"]["reconcile_pending"] = True
+            eq.feed_health._symbols["TECHM"]["last_outage_sec"] = 1.5
+            self.assertTrue(eq.process_pending_reconciliation(t_ok, now_mono=110.0))
+            self.assertFalse(eq.startup_history_pending)
+            self.assertFalse(eq.reconcile_required_after_outage)
+            self.assertFalse(eq.entry_blocked_unreconciled)
+            self.assertFalse(eq.feed_health.needs_reconciliation())
+            self.assertEqual(hist_calls, syms)
+            for s in syms:
+                le = eq.level_engines[s]
+                self.assertEqual(le.orh, 1485.0)
+                self.assertEqual(le.orl, 1450.0)
+                self.assertEqual(le.or_bar_count, 2)
+                self.assertTrue(le.or_locked)
+                self.assertIsNotNone(le.levels.get("ORH"))
+                self.assertIsNotNone(le.levels.get("ORL"))
+            # TECHM preserved chronological candles (09:15..11:15) AND preserved used PDH flag
+            self.assertEqual(
+                [c.timestamp.strftime("%H:%M") for c in eq.level_engines["TECHM"].candles],
+                ["09:15", "09:18", "11:12", "11:15"],
+            )
+            self.assertTrue(eq.level_engines["TECHM"].levels["PDH"].used)
+
+            # Entry gate now permits valid setups
+            q_ok_techm = {"ltp": 1468.0, "valid_depth": True, "spread": 0.1, "exchange_ts": t_ok.isoformat()}
+            q_ok_sensex = {"ltp": 83820.0, "exchange_ts": t_ok.isoformat()}
+            eq.on_live_tick("TECHM", q_ok_techm, t_ok, now_mono=110.5)
+            eq.on_live_tick("SENSEX", q_ok_sensex, t_ok, now_mono=110.5)
+            test_bar = Candle3m(timestamp=t_ok, open=1451.0, high=1456.0, low=1449.0, close=1455.0, volume=30000.0)
+            ok_gate, _, rej = eq._plan_execution_and_gates("TECHM", "LONG", eq.level_engines["TECHM"].levels["PDL"], 1449.0, test_bar, t_ok)
+            self.assertTrue(ok_gate, f"Expected entry gate allowed after full recovery, got {rej}")
+
+    def test_equity_startup_history_pending_survives_restart_and_blocks_incomplete_or(self):
+        """Verifies startup_history_pending persists across restart and incomplete ORH/ORL cannot pass entry gates."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rb = _OutageAwareRootBroker()
+            rb._analyze_mode = True
+            rb.rate_limited = True
+            t0 = datetime.datetime(2026, 12, 7, 10, 45, 0, tzinfo=IST)
+            syms = ["TECHM", "TCS"]
+            eq1 = EquitySweepEngine(
+                broker=rb,
+                watchlist=syms,
+                exchange="NSE",
+                state_path=os.path.join(tmp, "eq_state.json"),
+                regime_path=os.path.join(tmp, "eq_regime.json"),
+                telemetry_path=os.path.join(tmp, "eq_tel.jsonl"),
+                pdh_pdl_cache_path=os.path.join(tmp, "eq_pdh_pdl.json"),
+            )
+            eq1._history_pace_sec = 0.0
+            eq1.initialize_session(now_dt=t0, hydrate_history=True)
+            self.assertTrue(eq1.startup_history_pending)
+
+            # Second restart loads startup_history_pending from eq_state.json even before retry succeeds
+            eq2 = EquitySweepEngine(
+                broker=rb,
+                watchlist=syms,
+                exchange="NSE",
+                state_path=os.path.join(tmp, "eq_state.json"),
+                regime_path=os.path.join(tmp, "eq_regime.json"),
+                telemetry_path=os.path.join(tmp, "eq_tel.jsonl"),
+                pdh_pdl_cache_path=os.path.join(tmp, "eq_pdh_pdl.json"),
+            )
+            eq2._history_pace_sec = 0.0
+            eq2.initialize_session(now_dt=t0 + datetime.timedelta(seconds=10), hydrate_history=True)
+            self.assertTrue(eq2.startup_history_pending)
+            self.assertTrue(eq2.reconcile_required_after_outage)
+            self.assertTrue(eq2.entry_blocked_unreconciled)
+
+            # Action #4 guard: even if reconciliation flags were cleared unexpectedly while OR is locked empty,
+            # _plan_execution_and_gates must reject fail-closed with INCOMPLETE_OPENING_RANGE
+            rb.rate_limited = False
+            eq2.startup_history_pending = False
+            eq2.reconcile_required_after_outage = False
+            eq2.entry_blocked_unreconciled = False
+            eq2.feed_health.mark_reconciled()
+            eq2.level_engines["TECHM"].set_pdh_pdl(1500.0, 1450.0, ts=t0)
+            eq2.level_engines["TECHM"].lock_opening_range("BROKEN_EMPTY_LOCK")
+            q_live = {"ltp": 1453.0, "valid_depth": True, "spread": 0.1, "exchange_ts": t0.isoformat()}
+            eq2.on_live_tick("TECHM", q_live, t0, now_mono=200.0)
+            bar = Candle3m(timestamp=t0, open=1451.0, high=1455.0, low=1448.0, close=1453.0, volume=30000.0)
+            ok_gate, _, rej = eq2._plan_execution_and_gates("TECHM", "LONG", eq2.level_engines["TECHM"].levels["PDL"], 1448.0, bar, t0)
+            self.assertFalse(ok_gate)
+            self.assertEqual(rej, "INCOMPLETE_OPENING_RANGE")
+            self.assertTrue(eq2.startup_history_pending)
+            self.assertTrue(eq2.entry_blocked_unreconciled)
+
 
 if __name__ == "__main__":
     unittest.main()

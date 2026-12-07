@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -608,6 +609,21 @@ class EquitySweepEngine:
         self.entry_blocked_unreconciled: bool = False
         self.exit_submission_unknown: bool = False
         self.reconcile_required_after_outage: bool = False
+        self.startup_history_pending: bool = False
+        self._hydrate_history_enabled: bool = False
+        self._outage_reconcile_lock = threading.Lock()
+        self._outage_reconcile_in_progress: bool = False
+        self._pending_outage_sec: float = 0.0
+        self._backfilled_outage_syms: set = set()
+        self._saved_used_levels: Dict[str, List[str]] = {}
+        self._last_reconcile_attempt_mono: float = -999.0
+        self._reconcile_backoff_sec: float = 0.0
+        self._last_reconcile_success_mono: float = -999.0
+        self._last_reconcile_outage_sec: float = 0.0
+        self._outage_coalesce_window_sec: float = 5.0
+        self._history_pace_sec: float = 0.35
+        self._restored_outage_reconcile: bool = False
+        self._startup_api_error: bool = False
         self._last_failsafe_exit_mono: float = -999.0
 
         for sym in self.watchlist:
@@ -621,6 +637,16 @@ class EquitySweepEngine:
                 regime_publisher=self.regime_publisher,
             )
             self.candles_by_sym[sym] = []
+
+    def _has_valid_opening_range(self, sym: str) -> bool:
+        """Return True only when the symbol's ORH/ORL were built from at least one OR candle."""
+        le = self.level_engines.get(sym)
+        return bool(
+            le is not None
+            and le.orh is not None
+            and le.orl is not None
+            and int(getattr(le, "or_bar_count", 0) or 0) > 0
+        )
 
     @property
     def has_unresolved_exposure(self) -> bool:
@@ -697,6 +723,12 @@ class EquitySweepEngine:
             "used_levels": used_levels,
             "mss_invalidated_levels": mss_invalidated_levels,
             "or_levels": or_levels,
+            "entry_blocked_unreconciled": bool(self.entry_blocked_unreconciled),
+            "reconcile_required_after_outage": bool(self.reconcile_required_after_outage),
+            "startup_history_pending": bool(self.startup_history_pending),
+            "hydrate_history_enabled": bool(self._hydrate_history_enabled),
+            "pending_outage_sec": round(float(self._pending_outage_sec or 0.0), 1),
+            "backfilled_outage_syms": sorted(self._backfilled_outage_syms),
         }
         parent = os.path.dirname(self.state_path)
         if parent:
@@ -736,6 +768,10 @@ class EquitySweepEngine:
             except Exception:
                 saved = {}
 
+        self._restored_outage_reconcile = False
+        self._startup_api_error = False
+        self.startup_history_pending = False
+        self._saved_used_levels = {}
         if saved:
             if int(saved.get("trades_today", 0) or 0) > self.trades_today:
                 self.trades_today = int(saved["trades_today"])
@@ -743,6 +779,7 @@ class EquitySweepEngine:
             for sym, used_ids in (saved.get("used_levels") or {}).items():
                 le = self.level_engines.get(sym)
                 if le and isinstance(used_ids, list):
+                    self._saved_used_levels[sym] = [str(lid) for lid in used_ids]
                     for lid in used_ids:
                         le.mark_level_used(lid)
             for sym, inv_ids in (saved.get("mss_invalidated_levels") or {}).items():
@@ -750,15 +787,38 @@ class EquitySweepEngine:
                 if le and isinstance(inv_ids, list) and hasattr(le, "mark_level_mss_invalidated"):
                     for lid in inv_ids:
                         le.mark_level_mss_invalidated(lid)
+            if "hydrate_history_enabled" in saved:
+                self._hydrate_history_enabled = bool(saved.get("hydrate_history_enabled", False))
+            if (
+                saved.get("reconcile_required_after_outage")
+                or saved.get("entry_blocked_unreconciled")
+                or saved.get("startup_history_pending")
+            ):
+                self._restored_outage_reconcile = True
+                self.startup_history_pending = bool(saved.get("startup_history_pending", False))
+                self.reconcile_required_after_outage = bool(
+                    saved.get("reconcile_required_after_outage", False) or self.startup_history_pending
+                )
+                self.entry_blocked_unreconciled = True
+                self._pending_outage_sec = max(
+                    float(self._pending_outage_sec or 0.0),
+                    float(saved.get("pending_outage_sec", 0.0) or 0.0),
+                )
+                bf_saved = saved.get("backfilled_outage_syms")
+                if isinstance(bf_saved, list):
+                    self._backfilled_outage_syms.update(str(s).strip().upper() for s in bf_saved if s)
 
         positions = self.broker.get_positions() if hasattr(self.broker, "get_positions") else None
         orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
         is_live_broker = (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION"
         if is_live_broker and (not isinstance(positions, list) or not isinstance(orders, list)):
+            self._startup_api_error = True
             self.entry_blocked_unreconciled = True
+            self.reconcile_required_after_outage = True
             self._emit("STARTUP_RECONCILIATION_API_ERROR", reject_reason="broker_books_unavailable", ts=ref)
         elif not is_live_broker:
             self.entry_blocked_unreconciled = False
+            self.reconcile_required_after_outage = False
 
         saved_pos = saved.get("active_position") if saved else None
         saved_pending = saved.get("pending_limit") if saved else None
@@ -863,114 +923,8 @@ class EquitySweepEngine:
 
         self.save_state(now_dt=ref)
 
-    def reconcile_after_outage(self, now_dt: Optional[datetime.datetime] = None, outage_sec: float = 0.0) -> bool:
-        """Reconciles broker positions/orderbook and optionally backfills missed 3m bars on FEED_RESUMED."""
-        ref = now_dt or _now_ist()
-        if self.simulation_clock or getattr(self.broker, "mode", "").upper() == "SIMULATION":
-            self.reconcile_required_after_outage = False
-            self.entry_blocked_unreconciled = False
-            return True
-
-        pos_status, _, _, all_positions = inspect_broker_exposure(self.broker)
-        try:
-            orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
-        except Exception:
-            orders = None
-
-        if pos_status == "API_ERROR" or not isinstance(all_positions, list) or not isinstance(orders, list):
-            self.entry_blocked_unreconciled = True
-            self.reconcile_required_after_outage = True
-            self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="broker_api_unavailable", ts=ref)
-            self.save_state(now_dt=ref)
-            return False
-
-        if self.pending_limit is not None:
-            self.check_pending_limit_order(ref, bar_closed=False)
-
-        pos_map = {}
-        for p in all_positions:
-            if str(p.get("exchange", self.exchange)).upper() == self.exchange and str(p.get("product", "MIS")).upper() == "MIS":
-                q_val = int(float(p.get("quantity") or p.get("netqty") or p.get("net_quantity") or 0))
-                if q_val != 0:
-                    pos_map[str(p.get("symbol", "")).upper()] = p
-
-        if self.active_position is not None:
-            sym = self.active_position["symbol"].upper()
-            bp = pos_map.get(sym)
-            if bp is None or int(bp.get("quantity", 0) or 0) == 0:
-                self._finalize_closed_via_reconcile(ref, reason="RECONCILED_EXTERNAL_CLOSE")
-            else:
-                self.active_position["qty"] = abs(int(bp["quantity"]))
-                self.exit_submission_unknown = False
-        elif pos_map:
-            for sym in self.watchlist:
-                if sym in pos_map:
-                    bp = pos_map[sym]
-                    raw_qty = int(bp["quantity"])
-                    dir_u = "LONG" if raw_qty > 0 else "SHORT"
-                    avg_px = float(bp.get("average_price") or 0.0)
-                    if avg_px > 0.0:
-                        sl_px = round_to_tick(avg_px * (0.994 if dir_u == "LONG" else 1.006))
-                        self._activate_position_from_fill(
-                            symbol=sym,
-                            direction=dir_u,
-                            qty=abs(raw_qty),
-                            entry_price=avg_px,
-                            initial_sl=sl_px,
-                            target_price=None,
-                            level_id="OUTAGE_RECONCILED",
-                            level_tier=1,
-                            orderid="RECONCILED",
-                            ts=ref,
-                        )
-                        self._emit("OUTAGE_ADOPTED_BROKER_POSITION", symbol=sym, direction=dir_u, ts=ref)
-                    break
-
-        if outage_sec >= 60.0 and hasattr(self.broker, "fetch_intraday_history") and not (
-            getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()
-        ):
-            for sym in self.watchlist:
-                try:
-                    raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
-                    if raw_bars:
-                        self._replay_historical_bars(sym, raw_bars, ref)
-                except Exception:
-                    pass
-
-        self.reconcile_required_after_outage = False
-        self.entry_blocked_unreconciled = False
-        self._emit("OUTAGE_RECONCILED_OK", ts=ref, extra={"outage_sec": round(outage_sec, 1)})
-        self.save_state(now_dt=ref)
-        return True
-
-    def _finalize_closed_via_reconcile(self, now_dt: datetime.datetime, reason: str = "RECONCILED_CLOSE") -> None:
-        pos = self.active_position
-        if not pos:
-            return
-        sym = pos["symbol"]
-        direction = pos["direction"]
-        qty = int(pos["qty"])
-        entry_px = float(pos["entry_price"])
-        rec = reconcile_exit_before_submit(self.broker, sym, self.exchange, "SELL" if direction == "LONG" else "BUY", qty)
-        fill_px = float(rec.get("filled_avg_price") or (self.last_quotes.get(sym) or {}).get("ltp") or entry_px)
-        gross = ((fill_px - entry_px) * qty) if direction == "LONG" else ((entry_px - fill_px) * qty)
-        est_cost = round((entry_px + fill_px) * qty * (self.cost_buffer_pct / 200.0), 2)
-        net = round(gross - est_cost, 2)
-        self.daily_pnl = round(self.daily_pnl + net, 2)
-        self.trades_today += 1
-        self.active_position = None
-        self.exit_submission_unknown = False
-        if self.trades_today >= self.max_trades or self.daily_pnl <= self.max_daily_loss:
-            self.phase = EnginePhase.SESSION_HANDOVER
-            self.substate = EngineSubstate.DAILY_HALT
-        elif not self.simulation_clock and now_dt.time() >= self.window_end:
-            self.phase = EnginePhase.SESSION_HANDOVER
-            self.substate = None
-        else:
-            self.phase = EnginePhase.HUNTING_SETUP
-            self.substate = None
-        self._emit("POSITION_CLOSED", symbol=sym, direction=direction, pnl_net=net, ts=now_dt, extra={"exit_reason": reason, "exit_price": fill_px})
-        self.save_state(now_dt=now_dt)
+    def _is_broker_rate_limited(self) -> bool:
+        return bool(getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited())
 
     def initialize_session(
         self,
@@ -1010,103 +964,285 @@ class EquitySweepEngine:
             self.broker.subscribe_batch(sub_tuples)
 
         # Hydrate 3m candles if requested and not rate-limited
-        if hydrate_history and not (getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()):
-            for sym in self.watchlist:
-                raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
-                self._replay_historical_bars(sym, raw_bars, ref)
+        self._hydrate_history_enabled = bool(hydrate_history)
+        is_live_broker = (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION"
+        expect_bars_today = is_live_broker and ref.time() >= datetime.time(9, 20)
+        history_ok = False
+        if hydrate_history:
+            if not self._is_broker_rate_limited():
+                history_ok = True
+                remaining_init = [
+                    s
+                    for s in self.watchlist
+                    if (s not in self._backfilled_outage_syms)
+                    or (self.startup_history_pending and not self._has_valid_opening_range(s) and len(self.candles_by_sym.get(s, [])) == 0)
+                ]
+                for idx_h, sym in enumerate(remaining_init):
+                    if idx_h > 0 and is_live_broker and self._history_pace_sec > 0.0:
+                        time.sleep(self._history_pace_sec)
+                    if self._is_broker_rate_limited():
+                        history_ok = False
+                        break
+                    try:
+                        raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
+                        if self._is_broker_rate_limited() or raw_bars is None or (expect_bars_today and len(raw_bars) == 0):
+                            history_ok = False
+                            break
+                        self._replay_historical_bars(sym, raw_bars, ref)
+                        self._backfilled_outage_syms.add(sym)
+                    except Exception:
+                        history_ok = False
+                        break
+
+        if hydrate_history and is_live_broker:
+            or_ready = (ref.time() < self.window_start) or all(self._has_valid_opening_range(s) for s in self.watchlist)
+            if history_ok and set(self.watchlist).issubset(self._backfilled_outage_syms) and or_ready:
+                self.startup_history_pending = False
+            else:
+                self.startup_history_pending = True
+                self.reconcile_required_after_outage = True
+                self.entry_blocked_unreconciled = True
+                defer_reason = (
+                    "rate_limit_cooldown_active"
+                    if self._is_broker_rate_limited()
+                    else ("incomplete_opening_range" if history_ok and not or_ready else "history_hydration_incomplete")
+                )
+                self._emit("STARTUP_HISTORY_HYDRATION_DEFERRED", reject_reason=defer_reason, ts=ref)
+
+        if self._restored_outage_reconcile or self._startup_api_error:
+            if (not self._startup_api_error) and (not self.startup_history_pending) and (
+                not is_live_broker
+                or (hydrate_history and history_ok and set(self.watchlist).issubset(self._backfilled_outage_syms))
+            ):
+                self.reconcile_required_after_outage = False
+                self.entry_blocked_unreconciled = False
+                self._pending_outage_sec = 0.0
+                self._backfilled_outage_syms.clear()
+                self._reconcile_backoff_sec = 0.0
+                self._restored_outage_reconcile = False
+                self._emit("OUTAGE_RECONCILED_OK", ts=ref, extra={"via": "restart_recovery"})
+            else:
+                self.entry_blocked_unreconciled = True
+                self.reconcile_required_after_outage = True
+        elif not self.startup_history_pending:
+            self._backfilled_outage_syms.clear()
 
         # Transition to appropriate operational phase if not already restoring an open position/order
         if self.active_position is None and self.pending_limit is None:
             if not self.simulation_clock and ref.time() < self.window_start:
                 self.phase = EnginePhase.STRUCTURE_OBSERVE
+            elif self.startup_history_pending:
+                # Preserve unlocked/pending OR until delayed startup historical backfill finishes.
+                self.phase = EnginePhase.HUNTING_SETUP
             else:
-                for le in self.level_engines.values():
+                for sym, le in self.level_engines.items():
                     if not le.or_locked and (self.simulation_clock or ref.time() >= self.window_start):
-                        le.lock_opening_range(reason="INIT_BOUNDARY")
+                        if self.simulation_clock or (not is_live_broker) or (not self._hydrate_history_enabled) or self._has_valid_opening_range(sym):
+                            le.lock_opening_range(reason="INIT_BOUNDARY")
+                        else:
+                            self.startup_history_pending = True
+                            self.reconcile_required_after_outage = True
+                            self.entry_blocked_unreconciled = True
                 self.phase = EnginePhase.HUNTING_SETUP
 
         self._emit("PRE_MARKET_INITIALIZED", ts=ref)
         self.save_state(now_dt=ref)
+        return True
 
-    def reconcile_after_outage(self, now_dt: Optional[datetime.datetime] = None, outage_sec: float = 0.0) -> bool:
-        """Reconciles broker positions/orderbook and optionally backfills missed 3m bars on FEED_RESUMED."""
+    def reconcile_after_outage(
+        self,
+        now_dt: Optional[datetime.datetime] = None,
+        outage_sec: float = 0.0,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        """Single-flight reconciliation of broker books and missing 3m history on recovery."""
         ref = now_dt or _now_ist()
-        if self.simulation_clock or getattr(self.broker, "mode", "").upper() == "SIMULATION":
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        with self._outage_reconcile_lock:
+            if self._outage_reconcile_in_progress:
+                return False
+            self._outage_reconcile_in_progress = True
+        try:
+            eff_outage = max(float(outage_sec or 0.0), float(self._pending_outage_sec or 0.0))
+            self._pending_outage_sec = eff_outage
+
+            if self.simulation_clock or getattr(self.broker, "mode", "").upper() == "SIMULATION":
+                self.feed_health.mark_reconciled()
+                self.startup_history_pending = False
+                self.reconcile_required_after_outage = False
+                self.entry_blocked_unreconciled = False
+                self._pending_outage_sec = 0.0
+                self._backfilled_outage_syms.clear()
+                self._reconcile_backoff_sec = 0.0
+                self._last_reconcile_success_mono = now_m
+                self._last_reconcile_outage_sec = eff_outage
+                return True
+
+            if self._is_broker_rate_limited():
+                self.entry_blocked_unreconciled = True
+                self.reconcile_required_after_outage = True
+                self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="rate_limit_cooldown_active", ts=ref)
+                self.save_state(now_dt=ref)
+                return False
+
+            pos_status, _, _, all_positions = inspect_broker_exposure(self.broker)
+            try:
+                orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
+            except Exception:
+                orders = None
+
+            if (
+                pos_status == "API_ERROR"
+                or not isinstance(all_positions, list)
+                or not isinstance(orders, list)
+                or self._is_broker_rate_limited()
+            ):
+                self.entry_blocked_unreconciled = True
+                self.reconcile_required_after_outage = True
+                self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="broker_api_unavailable", ts=ref)
+                self.save_state(now_dt=ref)
+                return False
+
+            if self.pending_limit is not None:
+                self.check_pending_limit_order(ref, bar_closed=False)
+
+            pos_map = {}
+            for p in all_positions:
+                if str(p.get("exchange", self.exchange)).upper() == self.exchange and str(p.get("product", "MIS")).upper() == "MIS":
+                    q_val = int(float(p.get("quantity") or p.get("netqty") or p.get("net_quantity") or 0))
+                    if q_val != 0:
+                        pos_map[str(p.get("symbol", "")).upper()] = p
+
+            if self.active_position is not None:
+                sym = self.active_position["symbol"].upper()
+                bp = pos_map.get(sym)
+                if bp is None or int(bp.get("quantity", 0) or 0) == 0:
+                    self._finalize_closed_via_reconcile(ref, reason="RECONCILED_EXTERNAL_CLOSE")
+                else:
+                    self.active_position["qty"] = abs(int(bp["quantity"]))
+                    self.exit_submission_unknown = False
+            elif pos_map:
+                for sym in self.watchlist:
+                    if sym in pos_map:
+                        bp = pos_map[sym]
+                        raw_qty = int(bp["quantity"])
+                        dir_u = "LONG" if raw_qty > 0 else "SHORT"
+                        avg_px = float(bp.get("average_price") or 0.0)
+                        if avg_px > 0.0:
+                            sl_px = round_to_tick(avg_px * (0.994 if dir_u == "LONG" else 1.006))
+                            self._activate_position_from_fill(
+                                symbol=sym,
+                                direction=dir_u,
+                                qty=abs(raw_qty),
+                                entry_price=avg_px,
+                                initial_sl=sl_px,
+                                target_price=None,
+                                level_id="OUTAGE_RECONCILED",
+                                level_tier=1,
+                                orderid="RECONCILED",
+                                ts=ref,
+                            )
+                            self._emit("OUTAGE_ADOPTED_BROKER_POSITION", symbol=sym, direction=dir_u, ts=ref)
+                        break
+
+            need_history = (eff_outage >= 60.0 or self.startup_history_pending) and hasattr(
+                self.broker, "fetch_intraday_history"
+            )
+            expect_bars_today = self.startup_history_pending and ref.time() >= datetime.time(9, 20)
+            if need_history:
+                remaining = [
+                    s
+                    for s in self.watchlist
+                    if (s not in self._backfilled_outage_syms)
+                    or (self.startup_history_pending and not self._has_valid_opening_range(s) and len(self.candles_by_sym.get(s, [])) == 0)
+                ]
+                for idx_s, sym in enumerate(remaining):
+                    if self._is_broker_rate_limited():
+                        self.entry_blocked_unreconciled = True
+                        self.reconcile_required_after_outage = True
+                        self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="history_backfill_rate_limited", ts=ref)
+                        self.save_state(now_dt=ref)
+                        return False
+                    if idx_s > 0 and self._history_pace_sec > 0.0:
+                        time.sleep(self._history_pace_sec)
+                    try:
+                        raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
+                        if self._is_broker_rate_limited() or raw_bars is None or (expect_bars_today and len(raw_bars) == 0):
+                            self.entry_blocked_unreconciled = True
+                            self.reconcile_required_after_outage = True
+                            self._emit("OUTAGE_RECONCILE_FAILED", reject_reason=f"history_backfill_failed:{sym}", ts=ref)
+                            self.save_state(now_dt=ref)
+                            return False
+                        if raw_bars:
+                            self._replay_historical_bars(sym, raw_bars, ref)
+                        self._backfilled_outage_syms.add(sym)
+                    except Exception:
+                        self.entry_blocked_unreconciled = True
+                        self.reconcile_required_after_outage = True
+                        self._emit("OUTAGE_RECONCILE_FAILED", reject_reason=f"history_backfill_exc:{sym}", ts=ref)
+                        self.save_state(now_dt=ref)
+                        return False
+
+            if self.startup_history_pending and ref.time() >= self.window_start:
+                for sym in self.watchlist:
+                    if not self._has_valid_opening_range(sym):
+                        self.entry_blocked_unreconciled = True
+                        self.reconcile_required_after_outage = True
+                        self._emit("OUTAGE_RECONCILE_FAILED", reject_reason=f"incomplete_opening_range:{sym}", ts=ref)
+                        self.save_state(now_dt=ref)
+                        return False
+                    le = self.level_engines[sym]
+                    if not le.or_locked:
+                        le.lock_opening_range(reason="POST_HYDRATION_OR_LOCK")
+
+            was_startup_hist = bool(self.startup_history_pending)
+            self.feed_health.mark_reconciled()
+            self.startup_history_pending = False
             self.reconcile_required_after_outage = False
             self.entry_blocked_unreconciled = False
-            return True
-
-        pos_status, _, _, all_positions = inspect_broker_exposure(self.broker)
-        try:
-            orders = self.broker.get_orderbook() if hasattr(self.broker, "get_orderbook") else None
-        except Exception:
-            orders = None
-
-        if pos_status == "API_ERROR" or not isinstance(all_positions, list) or not isinstance(orders, list):
-            self.entry_blocked_unreconciled = True
-            self.reconcile_required_after_outage = True
-            self._emit("OUTAGE_RECONCILE_FAILED", reject_reason="broker_api_unavailable", ts=ref)
+            self._pending_outage_sec = 0.0
+            self._backfilled_outage_syms.clear()
+            self._reconcile_backoff_sec = 0.0
+            self._last_reconcile_success_mono = now_m
+            self._last_reconcile_outage_sec = eff_outage
+            self._emit(
+                "OUTAGE_RECONCILED_OK",
+                ts=ref,
+                extra={"outage_sec": round(eff_outage, 1), "startup_history_reconciled": was_startup_hist},
+            )
             self.save_state(now_dt=ref)
-            return False
+            return True
+        finally:
+            with self._outage_reconcile_lock:
+                self._outage_reconcile_in_progress = False
 
-        if self.pending_limit is not None:
-            self.check_pending_limit_order(ref, bar_closed=False)
-
-        pos_map = {}
-        for p in all_positions:
-            if str(p.get("exchange", self.exchange)).upper() == self.exchange and str(p.get("product", "MIS")).upper() == "MIS":
-                q_val = int(float(p.get("quantity") or p.get("netqty") or p.get("net_quantity") or 0))
-                if q_val != 0:
-                    pos_map[str(p.get("symbol", "")).upper()] = p
-
-        if self.active_position is not None:
-            sym = self.active_position["symbol"].upper()
-            bp = pos_map.get(sym)
-            if bp is None or int(bp.get("quantity", 0) or 0) == 0:
-                self._finalize_closed_via_reconcile(ref, reason="RECONCILED_EXTERNAL_CLOSE")
-            else:
-                self.active_position["qty"] = abs(int(bp["quantity"]))
-                self.exit_submission_unknown = False
-        elif pos_map:
-            for sym in self.watchlist:
-                if sym in pos_map:
-                    bp = pos_map[sym]
-                    raw_qty = int(bp["quantity"])
-                    dir_u = "LONG" if raw_qty > 0 else "SHORT"
-                    avg_px = float(bp.get("average_price") or 0.0)
-                    if avg_px > 0.0:
-                        sl_px = round_to_tick(avg_px * (0.994 if dir_u == "LONG" else 1.006))
-                        self._activate_position_from_fill(
-                            symbol=sym,
-                            direction=dir_u,
-                            qty=abs(raw_qty),
-                            entry_price=avg_px,
-                            initial_sl=sl_px,
-                            target_price=None,
-                            level_id="OUTAGE_RECONCILED",
-                            level_tier=1,
-                            orderid="RECONCILED",
-                            ts=ref,
-                        )
-                        self._emit("OUTAGE_ADOPTED_BROKER_POSITION", symbol=sym, direction=dir_u, ts=ref)
-                    break
-
-        if outage_sec >= 60.0 and hasattr(self.broker, "fetch_intraday_history") and not (
-            getattr(self.broker, "is_rate_limited", None) and self.broker.is_rate_limited()
-        ):
-            for sym in self.watchlist:
-                try:
-                    raw_bars = self.broker.fetch_intraday_history(sym, self.exchange, interval="3m")
-                    if raw_bars:
-                        self._replay_historical_bars(sym, raw_bars, ref)
-                except Exception:
-                    pass
-
-        self.reconcile_required_after_outage = False
-        self.entry_blocked_unreconciled = False
-        self._emit("OUTAGE_RECONCILED_OK", ts=ref, extra={"outage_sec": round(outage_sec, 1)})
-        self.save_state(now_dt=ref)
-        return True
+    def process_pending_reconciliation(
+        self,
+        now_dt: Optional[datetime.datetime] = None,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        """Coalesced single-flight retry controller honoring 429 cooldown and backoff."""
+        ref = now_dt or _now_ist()
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        with self._outage_reconcile_lock:
+            if not (self.reconcile_required_after_outage or self.startup_history_pending):
+                return True
+            if self._outage_reconcile_in_progress:
+                return False
+            if self._is_broker_rate_limited():
+                return False
+            if (now_m - self._last_reconcile_attempt_mono) < self._reconcile_backoff_sec:
+                return False
+            self._last_reconcile_attempt_mono = now_m
+            target_outage = self._pending_outage_sec
+        ok = self.reconcile_after_outage(now_dt=ref, outage_sec=target_outage, now_mono=now_m)
+        if not ok:
+            with self._outage_reconcile_lock:
+                self._reconcile_backoff_sec = min(
+                    30.0,
+                    5.0 if self._reconcile_backoff_sec <= 0.0 else self._reconcile_backoff_sec * 2.0,
+                )
+        return ok
 
     def _finalize_closed_via_reconcile(self, now_dt: datetime.datetime, reason: str = "RECONCILED_CLOSE") -> None:
         pos = self.active_position
@@ -1139,19 +1275,12 @@ class EquitySweepEngine:
         return True
 
     def _replay_historical_bars(self, sym: str, raw_bars: list, ref_dt: datetime.datetime) -> None:
-        parsed = []
-        seen = set()
+        parsed_by_ts: Dict[datetime.datetime, Candle3m] = {}
         for b in raw_bars or []:
             ts = _parse_candle_ts_ist(b.get("timestamp"))
-            if ts is None or ts.date() != ref_dt.date() or ts in seen:
+            if ts is None or ts.date() != ref_dt.date() or ts in parsed_by_ts:
                 continue
-            seen.add(ts)
-            parsed.append((ts, b))
-        parsed.sort(key=lambda x: x[0])
-        le = self.level_engines[sym]
-        existing_ts = {c.get("timestamp") for c in self.candles_by_sym[sym]}
-        for ts, b in parsed:
-            c3 = Candle3m(
+            parsed_by_ts[ts] = Candle3m(
                 timestamp=ts,
                 open=float(b["open"]),
                 high=float(b["high"]),
@@ -1159,19 +1288,81 @@ class EquitySweepEngine:
                 close=float(b["close"]),
                 volume=float(b.get("volume", 0.0) or 0.0),
             )
-            res = le.on_3m_candle(c3, allow_auto_lock=not self.simulation_clock, publish_regime=False)
-            ts_fmt = ts.strftime("%Y-%m-%d %H:%M:%S")
-            if res.get("added") and ts_fmt not in existing_ts:
-                existing_ts.add(ts_fmt)
-                self.candles_by_sym[sym].append({
-                    "timestamp": ts_fmt,
+        parsed = [(ts, parsed_by_ts[ts]) for ts in sorted(parsed_by_ts)]
+        le = self.level_engines[sym]
+
+        existing_oldest_ts = le.candles[0].timestamp if le.candles else None
+        needs_chronological_rebuild = bool(
+            (le.or_locked and not self._has_valid_opening_range(sym))
+            or (
+                existing_oldest_ts is not None
+                and any(ts <= existing_oldest_ts and ts not in {c.timestamp for c in le.candles} for ts, _ in parsed)
+            )
+        )
+        if needs_chronological_rebuild:
+            merged_by_ts: Dict[datetime.datetime, Candle3m] = {ts: c3 for ts, c3 in parsed}
+            for c3 in le.candles:
+                merged_by_ts.setdefault(c3.timestamp, c3)
+            rebuilt = SymbolLevelEngine(
+                symbol=sym,
+                or_start=self.or_start,
+                or_end=self.window_start,
+                eq_cluster_pct=self.eq_cluster_pct,
+                level_cluster_pct=self.level_cluster_pct,
+                mss_invalidate_pct=self.mss_invalidate_pct,
+                regime_publisher=self.regime_publisher,
+            )
+            pdh_lvl = le.levels.get("PDH")
+            pdl_lvl = le.levels.get("PDL")
+            if pdh_lvl is not None and pdl_lvl is not None:
+                rebuilt.set_pdh_pdl(pdh_lvl.price, pdl_lvl.price, ts=ref_dt)
+            saved_used = {
+                lid for lid, lvl in le.levels.items() if lvl.used
+            } | set(self._saved_used_levels.get(sym, []))
+            saved_inv = set(getattr(le, "_mss_invalidated_levels", set()) or set())
+
+            new_candle_dicts: List[dict] = []
+            for ts in sorted(merged_by_ts):
+                c3 = merged_by_ts[ts]
+                can_lock_hist = (not self.simulation_clock) and int(getattr(rebuilt, "or_bar_count", 0) or 0) > 0
+                rebuilt.on_3m_candle(c3, allow_auto_lock=can_lock_hist, publish_regime=False)
+                new_candle_dicts.append({
+                    "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
                     "open": c3.open,
                     "high": c3.high,
                     "low": c3.low,
                     "close": c3.close,
                     "volume": c3.volume,
                 })
-        self.candles_by_sym[sym].sort(key=lambda c: c.get("timestamp", ""))
+            for lid in saved_used:
+                rebuilt.mark_level_used(lid)
+            for lid in saved_inv:
+                rebuilt.mark_level_mss_invalidated(lid)
+            self.level_engines[sym] = rebuilt
+            self.candles_by_sym[sym] = new_candle_dicts
+            le = rebuilt
+        else:
+            existing_ts = {c.get("timestamp") for c in self.candles_by_sym[sym]}
+            for ts, c3 in parsed:
+                can_lock_hist = (not self.simulation_clock) and int(getattr(le, "or_bar_count", 0) or 0) > 0
+                res = le.on_3m_candle(c3, allow_auto_lock=can_lock_hist, publish_regime=False)
+                ts_fmt = ts.strftime("%Y-%m-%d %H:%M:%S")
+                if res.get("added") and ts_fmt not in existing_ts:
+                    existing_ts.add(ts_fmt)
+                    self.candles_by_sym[sym].append({
+                        "timestamp": ts_fmt,
+                        "open": c3.open,
+                        "high": c3.high,
+                        "low": c3.low,
+                        "close": c3.close,
+                        "volume": c3.volume,
+                    })
+            self.candles_by_sym[sym].sort(key=lambda c: c.get("timestamp", ""))
+            for lid in self._saved_used_levels.get(sym, []):
+                le.mark_level_used(lid)
+
+        if (not self.simulation_clock) and ref_dt.time() >= self.window_start and not le.or_locked and self._has_valid_opening_range(sym):
+            le.lock_opening_range(reason="POST_HYDRATION_OR_LOCK")
         if self.simulation_clock and not le.or_locked and le.or_bar_count > 0:
             le.lock_opening_range(reason="SIMULATION_INIT")
         le.publish_regime_state(write=True)
@@ -1213,13 +1404,33 @@ class EquitySweepEngine:
             return False, None, "DAILY_LIMIT_OR_LOSS_CAP"
 
         # Reconciliation & feed-health guards
-        if self.entry_blocked_unreconciled or self.reconcile_required_after_outage or self.exit_submission_unknown:
+        if (
+            self.entry_blocked_unreconciled
+            or self.reconcile_required_after_outage
+            or self.startup_history_pending
+            or self.exit_submission_unknown
+            or self.feed_health.needs_reconciliation()
+        ):
             self.phase = prev_phase
             return False, None, "RECONCILIATION_REQUIRED"
 
         # Feed health & depth/spread check
         if not self.feed_health.is_live(sym):
             return False, None, "FEED_NOT_LIVE"
+
+        if (
+            (not self.simulation_clock)
+            and getattr(self.broker, "mode", "").upper() != "SIMULATION"
+            and self._hydrate_history_enabled
+            and now_dt.time() >= self.window_start
+        ):
+            le_guard = self.level_engines.get(sym)
+            if le_guard is None or (not le_guard.or_locked) or (not self._has_valid_opening_range(sym)):
+                self.startup_history_pending = True
+                self.reconcile_required_after_outage = True
+                self.entry_blocked_unreconciled = True
+                self.phase = prev_phase
+                return False, None, "INCOMPLETE_OPENING_RANGE"
 
         if (not self.simulation_clock) and getattr(self.broker, "mode", "").upper() != "SIMULATION":
             pos_st, signed_q, _, _ = inspect_broker_exposure(self.broker, symbol=sym, exchange=self.exchange)
@@ -1739,7 +1950,14 @@ class EquitySweepEngine:
                 )
                 self.save_state(now_dt=now_dt)
 
-    def on_live_tick(self, sym: str, quote: Optional[dict], now_dt: datetime.datetime, now_mono: Optional[float] = None) -> None:
+    def on_live_tick(
+        self,
+        sym: str,
+        quote: Optional[dict],
+        now_dt: datetime.datetime,
+        now_mono: Optional[float] = None,
+        defer_reconcile: bool = False,
+    ) -> None:
         """Processes a passive quote tick for feed health and live SL/BE/MFE/MAE monitoring."""
         now_m = time.monotonic() if now_mono is None else float(now_mono)
         exch = self.index_exchange if sym == self.index_symbol else self.exchange
@@ -1768,9 +1986,24 @@ class EquitySweepEngine:
         if f_state == FEED_LIVE and isinstance(quote, dict) and float(quote.get("ltp", 0.0) or 0.0) > 0.0:
             self.last_quotes[sym] = quote
             if self.feed_health.needs_reconciliation(sym):
-                outage_sec = self.feed_health.mark_reconciled(sym)
-                if not self.simulation_clock and getattr(self.broker, "mode", "").upper() != "SIMULATION":
-                    self.reconcile_after_outage(now_dt, outage_sec=outage_sec)
+                sym_outage = float(self.feed_health.get_record(sym).get("last_outage_sec", 0.0) or 0.0)
+                with self._outage_reconcile_lock:
+                    within_coalesce = (
+                        (not self.reconcile_required_after_outage)
+                        and (now_m - self._last_reconcile_success_mono) <= self._outage_coalesce_window_sec
+                        and (sym_outage < 60.0 or self._last_reconcile_outage_sec >= 60.0)
+                    )
+                if within_coalesce:
+                    self.feed_health.mark_reconciled(sym)
+                elif not self.simulation_clock and getattr(self.broker, "mode", "").upper() != "SIMULATION":
+                    self.reconcile_required_after_outage = True
+                    self.entry_blocked_unreconciled = True
+                    self._pending_outage_sec = max(float(self._pending_outage_sec or 0.0), sym_outage)
+                else:
+                    self.feed_health.mark_reconciled(sym)
+
+            if (not defer_reconcile) and (self.reconcile_required_after_outage or self.startup_history_pending):
+                self.process_pending_reconciliation(now_dt, now_mono=now_m)
 
         if self.active_position and sym == self.active_position["symbol"]:
             if f_state == FEED_DEAD:
@@ -1830,7 +2063,16 @@ class EquitySweepEngine:
 
         le = self.level_engines[sym]
         prior_candles = list(self.candles_by_sym[sym])
-        bar_res = le.on_3m_candle(bar, allow_auto_lock=not self.simulation_clock, publish_regime=True)
+        can_auto_lock = (
+            (not self.simulation_clock)
+            and (not self.startup_history_pending)
+            and (
+                (not self._hydrate_history_enabled)
+                or getattr(self.broker, "mode", "").upper() == "SIMULATION"
+                or self._has_valid_opening_range(sym)
+            )
+        )
+        bar_res = le.on_3m_candle(bar, allow_auto_lock=can_auto_lock, publish_regime=True)
         if not bar_res.get("added"):
             return
 
@@ -1881,6 +2123,13 @@ class EquitySweepEngine:
             if ref.time() >= self.window_end:
                 return
             if not le.or_locked:
+                if self.startup_history_pending:
+                    return
+                if self._hydrate_history_enabled and getattr(self.broker, "mode", "").upper() != "SIMULATION" and not self._has_valid_opening_range(sym):
+                    self.startup_history_pending = True
+                    self.reconcile_required_after_outage = True
+                    self.entry_blocked_unreconciled = True
+                    return
                 le.lock_opening_range(reason="10:15:00_IST_BOUNDARY")
 
         if self.phase == EnginePhase.STRUCTURE_OBSERVE:
@@ -2123,18 +2372,21 @@ def run_equity_engine(custom_symbols=None, custom_direction=None, headless=False
             # Passive quote streaming (allow_rest=False)
             if engine.index_symbol:
                 idx_q = broker.get_quote(engine.index_symbol, engine.index_exchange, allow_rest=False)
-                engine.on_live_tick(engine.index_symbol, idx_q, now, now_mono=now_m)
+                engine.on_live_tick(engine.index_symbol, idx_q, now, now_mono=now_m, defer_reconcile=True)
 
             poll_syms = [engine.active_position["symbol"]] if engine.active_position else engine.watchlist
             for sym in poll_syms:
                 q = broker.get_quote(sym, engine.exchange, allow_rest=False)
-                engine.on_live_tick(sym, q, now, now_mono=now_m)
+                engine.on_live_tick(sym, q, now, now_mono=now_m, defer_reconcile=True)
                 lq = engine.last_quotes.get(sym)
                 if engine.feed_health.is_live(sym) and isinstance(lq, dict):
                     ltp = float(lq["ltp"])
                     ticks_by_sym[sym].append(ltp)
                     if candle_start_vol[sym] == 0.0:
                         candle_start_vol[sym] = float(lq.get("volume", 0.0) or 0.0)
+
+            if engine.reconcile_required_after_outage or engine.startup_history_pending:
+                engine.process_pending_reconciliation(now, now_mono=now_m)
 
             if engine.pending_limit is not None:
                 engine.check_pending_limit_order(now, bar_closed=False)

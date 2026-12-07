@@ -792,6 +792,38 @@ class TestEquitySweepV2(unittest.TestCase):
                 )
             self.assertEqual(eng_fh.feed_health.get_state("INFY"), FEED_STALE)
 
+    def test_initialize_session_returns_true_on_success_and_false_on_daily_guard(self):
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(
+            eq_engine, "LOG_FILE", os.path.join(tmpdir, "eq_trades.csv")
+        ):
+            b = _DummyOrderBroker()
+            eng = self._make_engine(tmpdir, b)
+            ok = eng.initialize_session(
+                pdh_pdl_override={"RELIANCE": {"pdh": 1030.0, "pdl": 1000.0}},
+                now_dt=_ts(9, 58),
+                hydrate_history=False,
+            )
+            self.assertIs(ok, True)
+            self.assertEqual(eng.phase, EnginePhase.STRUCTURE_OBSERVE)
+
+            # Safety guard: max_trades reached returns False and transitions to DAILY_HALT
+            eng.trades_today = eng.max_trades
+            eng.save_state(now_dt=_ts(9, 59))
+            eng_cap = self._make_engine(tmpdir, b)
+            ok_cap = eng_cap.initialize_session(now_dt=_ts(10, 0), hydrate_history=False)
+            self.assertIs(ok_cap, False)
+            self.assertEqual(eng_cap.phase, EnginePhase.SESSION_HANDOVER)
+            self.assertEqual(eng_cap.substate, EngineSubstate.DAILY_HALT)
+
+            # Safety guard: daily_pnl <= max_daily_loss returns False and transitions to DAILY_HALT
+            eng_loss = self._make_engine(tmpdir, b)
+            eng_loss.trades_today = 0
+            eng_loss.daily_pnl = eng.max_daily_loss
+            ok_loss = eng_loss.initialize_session(now_dt=_ts(10, 2), hydrate_history=False)
+            self.assertIs(ok_loss, False)
+            self.assertEqual(eng_loss.phase, EnginePhase.SESSION_HANDOVER)
+            self.assertEqual(eng_loss.substate, EngineSubstate.DAILY_HALT)
+
 
 if __name__ == "__main__":
     unittest.main()
