@@ -49,19 +49,45 @@ shadow_observer/
 | Provider exception on `SENSEX` or `NIFTY` | Caught per-instrument; logged to `shadow_observer_p1.log`; recorded in `partial_failures` + `INSUFFICIENT DATA` | **Zero** |
 | Missing `india_vix`, `atm_iv`, or spot `volume=0` | Recorded in `missing_optional_fields`; remaining metrics classify if `>= min_required_metrics` | **Zero** |
 | Stale data / missing timestamp / invalid OHLCV or bars | Fail-closed rejection by `validator.py` (including EOD freshness, EOD/morning windows, and duplicate/out-of-order/wrong-date bars); classified as `INSUFFICIENT DATA`; invalid morning snapshot not saved | **Zero** |
-| Duplicate snapshot / repeated run | Detected via `(instrument, trading_date)` + `content_hash()` in `observer_state.json` under `_locked_transaction()` (`fcntl.flock` on POSIX; PID/owner-verified `O_EXCL` lockfile with `.reclaim` dead-PID recovery on Windows); skipped idempotently | **Zero** |
-| Symlink / path traversal / interrupted crash | Symlinks rejected (`islink` + `realpath`), tokens validated (`[A-Za-z0-9_-]+`), `commonpath` containment enforced; corrupt `observer_state.json` quarantined and bidirectionally rebuilt against snapshots + JSONL via `reconcile_from_disk()`, orphan `.tmp` cleaned | **Zero** |
+| Duplicate snapshot / repeated run | Detected via `(instrument, trading_date)` + `content_hash()` in `observer_state.json` under `_locked_transaction()` (`fcntl.flock` on POSIX; PID/owner-verified `O_EXCL` lockfile with `.reclaim` dead-PID & `RELEASE_FAILED` recovery on Windows); skipped idempotently | **Zero** |
+| Windows lock release failure | Release verifies `lock_path` removal after `_remove_with_sharing_retry()`; any failure preserves `lock_release_diagnostic.json` + `.observer_state.lock.release_failed` (`status=RELEASE_FAILED`), logs `CRITICAL`, and raises `ShadowLockReleaseError`. Subsequent writers distinguish `RELEASE_FAILED` from active live-PID locks | **Zero** |
+| Symlink / path traversal / interrupted crash | Symlinks rejected (`islink` + `realpath`), tokens validated (`[A-Za-z0-9_-]+`), `commonpath` containment enforced; corrupt `observer_state.json` quarantined and reconciled bidirectionally via `reconcile_from_disk()` without silently discarding valid records | **Zero** |
 | Attempt to configure `data_root` under `logs/`, `engines/`, or `backups/` | Blocked immediately by `ShadowStorage._assert_safe_root()` (`ValueError`) | **Zero** |
 | Attempt to instantiate controller with `allow_live_api=True` | Blocked immediately by `ShadowObserverController.__init__()` (`RuntimeError`) | **Zero** |
 
 ---
 
-## 4. Storage & Logging Layout
+## 4. Storage Recovery & Lock Release Policy (`shadow_observer/storage.py`)
+
+### 4.1 Deterministic JSONL $\leftrightarrow$ State Reconciliation (`reconcile_from_disk`)
+Records are compared deterministically by normalized `(INSTRUMENT:YYYY-MM-DD)` key and canonical SHA-256 content hash:
+
+| Discrepancy Situation | Authoritative Source | Recovery & Preservation Action |
+|---|---|---|
+| State key present, missing from JSONL (`state_only`) | `observer_state.json` (committed first inside `_locked_transaction`) | Rebuild JSONL atomically including record (`recovered_to_jsonl`). |
+| JSONL key present, missing from State (`jsonl_only`) | `p1_classifications.jsonl` valid record | Recover record into `observer_state.json` + `eligible_sessions` (`recovered_to_state`) atomically. |
+| Same-key content conflict (`state_jsonl_mismatch`) | `observer_state.json` | Keep State record in State and rebuilt JSONL; preserve displaced valid JSONL record in `state/reconciliation_conflicts.jsonl` (`conflicting_records`). |
+| Internal JSONL duplicate differing content (`jsonl_internal_duplicate_conflict`) | State if present, else latest valid JSONL line | Collapse JSONL to canonical line on atomic rebuild; preserve prior displaced valid JSONL record in `state/reconciliation_conflicts.jsonl`. |
+| Identical duplicate JSONL lines | Canonical single record | Deduplicate atomically on rebuild (`deduplicated_jsonl_keys`). |
+| Corrupt/truncated JSONL syntax (`discarded_corrupt_jsonl`) | Valid records only | Strip invalid syntax during atomic JSONL rebuild; preserve raw corrupt lines in `state/p1_classifications.corrupt.<TS>.jsonl`. |
+
+Repeated `reconcile_from_disk()` calls are strictly idempotent (clean no-op when State and JSONL match, and `reconciliation_conflicts.jsonl` deduplicates by conflict signature).
+
+### 4.2 Windows `O_EXCL` Lock Release Verification & Recovery
+- **Active Live-PID Locks Never Broken:** Locks with `status="ACTIVE"` (or legacy locks without `status`) owned by a live local PID (`_is_process_alive(pid) is True`) are **never** deleted regardless of elapsed age.
+- **Release Verification & Loud Surfacing:** On exiting `_excl_lock_transaction()`, `ShadowStorage` removes `self.lock_path` via `_remove_with_sharing_retry()` and verifies the lockfile is no longer present for `my_token`. If removal returns `False` or the lockfile remains present, it best-effort marks `status="RELEASE_FAILED"`, atomically writes `.observer_state.lock.release_failed` and `state/lock_release_diagnostic.json`, logs `CRITICAL`, and raises `ShadowLockReleaseError`.
+- **Completed-vs-Active Disambiguation & Recovery:** Subsequent writers check `status` and `.observer_state.lock.release_failed`. A `RELEASE_FAILED` lock is never misreported as an `"active shadow storage lock"`: if the transient hold has cleared, the next writer reclaims it under the `.observer_state.lock.reclaim` exclusive guard and updates `lock_release_diagnostic.json` to `recovery_status="RECOVERED"`; if still unremovable, it raises `ShadowLockReleaseError`.
+
+---
+
+## 5. Storage & Logging Layout
 
 All P1 outputs reside strictly under `shadow_data/p1/` (or test temp dir):
 - `shadow_data/p1/snapshots/eod_<INSTRUMENT>_<YYYY-MM-DD>.json`
 - `shadow_data/p1/snapshots/morning_<INSTRUMENT>_<YYYY-MM-DD>.json`
 - `shadow_data/p1/state/observer_state.json`
+- `shadow_data/p1/state/reconciliation_conflicts.jsonl` (archived displaced valid conflicting records)
+- `shadow_data/p1/state/lock_release_diagnostic.json` (lock release failure & recovery diagnostics)
 - `shadow_data/p1/reports/p1_session_<YYYY-MM-DD>.json` and `.md`
 - `shadow_data/p1/reports/p1_experiment_summary.json` and `.md`
 - `shadow_data/p1/reports/p1_classifications.jsonl`

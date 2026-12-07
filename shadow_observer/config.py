@@ -124,5 +124,6 @@ class ShadowObserverConfig:
     # Storage lock & live collection safety guard (allow_live_api remains False during Phase 1)
     force_excl_lock: bool = False
     lock_acquire_timeout_sec: float = 30.0
+    lock_release_timeout_sec: float = 1.5
     allow_live_api: bool = False
     thresholds: ThresholdCalibrationConfig = field(default_factory=ThresholdCalibrationConfig)

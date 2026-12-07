@@ -9,11 +9,11 @@
 
 ## 1. P1 Offline Test Suite Results (`tests/test_shadow_observer_p1.py`)
 
-Executed across **both** environments after all Run 5 targeted corrections:
-- **WSL Python 3.12.3 (`venv/bin/python -m unittest tests/test_shadow_observer_p1.py -v`):** **`25 / 25` PASSED** (`OK`)
-- **Windows Python 3.12 (`python.exe .../tests/test_shadow_observer_p1.py -v`):** **`25 / 25` PASSED** in `58.821s` (`OK`)
+Executed across **both** environments after all Run 6 targeted storage recovery corrections:
+- **WSL Python 3.12.3 (`venv/bin/python -m unittest tests/test_shadow_observer_p1.py -v`):** **`27 / 27` PASSED** (`OK`)
+- **Windows Python 3.12 (`python.exe .../tests/test_shadow_observer_p1.py -v`):** **`27 / 27` PASSED** in `229.688s` (`OK`)
 
-### Covered Offline Scenarios (`25` Tests)
+### Covered Offline Scenarios (`27` Tests)
 
 | Test Case | Scenario Covered | Outcome |
 |---|---|---|
@@ -29,14 +29,16 @@ Executed across **both** environments after all Run 5 targeted corrections:
 | `test_23_default_cli_and_omitted_reference_timestamp_enforces_freshness` | Verifies normal CLI `main()` & omitted `reference_now_ist` generate current IST timestamp once and reject stale EOD & stale morning snapshots | **PASS** |
 | `test_24_excl_lockfile_concurrency_active_over_10s_and_dead_pid_recovery` | Verifies `O_EXCL` lockfile never breaks a live PID lock held `>10s` (`25s`), safely reclaims dead-PID lock, and serializes 2 concurrent writer processes with 0 overlaps | **PASS** |
 | `test_25_controlled_crash_recovery_snapshot_state_jsonl_and_concurrent` | Verifies crash during snapshot `os.replace`, crash between state update and JSONL append, restart `reconcile_from_disk()`, and idempotency | **PASS** |
+| `test_26_complete_bidirectional_jsonl_state_reconciliation` | Verifies bidirectional JSONL↔State recovery, same-key conflict detection (`state_jsonl_mismatch` & `jsonl_internal_duplicate_conflict`), `reconciliation_conflicts.jsonl` archival, corrupt JSONL quarantine, atomic rebuild, and restart idempotency | **PASS** |
+| `test_27_windows_lock_release_retry_failure_and_subsequent_recovery` | Verifies Windows sharing-violation retry success, `ShadowLockReleaseError` + diagnostics on failed/silent unlink, `RELEASE_FAILED` vs active disambiguation, and subsequent live-PID writer recovery | **PASS** |
 
 ---
 
 ## 2. Full Existing Regression Suite (WSL Python 3.12.3 `venv`)
 
-- **Command:** `/home/zahsay/trading-projects/option-trailing-algo/venv/bin/python -m unittest discover -s tests -v` (in `/home/zahsay/trading-projects/option-trailing-algo-p1`)
-- **Result:** **`121 / 121` tests PASSED** in `7.738s` (`OK`) — comprising all `96` existing baseline tests plus all `25` P1 Shadow Observer tests, with `0` skips and `0` modifications to existing tests or dependencies.
-- **Note on Windows Python 3.12:** Existing engine tests were not run on Windows Python 3.12 because project dependencies (`tzdata`, `openalgo`, etc.) reside in the WSL Linux `venv`. All `25` stdlib-only P1 tests (including native `os.name == 'nt'` `O_EXCL` lockfile & 2-process concurrency tests) ran and passed on Windows Python 3.12 as well as WSL `venv`.
+- **Command:** `/home/zahsay/trading-projects/option-trailing-algo/venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v` (in `/home/zahsay/trading-projects/option-trailing-algo-p1`)
+- **Result:** **`123 / 123` tests PASSED** in `13.572s` (`OK`) — comprising all `96` existing baseline tests plus all `27` P1 Shadow Observer tests, with `0` skips and `0` modifications to existing tests or dependencies.
+- **Note on Windows Python 3.12:** Existing engine tests were not run on Windows Python 3.12 because project dependencies (`tzdata`, `openalgo`, etc.) reside in the WSL Linux `venv`. All `27` stdlib-only P1 tests (including native `os.name == 'nt'` file-handle sharing contention, `RELEASE_FAILED` surfacing/recovery, and 2-process concurrency) ran and passed on Windows Python 3.12 as well as WSL `venv`.
 
 ---
 

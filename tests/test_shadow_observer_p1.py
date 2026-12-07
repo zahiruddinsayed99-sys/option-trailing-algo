@@ -1165,6 +1165,292 @@ class TestShadowObserverP1(unittest.TestCase):
             rows_after = [json.loads(ln) for ln in f if ln.strip()]
         self.assertEqual(len(rows_after), 1)
 
+    def test_26_complete_bidirectional_jsonl_state_reconciliation(self) -> None:
+        from shadow_observer.storage import ShadowStorage
+
+        storage = ShadowStorage(self.cfg)
+
+        # 1. Seed 4 distinct discrepancy scenarios between observer_state.json and p1_classifications.jsonl:
+        #    (a) NIFTY:2026-12-02 -> identical in both, with duplicate identical line in JSONL
+        #    (b) NIFTY:2026-12-03 -> present ONLY in State (missing in JSONL)
+        #    (c) SENSEX:2026-12-04 -> present ONLY in JSONL (missing in State, eligible_sessions missing date)
+        #    (d) NIFTY:2026-12-05 -> SAME KEY CONTENT CONFLICT (State=NORMAL/HIGH conf vs JSONL=HIGH/LOW conf)
+        #    (e) SENSEX:2026-12-06 -> internal JSONL conflict (two differing valid JSONL lines, missing from State)
+        #    (f) corrupt truncated JSONL line + missing-key JSONL dict
+        rec_identical = ClassificationResult(
+            instrument="NIFTY",
+            trading_date="2026-12-02",
+            prev_eod_date="2026-12-01",
+            regime=REGIME_NORMAL_VOL,
+            confidence="MEDIUM",
+        ).to_dict()
+        rec_state_only = ClassificationResult(
+            instrument="NIFTY",
+            trading_date="2026-12-03",
+            prev_eod_date="2026-12-02",
+            regime=REGIME_LOW_VOL,
+            confidence="HIGH",
+        ).to_dict()
+        rec_jsonl_only = ClassificationResult(
+            instrument="SENSEX",
+            trading_date="2026-12-04",
+            prev_eod_date="2026-12-03",
+            regime=REGIME_HIGH_VOL,
+            confidence="HIGH",
+        ).to_dict()
+        rec_conflict_state = ClassificationResult(
+            instrument="NIFTY",
+            trading_date="2026-12-05",
+            prev_eod_date="2026-12-04",
+            regime=REGIME_NORMAL_VOL,
+            confidence="HIGH",
+        ).to_dict()
+        rec_conflict_jsonl = ClassificationResult(
+            instrument="NIFTY",
+            trading_date="2026-12-05",
+            prev_eod_date="2026-12-04",
+            regime=REGIME_HIGH_VOL,
+            confidence="LOW",
+        ).to_dict()
+        rec_internal_old = ClassificationResult(
+            instrument="SENSEX",
+            trading_date="2026-12-06",
+            prev_eod_date="2026-12-05",
+            regime=REGIME_LOW_VOL,
+            confidence="MEDIUM",
+        ).to_dict()
+        rec_internal_new = ClassificationResult(
+            instrument="SENSEX",
+            trading_date="2026-12-06",
+            prev_eod_date="2026-12-05",
+            regime=REGIME_HIGH_VOL,
+            confidence="HIGH",
+        ).to_dict()
+
+        seeded_state = {
+            "eod_snapshots": {},
+            "morning_snapshots": {},
+            "session_classifications": {
+                "NIFTY:2026-12-02": rec_identical,
+                "NIFTY:2026-12-03": rec_state_only,
+                "NIFTY:2026-12-05": rec_conflict_state,
+            },
+            "eligible_sessions": ["2026-12-02", "2026-12-03", "2026-12-05"],
+            "partial_failures": [],
+        }
+        storage.save_state(seeded_state)
+
+        jsonl_lines = [
+            json.dumps(rec_identical),
+            json.dumps(rec_identical),  # duplicate identical
+            json.dumps(rec_jsonl_only),
+            json.dumps(rec_conflict_jsonl),
+            json.dumps(rec_internal_old),
+            json.dumps(rec_internal_new),
+            '{"instrument": "NIFTY"}',  # missing trading_date -> corrupt
+            '{"truncated": ',  # corrupt JSON
+        ]
+        with open(storage.history_jsonl_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(jsonl_lines) + "\n")
+
+        # 2. Restart and run deterministic reconciliation
+        restarted = ShadowStorage(self.cfg)
+        reconciled = restarted.reconcile_from_disk()
+        rep = reconciled["last_reconciliation_report"]
+
+        self.assertEqual(rep["recovered_to_jsonl"], ["NIFTY:2026-12-03"])
+        self.assertEqual(rep["recovered_to_state"], ["SENSEX:2026-12-04", "SENSEX:2026-12-06"])
+        self.assertEqual(rep["deduplicated_jsonl_keys"], ["NIFTY:2026-12-02"])
+        self.assertEqual(len(rep["discarded_corrupt_jsonl"]), 2)
+        self.assertTrue(rep["corrupt_jsonl_backup_path"] and os.path.isfile(rep["corrupt_jsonl_backup_path"]))
+        self.assertTrue(rep["rebuilt_state"])
+        self.assertTrue(rep["rebuilt_jsonl"])
+
+        # Both conflict types detected & authoritative policy honored
+        conflict_map = {(c["key"], c["conflict_type"]): c for c in rep["conflicting_records"]}
+        self.assertIn(("NIFTY:2026-12-05", "state_jsonl_mismatch"), conflict_map)
+        self.assertEqual(conflict_map[("NIFTY:2026-12-05", "state_jsonl_mismatch")]["authoritative_source"], "state")
+        self.assertIn(("SENSEX:2026-12-06", "jsonl_internal_duplicate_conflict"), conflict_map)
+
+        # Authoritative State updated cleanly with JSONL-recovered records and eligible_sessions
+        self.assertEqual(sorted(reconciled["session_classifications"].keys()), [
+            "NIFTY:2026-12-02",
+            "NIFTY:2026-12-03",
+            "NIFTY:2026-12-05",
+            "SENSEX:2026-12-04",
+            "SENSEX:2026-12-06",
+        ])
+        self.assertEqual(reconciled["session_classifications"]["NIFTY:2026-12-05"]["regime"], REGIME_NORMAL_VOL)
+        self.assertEqual(reconciled["session_classifications"]["SENSEX:2026-12-06"]["regime"], REGIME_HIGH_VOL)
+        self.assertEqual(reconciled["eligible_sessions"], [
+            "2026-12-02",
+            "2026-12-03",
+            "2026-12-04",
+            "2026-12-05",
+            "2026-12-06",
+        ])
+
+        # Rebuilt JSONL matches State exactly (5 canonical lines, zero duplicates/corrupt)
+        with open(restarted.history_jsonl_path, "r", encoding="utf-8") as f:
+            rebuilt_rows = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(rebuilt_rows), 5)
+        rebuilt_by_key = {f"{r['instrument']}:{r['trading_date']}": r for r in rebuilt_rows}
+        self.assertEqual(rebuilt_by_key["NIFTY:2026-12-05"]["regime"], REGIME_NORMAL_VOL)
+        self.assertIn("SENSEX:2026-12-04", rebuilt_by_key)
+
+        # Displaced valid records preserved (never silently discarded) in reconciliation_conflicts.jsonl
+        self.assertTrue(os.path.isfile(restarted.conflicts_jsonl_path))
+        with open(restarted.conflicts_jsonl_path, "r", encoding="utf-8") as f:
+            archived_conflicts = [json.loads(ln) for ln in f if ln.strip()]
+        self.assertEqual(len(archived_conflicts), 2)
+        archived_by_key = {c["key"]: c for c in archived_conflicts}
+        self.assertEqual(archived_by_key["NIFTY:2026-12-05"]["displaced_record"]["regime"], REGIME_HIGH_VOL)
+        self.assertEqual(archived_by_key["SENSEX:2026-12-06"]["displaced_record"]["regime"], REGIME_LOW_VOL)
+
+        # 3. Second reconciliation run after restart is strictly idempotent (zero duplicate work/archives)
+        restarted_again = ShadowStorage(self.cfg)
+        second = restarted_again.reconcile_from_disk()
+        rep2 = second["last_reconciliation_report"]
+        self.assertEqual(rep2["recovered_to_jsonl"], [])
+        self.assertEqual(rep2["recovered_to_state"], [])
+        self.assertEqual(rep2["conflicting_records"], [])
+        self.assertEqual(rep2["discarded_corrupt_jsonl"], [])
+        self.assertEqual(rep2["deduplicated_jsonl_keys"], [])
+        self.assertFalse(rep2["rebuilt_state"])
+        self.assertFalse(rep2["rebuilt_jsonl"])
+        with open(restarted_again.conflicts_jsonl_path, "r", encoding="utf-8") as f:
+            self.assertEqual(len([ln for ln in f if ln.strip()]), 2)
+        self.assertEqual(
+            restarted_again.record_classification(
+                ClassificationResult("SENSEX", "2026-12-04", "2026-12-03", REGIME_HIGH_VOL, "HIGH"),
+                eligible_session=True,
+            ),
+            "DUPLICATE_SKIPPED",
+        )
+
+    def test_27_windows_lock_release_retry_failure_and_subsequent_recovery(self) -> None:
+        import threading
+        import time
+        from dataclasses import replace
+        from unittest.mock import patch
+        from shadow_observer.storage import ShadowLockReleaseError, ShadowStorage
+
+        cfg_lock = replace(
+            self.cfg,
+            data_root=os.path.join(self.tmp_dir.name, "excl_release_p2"),
+            force_excl_lock=True,
+            lock_acquire_timeout_sec=1.0,
+            lock_release_timeout_sec=0.2,
+        )
+        storage_a = ShadowStorage(cfg_lock)
+
+        # 1. Sharing-retry success: transient Windows PermissionError (or live open reader on Windows)
+        #    clears within timeout -> release succeeds cleanly and lockfile is verified absent.
+        if os.name == "nt":
+            cfg_nt_retry = replace(cfg_lock, lock_release_timeout_sec=1.5)
+            st_nt = ShadowStorage(cfg_nt_retry)
+            release_holder_done = threading.Event()
+            holder_started = threading.Event()
+
+            with st_nt._locked_transaction():
+                def _brief_reader_hold() -> None:
+                    with open(st_nt.lock_path, "r", encoding="utf-8") as _:
+                        holder_started.set()
+                        time.sleep(0.12)
+                    release_holder_done.set()
+
+                t_hold = threading.Thread(target=_brief_reader_hold, daemon=True)
+                t_hold.start()
+                holder_started.wait(timeout=2.0)
+            release_holder_done.wait(timeout=2.0)
+            t_hold.join(timeout=2.0)
+            self.assertFalse(os.path.exists(st_nt.lock_path))
+
+        real_remove = os.remove
+        attempts = {"count": 0}
+
+        def _transient_perm_error(path, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(storage_a.lock_path):
+                attempts["count"] += 1
+                if attempts["count"] <= 3:
+                    raise PermissionError(13, "Simulated transient WinError 32 sharing violation")
+            return real_remove(path, *args, **kwargs)
+
+        with patch("shadow_observer.storage.os.remove", side_effect=_transient_perm_error):
+            with storage_a._locked_transaction():
+                pass
+        self.assertGreaterEqual(attempts["count"], 4)
+        self.assertFalse(os.path.exists(storage_a.lock_path))
+
+        # 2. Failed release when os.remove fails persistently -> must NEVER silently ignore:
+        #    raises ShadowLockReleaseError loudly and writes RELEASE_FAILED diagnostics + marker.
+        cfg_fail = replace(
+            self.cfg,
+            data_root=os.path.join(self.tmp_dir.name, "excl_release_fail"),
+            force_excl_lock=True,
+            lock_acquire_timeout_sec=0.2,
+            lock_release_timeout_sec=0.12,
+        )
+        storage_fail = ShadowStorage(cfg_fail)
+
+        def _always_fail_remove(path, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(storage_fail.lock_path):
+                raise PermissionError(13, "Simulated persistent Windows lockfile handle")
+            return real_remove(path, *args, **kwargs)
+
+        with patch("shadow_observer.storage.os.remove", side_effect=_always_fail_remove):
+            with self.assertRaises(ShadowLockReleaseError) as ctx_err:
+                with storage_fail._locked_transaction():
+                    pass
+        self.assertIn("CRITICAL lock release failure", str(ctx_err.exception))
+        self.assertTrue(os.path.isfile(storage_fail.lock_path))
+        self.assertTrue(os.path.isfile(storage_fail.release_failed_path))
+        self.assertTrue(os.path.isfile(storage_fail.lock_diagnostic_path))
+        with open(storage_fail.lock_diagnostic_path, "r", encoding="utf-8") as f:
+            diag = json.load(f)
+        self.assertEqual(diag["status"], "RELEASE_FAILED")
+        self.assertEqual(diag["recovery_status"], "PENDING_RECOVERY")
+
+        # 3. Subsequent writer while lockfile STILL cannot be deleted must NOT mistake it for
+        #    a normally active lock; it surfaces ShadowLockReleaseError (status=RELEASE_FAILED).
+        storage_b = ShadowStorage(cfg_fail)
+        with patch("shadow_observer.storage.os.remove", side_effect=_always_fail_remove):
+            with self.assertRaises(ShadowLockReleaseError) as ctx_b:
+                with storage_b._locked_transaction(acquire_timeout_sec=0.15):
+                    pass  # pragma: no cover
+        self.assertIn("RELEASE_FAILED", str(ctx_b.exception))
+        self.assertNotIn("active shadow storage lock", str(ctx_b.exception))
+
+        # 4. Once transient lock hold clears (even though original PID == os.getpid() is STILL ALIVE),
+        #    subsequent writer safely reclaims RELEASE_FAILED lock, marks diagnostics RECOVERED,
+        #    persists snapshot cleanly, and leaves zero stray lockfiles.
+        collector = EODSnapshotCollector(cfg_fail)
+        snap = collector.collect(
+            _sample_eod("NIFTY", "2026-12-07"),
+            collected_at_ist=datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30"),
+        )
+        save_status, _ = storage_b.save_eod_snapshot(snap)
+        self.assertEqual(save_status, "SAVED")
+        self.assertFalse(os.path.exists(storage_fail.lock_path))
+        self.assertFalse(os.path.exists(storage_fail.release_failed_path))
+        with open(storage_fail.lock_diagnostic_path, "r", encoding="utf-8") as f:
+            diag_after = json.load(f)
+        self.assertEqual(diag_after["recovery_status"], "RECOVERED")
+
+        # 5. Also verify silent no-op unlink failure is caught by release verification!
+        cfg_silent = replace(
+            self.cfg,
+            data_root=os.path.join(self.tmp_dir.name, "excl_silent_unlink"),
+            force_excl_lock=True,
+            lock_acquire_timeout_sec=0.2,
+            lock_release_timeout_sec=0.12,
+        )
+        st_silent = ShadowStorage(cfg_silent)
+        with patch("shadow_observer.storage.os.remove", return_value=None):
+            with self.assertRaises(ShadowLockReleaseError):
+                with st_silent._locked_transaction():
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()
