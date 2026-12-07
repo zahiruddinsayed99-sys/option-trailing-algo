@@ -76,8 +76,9 @@ class ThresholdCalibrationConfig:
     iv_expansion_pts_high_min: float = 1.50
     iv_contraction_pts_low_max: float = -1.50
 
-    # Minimum independent metrics required to avoid INSUFFICIENT DATA
+    # Minimum independent volatility families (and raw metrics) required to avoid INSUFFICIENT DATA
     min_required_metrics: int = 2
+    min_independent_families: int = 2
 
     # Annualization factor: 252 trading days * 375 market minutes (75 5-min or 125 3-min bars/day)
     trading_days_per_year: int = 252
@@ -92,15 +93,23 @@ class ShadowObserverConfig:
     data_root: str = DEFAULT_SHADOW_DATA_ROOT
     experiment_target_sessions: int = 10
 
-    # Observation window boundaries (IST)
+    # Observation & RV calculation window boundaries (IST)
+    # Morning snapshot window (09:20-09:30) is distinct from RV bar window (09:15-09:30).
     morning_window_start: datetime.time = datetime.time(9, 20, 0)
     morning_window_end: datetime.time = datetime.time(9, 30, 0)
+    morning_rv_window_start: datetime.time = datetime.time(9, 15, 0)
+    morning_rv_window_end: datetime.time = datetime.time(9, 30, 0)
+    eod_window_start: datetime.time = datetime.time(15, 15, 0)
+    eod_window_end: datetime.time = datetime.time(16, 0, 0)
+    eod_rv_window_start: datetime.time = datetime.time(9, 15, 0)
+    eod_rv_window_end: datetime.time = datetime.time(15, 30, 0)
     enforce_morning_window: bool = True
+    enforce_eod_window: bool = True
 
     # Freshness and staleness limits
     max_eod_age_calendar_days: int = 5
     max_morning_staleness_sec: float = 300.0
-    max_eod_staleness_sec: float = 86400.0 * 5
+    max_eod_staleness_sec: float = 86400.0 * 4
 
     # Trading calendar
     market_holidays: FrozenSet[str] = field(default_factory=lambda: DEFAULT_MARKET_HOLIDAYS)

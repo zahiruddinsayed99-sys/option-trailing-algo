@@ -1,4 +1,12 @@
-"""Transparent, rule-based EOD-to-Morning volatility context classifier."""
+"""Transparent, rule-based EOD-to-Morning volatility context classifier.
+
+Accounts for statistical/mathematical dependence between correlated rules:
+  - Family 1 (EOD_PRICE_VOLATILITY): R1 (Daily Range %) + R2 (EOD Realized Vol %)
+  - Family 2 (OPENING_GAP): R3 (|Opening Gap %|)
+  - Family 3 (MORNING_INTRADAY_VOL): R4 (Morning RV %) + R5 (Morning/EOD RV Ratio)
+  - Family 4 (INDIA_VIX): R6 (India VIX level / surge %)
+  - Family 5 (ATM_IV): R7 (ATM IV % / EOD-to-Morning shift)
+"""
 
 from __future__ import annotations
 
@@ -14,15 +22,19 @@ from shadow_observer.models import (
     RESEARCH_DISCLAIMER,
     ClassificationResult,
     EODSnapshot,
+    FamilyEvaluation,
     MorningSnapshot,
     RuleEvaluation,
     ValidationResult,
 )
 
+_VOTE_SCORE = {"LOW": -1.0, "NORMAL": 0.0, "HIGH": 1.0}
+
 
 def _evaluate_band(
     rule_id: str,
     metric_name: str,
+    family_id: str,
     value: Optional[float],
     low_max: float,
     high_min: float,
@@ -38,6 +50,7 @@ def _evaluate_band(
             observed_value=None,
             threshold_summary=thresh,
             vote="UNAVAILABLE",
+            family_id=family_id,
             requires_calibration=True,
             rationale=rationale,
         )
@@ -54,8 +67,91 @@ def _evaluate_band(
         observed_value=round(v, 4),
         threshold_summary=thresh,
         vote=vote,
+        family_id=family_id,
         requires_calibration=True,
         rationale=rationale,
+    )
+
+
+def _consolidate_eod_family(r1: RuleEvaluation, r2: RuleEvaluation) -> FamilyEvaluation:
+    """Consolidates correlated EOD price-volatility rules (R1 range % + R2 RV %) into 1 vote."""
+    avail = [r for r in (r1, r2) if r.vote != "UNAVAILABLE"]
+    if not avail:
+        return FamilyEvaluation(
+            family_id="EOD_PRICE_VOLATILITY",
+            vote="UNAVAILABLE",
+            contributing_rules=[],
+            dependence_note="R1 and R2 both measure prior-day price volatility; neither available.",
+            rationale="Unavailable.",
+        )
+    if len(avail) == 1:
+        only = avail[0]
+        return FamilyEvaluation(
+            family_id="EOD_PRICE_VOLATILITY",
+            vote=only.vote,
+            contributing_rules=[only.rule_id],
+            dependence_note="Single available rule in EOD_PRICE_VOLATILITY family (weight=1 family).",
+            rationale=f"Consolidated from {only.rule_id}={only.vote}.",
+        )
+    mean_score = sum(_VOTE_SCORE[r.vote] for r in avail) / len(avail)
+    if mean_score >= 0.5:
+        vote = "HIGH"
+    elif mean_score <= -0.5:
+        vote = "LOW"
+    else:
+        vote = "NORMAL"
+    note = (
+        "R1 (range %) and R2 (EOD RV %) are correlated prior-day volatility measures; "
+        f"consolidated into 1 independent family vote (R1={r1.vote}, R2={r2.vote}, mean_score={mean_score:+.2f})."
+    )
+    return FamilyEvaluation(
+        family_id="EOD_PRICE_VOLATILITY",
+        vote=vote,
+        contributing_rules=[r1.rule_id, r2.rule_id],
+        dependence_note=note,
+        rationale=f"EOD price volatility consolidated to {vote}.",
+    )
+
+
+def _consolidate_morning_rv_family(r4: RuleEvaluation, r5: RuleEvaluation) -> FamilyEvaluation:
+    """Consolidates mathematically dependent R4 (Morning RV) and R5 (Morning/EOD RV Ratio) into 1 vote."""
+    if r4.vote == "UNAVAILABLE":
+        return FamilyEvaluation(
+            family_id="MORNING_INTRADAY_VOL",
+            vote="UNAVAILABLE",
+            contributing_rules=[],
+            dependence_note="R5 (Morning/EOD RV ratio) depends mathematically on R4 (Morning RV); unavailable without R4.",
+            rationale="Unavailable without Morning RV (R4).",
+        )
+    if r5.vote == "UNAVAILABLE":
+        return FamilyEvaluation(
+            family_id="MORNING_INTRADAY_VOL",
+            vote=r4.vote,
+            contributing_rules=[r4.rule_id],
+            dependence_note="Morning RV (R4) without EOD RV ratio (R5); weight=1 family.",
+            rationale=f"Consolidated from R4={r4.vote}.",
+        )
+
+    # R4 sets absolute morning RV regime; R5 acts as a non-double-counted relative-expansion modifier.
+    if r4.vote == "HIGH":
+        vote = "HIGH"
+    elif r4.vote == "NORMAL" and r5.vote == "HIGH":
+        vote = "HIGH"
+    elif r4.vote == "LOW" and r5.vote == "HIGH":
+        vote = "NORMAL"
+    else:
+        vote = r4.vote
+
+    note = (
+        f"R5=R4/R2 is mathematically dependent on R4; consolidated into 1 family vote "
+        f"(R4={r4.vote}, R5_modifier={r5.vote} -> {vote})."
+    )
+    return FamilyEvaluation(
+        family_id="MORNING_INTRADAY_VOL",
+        vote=vote,
+        contributing_rules=[r4.rule_id, r5.rule_id],
+        dependence_note=note,
+        rationale=f"Morning intraday volatility consolidated to {vote}.",
     )
 
 
@@ -87,71 +183,59 @@ class VolatilityClassifier:
                 prev_eod_date=e_date,
                 regime=REGIME_INSUFFICIENT,
                 confidence="NONE",
+                confidence_explanation=f"Validation gate failed ({validation.status_code}); no regime classified.",
                 summary_reasons=[f"Validation gate failed ({validation.status_code})"] + list(validation.errors),
                 available_metrics=[],
                 missing_optional_metrics=list(validation.missing_optional_fields),
                 rule_trace=[],
+                family_votes=[],
+                independent_families_count=0,
                 comparison_metrics={},
                 calibration_status=self.t.calibration_status,
                 research_disclaimer=RESEARCH_DISCLAIMER,
             )
 
-        rules: List[RuleEvaluation] = []
-
-        # 1. Previous EOD Daily Range %
-        rules.append(
-            _evaluate_band(
-                rule_id="R1_EOD_RANGE_PCT",
-                metric_name="eod_daily_range_pct",
-                value=eod.daily_range_pct,
-                low_max=self.t.eod_range_pct_low_max,
-                high_min=self.t.eod_range_pct_high_min,
-                unit="%",
-                rationale="Provisional index daily high-low range band; requires 10-session empirical calibration.",
-            )
+        # 1. Evaluate R1-R7 transparently
+        r1 = _evaluate_band(
+            rule_id="R1_EOD_RANGE_PCT",
+            metric_name="eod_daily_range_pct",
+            family_id="EOD_PRICE_VOLATILITY",
+            value=eod.daily_range_pct,
+            low_max=self.t.eod_range_pct_low_max,
+            high_min=self.t.eod_range_pct_high_min,
+            unit="%",
+            rationale="Provisional index daily high-low range band; requires 10-session empirical calibration.",
         )
-
-        # 2. Previous EOD Realized Volatility %
-        rules.append(
-            _evaluate_band(
-                rule_id="R2_EOD_RV_PCT",
-                metric_name="eod_realized_vol_pct",
-                value=eod.realized_vol_pct,
-                low_max=self.t.rv_pct_low_max,
-                high_min=self.t.rv_pct_high_min,
-                unit="%",
-                rationale="Provisional annualized EOD realized vol band; requires 10-session calibration.",
-            )
+        r2 = _evaluate_band(
+            rule_id="R2_EOD_RV_PCT",
+            metric_name="eod_realized_vol_pct",
+            family_id="EOD_PRICE_VOLATILITY",
+            value=eod.realized_vol_pct,
+            low_max=self.t.rv_pct_low_max,
+            high_min=self.t.rv_pct_high_min,
+            unit="%",
+            rationale="Provisional annualized EOD realized vol band; requires 10-session calibration.",
         )
-
-        # 3. Morning Opening Gap Magnitude %
-        abs_gap_pct = abs(float(morning.opening_gap_pct))
-        rules.append(
-            _evaluate_band(
-                rule_id="R3_OPENING_GAP_ABS_PCT",
-                metric_name="abs_opening_gap_pct",
-                value=abs_gap_pct,
-                low_max=self.t.gap_pct_low_max,
-                high_min=self.t.gap_pct_high_min,
-                unit="%",
-                rationale="Provisional overnight gap magnitude vs previous EOD close; requires calibration.",
-            )
+        r3 = _evaluate_band(
+            rule_id="R3_OPENING_GAP_ABS_PCT",
+            metric_name="abs_opening_gap_pct",
+            family_id="OPENING_GAP",
+            value=abs(float(morning.opening_gap_pct)),
+            low_max=self.t.gap_pct_low_max,
+            high_min=self.t.gap_pct_high_min,
+            unit="%",
+            rationale="Provisional overnight gap magnitude vs previous EOD close; requires calibration.",
         )
-
-        # 4. Morning Realized Volatility %
-        rules.append(
-            _evaluate_band(
-                rule_id="R4_MORNING_RV_PCT",
-                metric_name="morning_realized_vol_pct",
-                value=morning.morning_realized_vol_pct,
-                low_max=self.t.rv_pct_low_max,
-                high_min=self.t.rv_pct_high_min,
-                unit="%",
-                rationale="Provisional 09:15-09:30 IST annualized realized vol band; sensitive to short window noise.",
-            )
+        r4 = _evaluate_band(
+            rule_id="R4_MORNING_RV_PCT",
+            metric_name="morning_realized_vol_pct",
+            family_id="MORNING_INTRADAY_VOL",
+            value=morning.morning_realized_vol_pct,
+            low_max=self.t.rv_pct_low_max,
+            high_min=self.t.rv_pct_high_min,
+            unit="%",
+            rationale="Provisional 09:15-09:30 IST annualized realized vol band; sensitive to short window noise.",
         )
-
-        # 5. Morning-to-EOD RV Ratio (optional; only when both RV metrics exist)
         rv_ratio: Optional[float] = None
         if (
             eod.realized_vol_pct is not None
@@ -159,23 +243,22 @@ class VolatilityClassifier:
             and morning.morning_realized_vol_pct is not None
         ):
             rv_ratio = round(morning.morning_realized_vol_pct / eod.realized_vol_pct, 4)
-        rules.append(
-            _evaluate_band(
-                rule_id="R5_RV_MORNING_TO_EOD_RATIO",
-                metric_name="rv_morning_to_eod_ratio",
-                value=rv_ratio,
-                low_max=self.t.rv_contraction_ratio_low_max,
-                high_min=self.t.rv_expansion_ratio_high_min,
-                unit="x",
-                rationale="Compares morning RV intensity against previous EOD baseline; requires calibration.",
-            )
+        r5 = _evaluate_band(
+            rule_id="R5_RV_MORNING_TO_EOD_RATIO",
+            metric_name="rv_morning_to_eod_ratio",
+            family_id="MORNING_INTRADAY_VOL",
+            value=rv_ratio,
+            low_max=self.t.rv_contraction_ratio_low_max,
+            high_min=self.t.rv_expansion_ratio_high_min,
+            unit="x",
+            rationale="Morning-to-EOD RV ratio (mathematically dependent on R4/R2); modifier in MORNING_INTRADAY_VOL family.",
         )
 
-        # 6. India VIX Level & Surge (optional)
         vix_val = morning.india_vix if morning.india_vix is not None else eod.india_vix
-        vix_rule = _evaluate_band(
+        r6 = _evaluate_band(
             rule_id="R6_INDIA_VIX_LEVEL",
             metric_name="india_vix",
+            family_id="INDIA_VIX",
             value=vix_val,
             low_max=self.t.vix_low_max,
             high_min=self.t.vix_high_min,
@@ -183,61 +266,91 @@ class VolatilityClassifier:
             rationale="Provisional India VIX regime band; optional when feed omits VIX.",
         )
         if (
-            vix_rule.vote != "HIGH"
+            r6.vote != "HIGH"
             and morning.india_vix_change_from_eod_pct is not None
             and morning.india_vix_change_from_eod_pct >= self.t.vix_surge_pct_high_min
         ):
-            vix_rule = RuleEvaluation(
+            r6 = RuleEvaluation(
                 rule_id="R6_INDIA_VIX_LEVEL",
                 metric_name="india_vix",
-                observed_value=vix_rule.observed_value,
-                threshold_summary=f"{vix_rule.threshold_summary}; or VIX surge >= +{self.t.vix_surge_pct_high_min}%",
+                observed_value=r6.observed_value,
+                threshold_summary=f"{r6.threshold_summary}; or VIX surge >= +{self.t.vix_surge_pct_high_min}%",
                 vote="HIGH",
+                family_id="INDIA_VIX",
                 requires_calibration=True,
                 rationale=f"India VIX surged +{morning.india_vix_change_from_eod_pct:.2f}% from EOD.",
             )
-        rules.append(vix_rule)
 
-        # 7. ATM Implied Volatility Level & EOD-to-Morning Expansion (optional)
         iv_val = morning.atm_iv_pct if morning.atm_iv_pct is not None else eod.atm_iv_pct
-        iv_rule = _evaluate_band(
+        r7 = _evaluate_band(
             rule_id="R7_ATM_IV_PCT",
             metric_name="atm_iv_pct",
+            family_id="ATM_IV",
             value=iv_val,
             low_max=self.t.atm_iv_low_max,
             high_min=self.t.atm_iv_high_min,
             unit="%",
             rationale="Provisional ATM IV band; optional when option-chain IV is unavailable.",
         )
-        if iv_rule.vote != "HIGH" and morning.iv_change_from_eod_pts is not None:
+        if r7.vote != "HIGH" and morning.iv_change_from_eod_pts is not None:
             if morning.iv_change_from_eod_pts >= self.t.iv_expansion_pts_high_min:
-                iv_rule = RuleEvaluation(
+                r7 = RuleEvaluation(
                     rule_id="R7_ATM_IV_PCT",
                     metric_name="atm_iv_pct",
-                    observed_value=iv_rule.observed_value,
-                    threshold_summary=f"{iv_rule.threshold_summary}; or IV expansion >= +{self.t.iv_expansion_pts_high_min} pts",
+                    observed_value=r7.observed_value,
+                    threshold_summary=f"{r7.threshold_summary}; or IV expansion >= +{self.t.iv_expansion_pts_high_min} pts",
                     vote="HIGH",
+                    family_id="ATM_IV",
                     requires_calibration=True,
                     rationale=f"ATM IV expanded +{morning.iv_change_from_eod_pts:.2f} vol pts vs EOD.",
                 )
             elif (
-                iv_rule.vote == "NORMAL"
+                r7.vote == "NORMAL"
                 and morning.iv_change_from_eod_pts <= self.t.iv_contraction_pts_low_max
             ):
-                iv_rule = RuleEvaluation(
+                r7 = RuleEvaluation(
                     rule_id="R7_ATM_IV_PCT",
                     metric_name="atm_iv_pct",
-                    observed_value=iv_rule.observed_value,
-                    threshold_summary=f"{iv_rule.threshold_summary}; or IV contraction <= {self.t.iv_contraction_pts_low_max} pts",
+                    observed_value=r7.observed_value,
+                    threshold_summary=f"{r7.threshold_summary}; or IV contraction <= {self.t.iv_contraction_pts_low_max} pts",
                     vote="LOW",
+                    family_id="ATM_IV",
                     requires_calibration=True,
                     rationale=f"ATM IV contracted {morning.iv_change_from_eod_pts:.2f} vol pts vs EOD.",
                 )
-        rules.append(iv_rule)
 
-        evaluated = [r for r in rules if r.vote != "UNAVAILABLE"]
-        available_metrics = [r.metric_name for r in evaluated]
+        rules: List[RuleEvaluation] = [r1, r2, r3, r4, r5, r6, r7]
+        evaluated_rules = [r for r in rules if r.vote != "UNAVAILABLE"]
+        available_metrics = [r.metric_name for r in evaluated_rules]
         missing_optional = [r.metric_name for r in rules if r.vote == "UNAVAILABLE"]
+
+        # 2. Consolidate correlated rules into 5 independent volatility families
+        family_votes: List[FamilyEvaluation] = [
+            _consolidate_eod_family(r1, r2),
+            FamilyEvaluation(
+                family_id="OPENING_GAP",
+                vote=r3.vote,
+                contributing_rules=[r3.rule_id] if r3.vote != "UNAVAILABLE" else [],
+                dependence_note="Standalone overnight gap dimension.",
+                rationale=f"Opening gap magnitude vote={r3.vote}.",
+            ),
+            _consolidate_morning_rv_family(r4, r5),
+            FamilyEvaluation(
+                family_id="INDIA_VIX",
+                vote=r6.vote,
+                contributing_rules=[r6.rule_id] if r6.vote != "UNAVAILABLE" else [],
+                dependence_note="Standalone market-wide implied volatility dimension.",
+                rationale=f"India VIX vote={r6.vote}." if r6.vote != "UNAVAILABLE" else "Unavailable.",
+            ),
+            FamilyEvaluation(
+                family_id="ATM_IV",
+                vote=r7.vote,
+                contributing_rules=[r7.rule_id] if r7.vote != "UNAVAILABLE" else [],
+                dependence_note="Standalone option-chain ATM implied volatility dimension.",
+                rationale=f"ATM IV vote={r7.vote}." if r7.vote != "UNAVAILABLE" else "Unavailable.",
+            ),
+        ]
+        active_families = [f for f in family_votes if f.vote != "UNAVAILABLE"]
 
         comparison_metrics: Dict[str, Any] = {
             "eod_close": eod.index_close,
@@ -263,55 +376,79 @@ class VolatilityClassifier:
             "dte": morning.dte,
         }
 
-        if len(evaluated) < self.t.min_required_metrics:
+        min_fams = max(1, int(self.t.min_independent_families))
+        min_metrics = max(1, int(self.t.min_required_metrics))
+        if len(active_families) < min_fams or len(evaluated_rules) < min_metrics:
             return ClassificationResult(
                 instrument=instrument,
                 trading_date=m_date,
                 prev_eod_date=e_date,
                 regime=REGIME_INSUFFICIENT,
                 confidence="NONE",
+                confidence_explanation=(
+                    f"Insufficient independent evidence: {len(active_families)}/{len(family_votes)} families "
+                    f"(min {min_fams}) and {len(evaluated_rules)}/{len(rules)} metrics (min {min_metrics})."
+                ),
                 summary_reasons=[
-                    f"Only {len(evaluated)} volatility metric(s) available; minimum {self.t.min_required_metrics} required"
+                    f"Only {len(active_families)} independent family/families ({len(evaluated_rules)} metrics) available; "
+                    f"minimum {min_fams} families and {min_metrics} metrics required."
                 ],
                 available_metrics=available_metrics,
                 missing_optional_metrics=missing_optional,
                 rule_trace=rules,
+                family_votes=family_votes,
+                independent_families_count=len(active_families),
                 comparison_metrics=comparison_metrics,
                 calibration_status=self.t.calibration_status,
                 research_disclaimer=RESEARCH_DISCLAIMER,
             )
 
-        high_votes = sum(1 for r in evaluated if r.vote == "HIGH")
-        low_votes = sum(1 for r in evaluated if r.vote == "LOW")
-        normal_votes = sum(1 for r in evaluated if r.vote == "NORMAL")
-        total_votes = len(evaluated)
+        high_fams = sum(1 for f in active_families if f.vote == "HIGH")
+        low_fams = sum(1 for f in active_families if f.vote == "LOW")
+        normal_fams = sum(1 for f in active_families if f.vote == "NORMAL")
+        total_fams = len(active_families)
 
-        # Transparent deterministic aggregation rule:
-        # 1. >=2 HIGH metrics (or >=50% HIGH when fewer than 4 metrics) -> HIGH VOLATILITY
-        # 2. 0 HIGH metrics and strictly more LOW than NORMAL (at least >=50% LOW) -> LOW VOLATILITY
-        # 3. Otherwise -> NORMAL VOLATILITY
-        if high_votes >= 2 or (high_votes >= 1 and high_votes * 2 >= total_votes and low_votes == 0):
+        if high_fams >= 2 or (high_fams >= 1 and high_fams * 2 >= total_fams and low_fams == 0):
             regime = REGIME_HIGH_VOL
-            top_votes = high_votes
-        elif high_votes == 0 and low_votes * 2 >= total_votes and low_votes > normal_votes:
+            top_fams = high_fams
+        elif high_fams == 0 and low_fams * 2 >= total_fams and low_fams > normal_fams:
             regime = REGIME_LOW_VOL
-            top_votes = low_votes
+            top_fams = low_fams
         else:
             regime = REGIME_NORMAL_VOL
-            top_votes = max(normal_votes, total_votes - high_votes - low_votes)
+            top_fams = max(normal_fams, total_fams - high_fams - low_fams)
 
-        completeness_ratio = total_votes / len(rules)
-        agreement_ratio = top_votes / total_votes
-        if completeness_ratio >= 0.70 and agreement_ratio >= 0.60:
+        agreement_ratio = top_fams / total_fams
+        has_extreme_conflict = high_fams > 0 and low_fams > 0
+        if has_extreme_conflict and agreement_ratio < 0.60:
+            confidence = "LOW"
+            conflict_note = "Opposing HIGH and LOW family signals reduced confidence to LOW."
+        elif total_fams >= 4 and agreement_ratio >= 0.60 and not has_extreme_conflict:
             confidence = "HIGH"
-        elif completeness_ratio >= 0.40 and agreement_ratio >= 0.45:
+            conflict_note = "Strong coverage (>=4/5 families) and >=60% agreement without HIGH/LOW conflict."
+        elif (total_fams >= 3 and agreement_ratio >= 0.50) or (
+            total_fams >= 2 and agreement_ratio == 1.0 and not has_extreme_conflict
+        ):
             confidence = "MEDIUM"
+            conflict_note = "Moderate family coverage or partial disagreement across available families."
         else:
             confidence = "LOW"
+            conflict_note = (
+                "Opposing HIGH/LOW signals or sparse disagreement across families."
+                if has_extreme_conflict
+                else "Limited family coverage/agreement."
+            )
+
+        confidence_explanation = (
+            f"{confidence}: {total_fams}/{len(family_votes)} independent families active "
+            f"(HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}; "
+            f"agreement={top_fams}/{total_fams}={agreement_ratio:.0%}). {conflict_note} "
+            "Thresholds remain provisional pending 10-session calibration."
+        )
 
         summary_reasons = [
-            f"Votes across {total_votes}/{len(rules)} metrics: HIGH={high_votes}, NORMAL={normal_votes}, LOW={low_votes}.",
-            f"EOD range={eod.daily_range_pct:.2f}%, gap={morning.opening_gap_pct:+.2f}%, IV={morning.iv_direction}.",
+            f"Independent family votes ({total_fams}/{len(family_votes)}): HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}.",
+            f"Raw rules ({len(evaluated_rules)}/{len(rules)}): EOD range={eod.daily_range_pct:.2f}%, gap={morning.opening_gap_pct:+.2f}%, IV={morning.iv_direction}.",
         ]
         if missing_optional:
             summary_reasons.append(f"Unavailable optional metrics: {', '.join(missing_optional)}.")
@@ -322,10 +459,13 @@ class VolatilityClassifier:
             prev_eod_date=e_date,
             regime=regime,
             confidence=confidence,
+            confidence_explanation=confidence_explanation,
             summary_reasons=summary_reasons,
             available_metrics=available_metrics,
             missing_optional_metrics=missing_optional,
             rule_trace=rules,
+            family_votes=family_votes,
+            independent_families_count=total_fams,
             comparison_metrics=comparison_metrics,
             calibration_status=self.t.calibration_status,
             research_disclaimer=RESEARCH_DISCLAIMER,

@@ -15,7 +15,7 @@ from shadow_observer.metrics import (
 )
 from shadow_observer.models import EODSnapshot, FuturesContext, MorningSnapshot
 from shadow_observer.providers import RawEODInput, RawMorningInput
-from shadow_observer.validator import validate_bars
+from shadow_observer.validator import parse_ist_timestamp, parse_trade_date, validate_intraday_bars
 
 
 class EODSnapshotCollector:
@@ -32,7 +32,6 @@ class EODSnapshotCollector:
         now_ist = (collected_at_ist or datetime.datetime.now(IST)).astimezone(IST)
         missing_opt: List[str] = []
 
-        # Daily range calculations (guarded against invalid OHLC; validator enforces sanity)
         if is_finite_number(raw.index_high) and is_finite_number(raw.index_low) and is_finite_positive(raw.index_close):
             range_pts = round(float(raw.index_high) - float(raw.index_low), 4)
             range_pct = round((range_pts / float(raw.index_close)) * 100.0, 4)
@@ -45,17 +44,24 @@ class EODSnapshotCollector:
         rv_bar_count = 0
 
         if raw.bars:
-            bar_errors = validate_bars(raw.bars, label=f"EODBars({raw.instrument})")
+            bar_errors, bar_code = validate_intraday_bars(
+                raw.bars,
+                expected_date=parse_trade_date(raw.trading_date),
+                window_start=self.cfg.eod_rv_window_start,
+                window_end=self.cfg.eod_rv_window_end,
+                snapshot_ts=parse_ist_timestamp(raw.source_timestamp_ist),
+                label=f"EODBars({raw.instrument})",
+            )
+            rv_bar_count = len(raw.bars)
             if not bar_errors:
                 rv_pct, rv_method = compute_bars_realized_vol_pct(
                     raw.bars,
                     market_minutes_per_day=self.cfg.thresholds.market_minutes_per_day,
                     trading_days_per_year=self.cfg.thresholds.trading_days_per_year,
                 )
-                rv_bar_count = len(raw.bars)
             else:
-                rv_method = "invalid_bars"
-        if rv_pct is None and len(raw.prior_daily_closes) >= 3:
+                rv_method = f"rejected_bars:{bar_code}"
+        elif len(raw.prior_daily_closes) >= 3:
             rv_pct = compute_annualized_realized_vol_pct(
                 raw.prior_daily_closes,
                 bars_per_day=1.0,
@@ -117,6 +123,9 @@ class EODSnapshotCollector:
             expiry_date=raw.expiry_date,
             dte=raw.dte,
             futures_context=futures_ctx,
+            rv_window_start_ist=self.cfg.eod_rv_window_start.strftime("%H:%M:%S"),
+            rv_window_end_ist=self.cfg.eod_rv_window_end.strftime("%H:%M:%S"),
+            bars=list(raw.bars),
             provider_name=raw.provider_name,
             missing_optional_fields=missing_opt,
             raw_metadata=dict(raw.raw_metadata),
@@ -145,7 +154,6 @@ class MorningSnapshotCollector:
             gap_pts = 0.0
             gap_pct = 0.0
 
-        # Spot index feeds commonly emit volume=0; prefer futures/option proxy volume if > 0.
         init_vol: Optional[float] = None
         vol_src = "unavailable"
         if is_finite_positive(raw.index_volume):
@@ -155,7 +163,6 @@ class MorningSnapshotCollector:
             init_vol = float(raw.futures_or_option_volume)
             vol_src = "futures_or_atm_option"
         elif is_finite_number(raw.index_volume) and float(raw.index_volume) < 0:
-            # Preserve invalid negative volume so validator rejects invalid OHLCV
             init_vol = float(raw.index_volume)
             vol_src = "invalid_index_volume"
         else:
@@ -164,14 +171,21 @@ class MorningSnapshotCollector:
         morning_rv: Optional[float] = None
         rv_bar_count = 0
         if raw.bars:
-            bar_errors = validate_bars(raw.bars, label=f"MorningBars({raw.instrument})")
+            bar_errors, _ = validate_intraday_bars(
+                raw.bars,
+                expected_date=parse_trade_date(raw.trading_date),
+                window_start=self.cfg.morning_rv_window_start,
+                window_end=self.cfg.morning_rv_window_end,
+                snapshot_ts=parse_ist_timestamp(raw.source_timestamp_ist),
+                label=f"MorningBars({raw.instrument})",
+            )
+            rv_bar_count = len(raw.bars)
             if not bar_errors:
                 morning_rv, _ = compute_bars_realized_vol_pct(
                     raw.bars,
                     market_minutes_per_day=self.cfg.thresholds.market_minutes_per_day,
                     trading_days_per_year=self.cfg.thresholds.trading_days_per_year,
                 )
-                rv_bar_count = len(raw.bars)
         if morning_rv is None:
             missing_opt.append("morning_realized_vol")
 
@@ -238,6 +252,9 @@ class MorningSnapshotCollector:
             iv_direction=iv_dir,
             expiry_date=raw.expiry_date,
             dte=raw.dte,
+            rv_window_start_ist=self.cfg.morning_rv_window_start.strftime("%H:%M:%S"),
+            rv_window_end_ist=self.cfg.morning_rv_window_end.strftime("%H:%M:%S"),
+            bars=list(raw.bars),
             provider_name=raw.provider_name,
             missing_optional_fields=missing_opt,
             raw_metadata=dict(raw.raw_metadata),

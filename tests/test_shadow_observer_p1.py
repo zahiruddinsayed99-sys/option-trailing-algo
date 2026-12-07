@@ -546,6 +546,293 @@ class TestShadowObserverP1(unittest.TestCase):
                 content = f.read()
             self.assertNotIn("shadow_observer", content, f"Protected module {rel} references shadow_observer")
 
+    def test_15_stale_eod_timestamp_despite_acceptable_calendar_gap(self) -> None:
+        from dataclasses import replace
+
+        # Case A: Acceptable 4-day calendar gap (<=5), but EOD age (4d 18h) exceeds max_eod_staleness_sec (4d)
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-03"))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-07"))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-03", base_price=84000.0, range_pts=720.0))
+        self.provider.register_morning(
+            _sample_morning("SENSEX", "2026-12-07", open_price=84200.0, morning_price=84250.0)
+        )
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        ref_dec07 = datetime.datetime.fromisoformat("2026-12-07T09:29:00+05:30")
+        # 2026-12-03 15:30 -> 2026-12-07 09:29 is 3d 17h 59m (<4d); test Dec 08 (5d calendar gap, <=5):
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+        self.provider.register_morning(
+            _sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84250.0)
+        )
+        out_stale = ctrl.run_morning_session("2026-12-08", "2026-12-03", reference_now_ist=self.ref_now)
+        self.assertEqual(out_stale["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "STALE_DATA")
+        self.assertEqual(out_stale["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+        # Case B: 1-day gap (Dec 7 -> Dec 8) with tight max_eod_staleness_sec=36000s (10h)
+        tight_cfg = replace(self.cfg, max_eod_staleness_sec=36000.0)
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        ctrl_tight = ShadowObserverController(self.provider, tight_cfg)
+        out_tight = ctrl_tight.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out_tight["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "STALE_DATA")
+        self.assertEqual(out_tight["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+        # Case C: EOD timestamp from mid-morning (10:30 IST) rejected as OUTSIDE_EOD_WINDOW
+        win_cfg = replace(self.cfg, data_root=os.path.join(self.tmp_dir.name, "shadow_p1_case_c"))
+        bad_window_eod = _sample_eod("NIFTY", "2026-12-07")
+        bad_window_eod.source_timestamp_ist = "2026-12-07T10:30:00+05:30"
+        bad_window_eod.bars = []
+        self.provider.register_eod(bad_window_eod)
+        ctrl_win = ShadowObserverController(self.provider, win_cfg)
+        out_win = ctrl_win.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out_win["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "OUTSIDE_EOD_WINDOW")
+        self.assertEqual(out_win["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        ctrl.close()
+        ctrl_tight.close()
+        ctrl_win.close()
+
+    def test_16_invalid_ohlcv_bars_rejected_even_with_valid_snapshot_ohlc(self) -> None:
+        # Valid snapshot-level OHLC, VIX, and ATM IV, but invalid bar OHLCV (high < low) -> fail-closed
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        bad_morn = _sample_morning("NIFTY", "2026-12-08")
+        bad_morn.bars[2].high = bad_morn.bars[2].low - 5.0
+        self.provider.register_morning(bad_morn)
+
+        # Invalid EOD bar (negative volume) with valid EOD snapshot OHLC -> fail-closed
+        bad_eod = _sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0)
+        bad_eod.bars[1].volume = -10.0
+        self.provider.register_eod(bad_eod)
+        self.provider.register_morning(
+            _sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84250.0)
+        )
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "INVALID_BAR_OHLCV")
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["validation"]["status_code"], "INVALID_BAR_OHLCV")
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        ctrl.close()
+
+    def test_17_duplicate_and_out_of_order_intraday_bars_rejected(self) -> None:
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        dup_morn = _sample_morning("NIFTY", "2026-12-08")
+        dup_morn.bars[2].timestamp_ist = dup_morn.bars[1].timestamp_ist
+        self.provider.register_morning(dup_morn)
+
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0))
+        ooo_morn = _sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84250.0)
+        ooo_morn.bars[1], ooo_morn.bars[3] = ooo_morn.bars[3], ooo_morn.bars[1]
+        self.provider.register_morning(ooo_morn)
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "DUPLICATE_BAR_TIMESTAMP")
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["validation"]["status_code"], "OUT_OF_ORDER_BARS")
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        ctrl.close()
+
+    def test_18_out_of_window_bars_and_rv_vs_snapshot_window_distinction(self) -> None:
+        # Morning snapshot at 09:27 IST (in 09:20-09:30 observation window) with RV bars 09:15..09:27 passes;
+        # a pre-open bar (09:12) or lookahead bar (09:33 / > snapshot_ts) must be rejected.
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        morn_pre = _sample_morning("NIFTY", "2026-12-08")
+        morn_pre.bars[0].timestamp_ist = "2026-12-08T09:12:00+05:30"
+        self.provider.register_morning(morn_pre)
+
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0))
+        morn_post = _sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84250.0)
+        morn_post.bars.append(
+            OHLCVBar("2026-12-08T09:33:00+05:30", 84250.0, 84270.0, 84240.0, 84260.0, 1200.0)
+        )
+        self.provider.register_morning(morn_post)
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "OUTSIDE_BAR_WINDOW")
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["validation"]["status_code"], "OUTSIDE_BAR_WINDOW")
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_INSUFFICIENT)
+
+        # Verify valid 09:15-09:30 RV window distinction is explicitly persisted in MorningSnapshot
+        valid_morn = _sample_morning("NIFTY", "2026-12-08")
+        self.provider.register_morning(valid_morn)
+        out_ok = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        ms = out_ok["session_report"]["instruments"]["NIFTY"]["morning_snapshot"]
+        self.assertEqual(ms["window_start_ist"], "09:20:00")
+        self.assertEqual(ms["window_end_ist"], "09:30:00")
+        self.assertEqual(ms["rv_window_start_ist"], "09:15:00")
+        self.assertEqual(ms["rv_window_end_ist"], "09:30:00")
+        ctrl.close()
+
+    def test_19_bars_from_wrong_trading_date_rejected(self) -> None:
+        bad_eod = _sample_eod("NIFTY", "2026-12-07")
+        bad_eod.bars[0].timestamp_ist = "2026-12-04T15:00:00+05:30"
+        self.provider.register_eod(bad_eod)
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0))
+        bad_morn = _sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84250.0)
+        bad_morn.bars[0].timestamp_ist = "2026-12-07T09:15:00+05:30"
+        self.provider.register_morning(bad_morn)
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["validation"]["status_code"], "BAR_DATE_MISMATCH")
+        self.assertEqual(out["session_report"]["instruments"]["NIFTY"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["validation"]["status_code"], "BAR_DATE_MISMATCH")
+        self.assertEqual(out["session_report"]["instruments"]["SENSEX"]["classification"]["regime"], REGIME_INSUFFICIENT)
+        ctrl.close()
+
+    def test_20_correlated_metric_family_voting_and_confidence(self) -> None:
+        # Case A: R4 (Morning RV) and R5 (Morning/EOD RV Ratio) are BOTH HIGH, while EOD (R1/R2),
+        # Gap (R3), VIX (R6), and ATM IV (R7) are NORMAL.
+        # Naive 7-rule count would be 2 HIGH -> HIGH VOLATILITY, but correlated family grouping
+        # consolidates R4+R5 into 1 HIGH family vs 4 NORMAL families -> NORMAL VOLATILITY (HIGH confidence).
+        eod_norm = _sample_eod(
+            "NIFTY",
+            "2026-12-07",
+            base_price=26000.0,
+            range_pts=240.0,
+            bar_closes=[25980.0, 26000.0, 25985.0, 26010.0, 25995.0, 26020.0],  # moderate RV (~10-14%)
+            india_vix=14.5,
+            india_vix_prev=14.3,
+            atm_iv=14.8,
+        )
+        morn_rv_spike = _sample_morning(
+            "NIFTY",
+            "2026-12-08",
+            open_price=26060.0,  # +0.23% gap -> NORMAL
+            morning_price=26085.0,
+            bar_closes=[26060.0, 26160.0, 26020.0, 26170.0, 26085.0],  # high morning RV & >1.5x ratio
+            india_vix=14.7,  # NORMAL
+            atm_iv=15.0,  # NORMAL
+        )
+        # Case B: Opposing HIGH (EOD + Gap) and LOW (Morning RV + VIX) families -> LOW confidence
+        eod_high = _sample_eod(
+            "SENSEX",
+            "2026-12-07",
+            base_price=84000.0,
+            range_pts=1400.0,  # 1.67% HIGH
+            bar_closes=[83600.0, 84000.0, 83700.0, 84150.0, 83800.0, 84200.0],  # HIGH
+            india_vix=10.5,  # LOW
+            india_vix_prev=10.6,
+            atm_iv=10.2,  # LOW
+        )
+        morn_mixed = _sample_morning(
+            "SENSEX",
+            "2026-12-08",
+            open_price=84650.0,  # +0.77% HIGH gap
+            morning_price=84655.0,
+            bar_closes=[84650.0, 84652.0, 84651.0, 84653.0, 84655.0],  # LOW morning RV
+            india_vix=10.4,  # LOW
+            atm_iv=10.1,  # LOW
+        )
+        self.provider.register_eod(eod_norm)
+        self.provider.register_morning(morn_rv_spike)
+        self.provider.register_eod(eod_high)
+        self.provider.register_morning(morn_mixed)
+
+        ctrl = ShadowObserverController(self.provider, self.cfg)
+        out = ctrl.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        nifty_cls = out["session_report"]["instruments"]["NIFTY"]["classification"]
+        self.assertEqual(nifty_cls["regime"], REGIME_NORMAL_VOL)
+        self.assertEqual(nifty_cls["confidence"], "HIGH")
+        self.assertEqual(nifty_cls["independent_families_count"], 5)
+        fam_map = {f["family_id"]: f["vote"] for f in nifty_cls["family_votes"]}
+        self.assertEqual(fam_map["MORNING_INTRADAY_VOL"], "HIGH")
+        self.assertEqual(fam_map["OPENING_GAP"], "NORMAL")
+
+        sensex_cls = out["session_report"]["instruments"]["SENSEX"]["classification"]
+        self.assertEqual(sensex_cls["confidence"], "LOW")
+        self.assertIn("Opposing", sensex_cls["confidence_explanation"])
+        ctrl.close()
+
+    def test_21_storage_path_traversal_and_symlink_protection(self) -> None:
+        from shadow_observer.storage import ShadowStorage
+
+        storage = ShadowStorage(self.cfg)
+        # Path traversal tokens rejected
+        with self.assertRaises(ValueError):
+            storage.load_eod_snapshot("../logs/evil", "2026-12-07")
+        with self.assertRaises(ValueError):
+            storage.load_eod_snapshot("NIFTY", "../../evil")
+        with self.assertRaises(ValueError):
+            storage.write_report_files("../logs/escape", {}, "bad")
+
+        # Symlink protection: real symlink on POSIX/capable FS, and mocked islink check fallback
+        real_target = os.path.join(self.tmp_dir.name, "outside_target")
+        os.makedirs(real_target, exist_ok=True)
+        sym_root = os.path.join(self.tmp_dir.name, "symlink_root")
+        symlink_created = False
+        try:
+            os.symlink(real_target, sym_root, target_is_directory=True)
+            symlink_created = True
+        except (OSError, NotImplementedError):
+            symlink_created = False
+
+        if symlink_created:
+            with self.assertRaises(ValueError):
+                ShadowStorage(ShadowObserverConfig(data_root=sym_root))
+            # Symlinked subdirectory inside valid root must also be rejected
+            sub_root = os.path.join(self.tmp_dir.name, "sub_sym_test")
+            os.makedirs(sub_root, exist_ok=True)
+            os.symlink(real_target, os.path.join(sub_root, "snapshots"), target_is_directory=True)
+            with self.assertRaises(ValueError):
+                ShadowStorage(ShadowObserverConfig(data_root=sub_root))
+        else:
+            from unittest.mock import patch
+
+            with patch("shadow_observer.storage.os.path.islink", return_value=True):
+                with self.assertRaises(ValueError):
+                    ShadowStorage(ShadowObserverConfig(data_root=os.path.join(self.tmp_dir.name, "mock_sym")))
+
+    def test_22_interrupted_persistence_and_recovery_consistency(self) -> None:
+        from shadow_observer.storage import ShadowStorage
+
+        # 1. Perform one clean EOD collection, then simulate crash artifacts:
+        #    - orphan .tmp files in snapshots/ and state/
+        #    - truncated/corrupt observer_state.json
+        #    - trailing corrupt line in p1_classifications.jsonl
+        self.provider.register_eod(_sample_eod("NIFTY", "2026-12-07"))
+        self.provider.register_morning(_sample_morning("NIFTY", "2026-12-08"))
+        self.provider.register_eod(_sample_eod("SENSEX", "2026-12-07", base_price=84000.0, range_pts=720.0))
+        self.provider.register_morning(
+            _sample_morning("SENSEX", "2026-12-08", open_price=84200.0, morning_price=84250.0)
+        )
+
+        ctrl1 = ShadowObserverController(self.provider, self.cfg)
+        ctrl1.collect_eod("2026-12-07", reference_now_ist=datetime.datetime.fromisoformat("2026-12-07T15:35:00+05:30"))
+        ctrl1.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        ctrl1.close()
+
+        orphan_snap_tmp = os.path.join(self.cfg.data_root, "snapshots", "eod_NIFTY_2026-12-08.json.999.tmp")
+        with open(orphan_snap_tmp, "w", encoding="utf-8") as f:
+            f.write('{"partial": ')
+        with open(os.path.join(self.cfg.data_root, "state", "observer_state.json"), "w", encoding="utf-8") as f:
+            f.write('{"eod_snapshots": {CORRUPT')
+        with open(os.path.join(self.cfg.data_root, "reports", "p1_classifications.jsonl"), "a", encoding="utf-8") as f:
+            f.write('{"instrument": "NIFTY", "truncated": ')
+
+        # 2. Recovery on restart via ShadowStorage.reconcile_from_disk()
+        storage2 = ShadowStorage(self.cfg)
+        recovered = storage2.reconcile_from_disk()
+        self.assertFalse(os.path.exists(orphan_snap_tmp))
+        self.assertIn("NIFTY:2026-12-07", recovered["eod_snapshots"])
+        self.assertIn("SENSEX:2026-12-07", recovered["eod_snapshots"])
+        self.assertIn("NIFTY:2026-12-08", recovered["session_classifications"])
+        self.assertIn("2026-12-08", recovered["eligible_sessions"])
+        corrupt_backups = [
+            fn for fn in os.listdir(storage2.state_dir) if fn.startswith("observer_state.corrupt.")
+        ]
+        self.assertTrue(len(corrupt_backups) >= 1)
+
+        # 3. Re-running on recovered state remains idempotent and does not duplicate eligible session
+        ctrl2 = ShadowObserverController(self.provider, self.cfg)
+        res2 = ctrl2.run_morning_session("2026-12-08", "2026-12-07", reference_now_ist=self.ref_now)
+        self.assertEqual(res2["session_report"]["instruments"]["NIFTY"]["record_status"], "DUPLICATE_SKIPPED")
+        self.assertEqual(res2["experiment_summary"]["eligible_sessions_completed"], 1)
+        ctrl2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

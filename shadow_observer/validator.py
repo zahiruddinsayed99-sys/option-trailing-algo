@@ -1,4 +1,4 @@
-"""Data validation, trading calendar, OHLCV sanity, and freshness checks."""
+"""Data validation, trading calendar, OHLCV sanity, bar-window, and freshness checks."""
 
 from __future__ import annotations
 
@@ -76,23 +76,73 @@ def validate_ohlcv_values(
     return errors
 
 
-def validate_bars(bars: Sequence[OHLCVBar], label: str = "bars") -> List[str]:
-    """Validates a sequence of OHLCV bars for timestamp presence and OHLCV sanity."""
+def validate_intraday_bars(
+    bars: Sequence[OHLCVBar],
+    expected_date: Optional[datetime.date] = None,
+    window_start: Optional[datetime.time] = None,
+    window_end: Optional[datetime.time] = None,
+    snapshot_ts: Optional[datetime.datetime] = None,
+    label: str = "bars",
+) -> Tuple[List[str], Optional[str]]:
+    """Validates intraday OHLCV bars for timestamp, date, ordering, duplicates, window, and OHLCV sanity."""
     errors: List[str] = []
+    codes: List[str] = []
+    prev_ts: Optional[datetime.datetime] = None
+
     for idx, bar in enumerate(bars):
-        if parse_ist_timestamp(bar.timestamp_ist) is None:
+        ts = parse_ist_timestamp(bar.timestamp_ist)
+        if ts is None:
             errors.append(f"{label}[{idx}]: missing or invalid timestamp_ist={bar.timestamp_ist!r}")
-        errors.extend(
-            validate_ohlcv_values(
-                bar.open,
-                bar.high,
-                bar.low,
-                bar.close,
-                volume=bar.volume,
-                label=f"{label}[{idx}]",
-            )
+            codes.append("MISSING_TIMESTAMP")
+        else:
+            if expected_date is not None and ts.date() != expected_date:
+                errors.append(
+                    f"{label}[{idx}]: bar date {ts.date().isoformat()} != trading_date {expected_date.isoformat()}"
+                )
+                codes.append("BAR_DATE_MISMATCH")
+            if window_start is not None and window_end is not None:
+                t_ist = ts.time()
+                if not (window_start <= t_ist <= window_end):
+                    errors.append(
+                        f"{label}[{idx}]: bar time {t_ist.strftime('%H:%M:%S')} IST outside "
+                        f"[{window_start.strftime('%H:%M:%S')}, {window_end.strftime('%H:%M:%S')}] IST"
+                    )
+                    codes.append("OUTSIDE_BAR_WINDOW")
+            if snapshot_ts is not None and ts > snapshot_ts:
+                errors.append(
+                    f"{label}[{idx}]: bar timestamp {ts.isoformat()} exceeds snapshot timestamp {snapshot_ts.isoformat()}"
+                )
+                codes.append("OUTSIDE_BAR_WINDOW")
+            if prev_ts is not None:
+                if ts == prev_ts:
+                    errors.append(f"{label}[{idx}]: duplicate bar timestamp {ts.isoformat()}")
+                    codes.append("DUPLICATE_BAR_TIMESTAMP")
+                elif ts < prev_ts:
+                    errors.append(
+                        f"{label}[{idx}]: out-of-order bar timestamp {ts.isoformat()} < {prev_ts.isoformat()}"
+                    )
+                    codes.append("OUT_OF_ORDER_BARS")
+            prev_ts = ts
+
+        ohlcv_errs = validate_ohlcv_values(
+            bar.open,
+            bar.high,
+            bar.low,
+            bar.close,
+            volume=bar.volume,
+            label=f"{label}[{idx}]",
         )
-    return errors
+        if ohlcv_errs:
+            errors.extend(ohlcv_errs)
+            codes.append("INVALID_BAR_OHLCV")
+
+    return errors, (codes[0] if codes else None)
+
+
+def validate_bars(bars: Sequence[OHLCVBar], label: str = "bars") -> List[str]:
+    """Backward-compatible wrapper returning bar validation error messages."""
+    errs, _ = validate_intraday_bars(bars, label=label)
+    return errs
 
 
 def validate_eod_snapshot(
@@ -100,7 +150,7 @@ def validate_eod_snapshot(
     cfg: ShadowObserverConfig,
     reference_now_ist: Optional[datetime.datetime] = None,
 ) -> ValidationResult:
-    """Validates an EOD snapshot independently."""
+    """Validates an EOD snapshot including close window, age freshness, OHLCV, and intraday bars."""
     if snapshot is None:
         return ValidationResult(
             is_valid=False,
@@ -112,6 +162,9 @@ def validate_eod_snapshot(
     errors: List[str] = []
     warnings: List[str] = []
     stale_fields: List[str] = []
+    bar_code: Optional[str] = None
+    window_violation = False
+    ts_missing = False
 
     if snapshot.instrument not in cfg.instruments:
         errors.append(f"Unsupported instrument: {snapshot.instrument!r}")
@@ -137,11 +190,30 @@ def validate_eod_snapshot(
 
     src_ts = parse_ist_timestamp(snapshot.source_timestamp_ist)
     if src_ts is None:
+        ts_missing = True
         errors.append("EOD snapshot missing valid source_timestamp_ist")
-    elif src_ts.date() != eod_dt:
-        errors.append(
-            f"EOD source_timestamp_ist date ({src_ts.date().isoformat()}) != trading_date ({snapshot.trading_date})"
-        )
+    else:
+        if src_ts.date() != eod_dt:
+            errors.append(
+                f"EOD source_timestamp_ist date ({src_ts.date().isoformat()}) != trading_date ({snapshot.trading_date})"
+            )
+        if cfg.enforce_eod_window:
+            t_ist = src_ts.time()
+            if not (cfg.eod_window_start <= t_ist <= cfg.eod_window_end):
+                window_violation = True
+                errors.append(
+                    f"EOD snapshot timestamp {t_ist.strftime('%H:%M:%S')} IST outside "
+                    f"{cfg.eod_window_start.strftime('%H:%M')}-{cfg.eod_window_end.strftime('%H:%M')} IST window"
+                )
+        if reference_now_ist is not None:
+            age_sec = (reference_now_ist.astimezone(IST) - src_ts).total_seconds()
+            if age_sec < -60.0:
+                errors.append(f"EOD source_timestamp_ist is in the future relative to reference clock ({age_sec:.1f}s)")
+            elif age_sec > cfg.max_eod_staleness_sec:
+                stale_fields.append("eod_source_timestamp")
+                errors.append(
+                    f"EOD snapshot is stale ({age_sec:.1f}s > max {cfg.max_eod_staleness_sec:.1f}s)"
+                )
 
     errors.extend(
         validate_ohlcv_values(
@@ -152,6 +224,17 @@ def validate_eod_snapshot(
             label=f"EOD({snapshot.instrument})",
         )
     )
+
+    if snapshot.bars:
+        bar_errs, bar_code = validate_intraday_bars(
+            snapshot.bars,
+            expected_date=eod_dt,
+            window_start=cfg.eod_rv_window_start,
+            window_end=cfg.eod_rv_window_end,
+            snapshot_ts=src_ts,
+            label=f"EODBars({snapshot.instrument})",
+        )
+        errors.extend(bar_errs)
 
     if snapshot.realized_vol_pct is not None and (
         not is_finite_number(snapshot.realized_vol_pct) or snapshot.realized_vol_pct < 0.0
@@ -164,22 +247,24 @@ def validate_eod_snapshot(
     if snapshot.atm_iv_pct is not None and not is_finite_positive(snapshot.atm_iv_pct):
         errors.append(f"Invalid EOD atm_iv_pct={snapshot.atm_iv_pct!r}")
 
-    if reference_now_ist is not None and src_ts is not None:
-        age_sec = (reference_now_ist.astimezone(IST) - src_ts).total_seconds()
-        if age_sec < -60.0:
-            errors.append(f"EOD source_timestamp_ist is in the future relative to reference clock ({age_sec:.1f}s)")
-        elif age_sec > cfg.max_eod_staleness_sec:
-            stale_fields.append("eod_source_timestamp")
-            errors.append(
-                f"EOD snapshot is stale ({age_sec:.1f}s > max {cfg.max_eod_staleness_sec:.1f}s)"
-            )
-
     if snapshot.india_vix is None:
         warnings.append("India VIX unavailable at EOD")
     if snapshot.atm_iv_pct is None:
         warnings.append("ATM IV unavailable at EOD")
 
-    status = "VALID" if not errors else ("STALE_DATA" if stale_fields else "INVALID_EOD_DATA")
+    if not errors:
+        status = "VALID"
+    elif ts_missing:
+        status = "MISSING_TIMESTAMP"
+    elif stale_fields:
+        status = "STALE_DATA"
+    elif bar_code is not None:
+        status = bar_code
+    elif window_violation:
+        status = "OUTSIDE_EOD_WINDOW"
+    else:
+        status = "INVALID_EOD_DATA"
+
     return ValidationResult(
         is_valid=not errors,
         eligible_session=True,
@@ -197,7 +282,7 @@ def validate_session_pair(
     cfg: ShadowObserverConfig,
     reference_now_ist: Optional[datetime.datetime] = None,
 ) -> ValidationResult:
-    """Validates paired EOD + Morning snapshots for calendar eligibility, freshness, and OHLCV sanity."""
+    """Validates paired EOD + Morning snapshots for calendar eligibility, EOD/morning freshness, bars, and OHLCV."""
     if morning is None:
         return ValidationResult(
             is_valid=False,
@@ -224,7 +309,8 @@ def validate_session_pair(
             errors=[f"Morning date {morning.trading_date} is a non-trading day ({cal_reason})"],
         )
 
-    eod_val = validate_eod_snapshot(eod, cfg, reference_now_ist=None)
+    # Pass reference_now_ist so EOD timestamp freshness is enforced during morning session validation (P1 fix).
+    eod_val = validate_eod_snapshot(eod, cfg, reference_now_ist=reference_now_ist)
     if not eod_val.is_valid:
         return ValidationResult(
             is_valid=False,
@@ -240,6 +326,7 @@ def validate_session_pair(
     errors: List[str] = []
     warnings: List[str] = list(eod_val.warnings)
     stale_fields: List[str] = []
+    bar_code: Optional[str] = None
 
     if morning.instrument != eod.instrument:
         errors.append(f"Instrument mismatch: EOD={eod.instrument} vs Morning={morning.instrument}")
@@ -293,6 +380,17 @@ def validate_session_pair(
         )
     )
 
+    if morning.bars:
+        bar_errs, bar_code = validate_intraday_bars(
+            morning.bars,
+            expected_date=m_date,
+            window_start=cfg.morning_rv_window_start,
+            window_end=cfg.morning_rv_window_end,
+            snapshot_ts=m_ts,
+            label=f"MorningBars({morning.instrument})",
+        )
+        errors.extend(bar_errs)
+
     if morning.morning_realized_vol_pct is not None and (
         not is_finite_number(morning.morning_realized_vol_pct) or morning.morning_realized_vol_pct < 0.0
     ):
@@ -315,10 +413,12 @@ def validate_session_pair(
         warnings.append("Morning volume unavailable (index spot feeds often omit volume)")
 
     if errors:
-        if any("missing or invalid timestamp" in e.lower() or "missing valid source_timestamp_ist" in e.lower() for e in errors):
+        if any("missing valid source_timestamp_ist" in e.lower() for e in errors) or bar_code == "MISSING_TIMESTAMP":
             code = "MISSING_TIMESTAMP"
         elif stale_fields:
             code = "STALE_DATA"
+        elif bar_code is not None:
+            code = bar_code
         elif any("outside" in e.lower() and "window" in e.lower() for e in errors):
             code = "OUTSIDE_OBSERVATION_WINDOW"
         elif any("invalid" in e.lower() or "high (" in e.lower() or "low (" in e.lower() for e in errors):

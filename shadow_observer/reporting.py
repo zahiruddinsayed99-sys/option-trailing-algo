@@ -63,6 +63,8 @@ class ShadowReportGenerator:
             confidence = cls_dict.get("confidence", "NONE")
             lines.append(f"### {inst}")
             lines.append(f"- **Regime:** `{regime}` (Confidence: `{confidence}`)")
+            if cls_dict.get("confidence_explanation"):
+                lines.append(f"- **Confidence Basis:** {cls_dict['confidence_explanation']}")
             lines.append(f"- **Validation Status:** `{val_dict.get('status_code', 'UNKNOWN')}`")
             if outcome.get("error"):
                 lines.append(f"- **Collection Error:** `{outcome['error']}`")

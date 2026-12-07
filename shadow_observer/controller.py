@@ -129,9 +129,12 @@ class ShadowObserverController:
         disk = self.storage.load_eod_snapshot(instrument, trading_date)
         if disk is not None:
             fc = disk.get("futures_context")
-            from shadow_observer.models import FuturesContext
+            from shadow_observer.models import FuturesContext, OHLCVBar
 
             futures_obj = FuturesContext(**fc) if isinstance(fc, dict) else None
+            bars_list = [
+                OHLCVBar(**b) for b in (disk.get("bars") or []) if isinstance(b, dict)
+            ]
             snap = EODSnapshot(
                 instrument=disk["instrument"],
                 trading_date=disk["trading_date"],
@@ -155,6 +158,9 @@ class ShadowObserverController:
                 expiry_date=disk.get("expiry_date"),
                 dte=disk.get("dte"),
                 futures_context=futures_obj,
+                rv_window_start_ist=disk.get("rv_window_start_ist", "09:15:00"),
+                rv_window_end_ist=disk.get("rv_window_end_ist", "15:30:00"),
+                bars=bars_list,
                 provider_name=disk.get("provider_name", "disk_cache"),
                 missing_optional_fields=list(disk.get("missing_optional_fields") or []),
                 raw_metadata=dict(disk.get("raw_metadata") or {}),
@@ -171,17 +177,7 @@ class ShadowObserverController:
         return snap
 
     def _record_partial_failure(self, stage: str, instrument: str, trading_date: str, error: str) -> None:
-        state = self.storage.load_state()
-        state["partial_failures"].append(
-            {
-                "stage": stage,
-                "instrument": instrument,
-                "trading_date": trading_date,
-                "error": error,
-                "recorded_at_ist": datetime.datetime.now(IST).isoformat(),
-            }
-        )
-        self.storage.save_state(state)
+        self.storage.record_partial_failure(stage, instrument, trading_date, error)
 
     def run_morning_session(
         self,

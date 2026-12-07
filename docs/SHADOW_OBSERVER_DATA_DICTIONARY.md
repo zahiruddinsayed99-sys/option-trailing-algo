@@ -64,7 +64,8 @@ All schemas are defined in `shadow_observer/models.py` and `shadow_observer/prov
 
 ## 3. `ValidationResult` & `ClassificationResult`
 
-- **`ValidationResult.status_code`**: `VALID`, `MISSING_EOD_SNAPSHOT`, `MISSING_MORNING_SNAPSHOT`, `MISSING_TIMESTAMP`, `STALE_DATA`, `OUTSIDE_OBSERVATION_WINDOW`, `INVALID_OHLCV`, `INVALID_DATE`, `WEEKEND_<DAY>`, `MARKET_HOLIDAY`, `COLLECTION_ERROR`, `VALIDATION_FAILED`.
+- **`ValidationResult.status_code`**: `VALID`, `MISSING_EOD_SNAPSHOT`, `MISSING_MORNING_SNAPSHOT`, `MISSING_TIMESTAMP`, `STALE_DATA`, `OUTSIDE_OBSERVATION_WINDOW`, `OUTSIDE_EOD_WINDOW`, `OUTSIDE_BAR_WINDOW`, `BAR_DATE_MISMATCH`, `DUPLICATE_BAR_TIMESTAMP`, `OUT_OF_ORDER_BARS`, `INVALID_BAR_OHLCV`, `INVALID_OHLCV`, `INVALID_EOD_DATA`, `INVALID_DATE`, `WEEKEND_<DAY>`, `MARKET_HOLIDAY`, `COLLECTION_ERROR`, `VALIDATION_FAILED`.
 - **`ClassificationResult.regime`**: `HIGH VOLATILITY`, `NORMAL VOLATILITY`, `LOW VOLATILITY`, `INSUFFICIENT DATA`.
-- **`ClassificationResult.confidence`**: `HIGH`, `MEDIUM`, `LOW`, `NONE`.
-- **`ClassificationResult.rule_trace`**: Ordered list of `RuleEvaluation` records (`rule_id`, `metric_name`, `observed_value`, `threshold_summary`, `vote`, `requires_calibration`, `rationale`).
+- **`ClassificationResult.confidence`**: `HIGH`, `MEDIUM`, `LOW`, `NONE` (accompanied by `confidence_explanation`).
+- **`ClassificationResult.rule_trace`**: Ordered list of `RuleEvaluation` records (`rule_id`, `metric_name`, `observed_value`, `threshold_summary`, `vote`, `family_id`, `requires_calibration`, `rationale`).
+- **`ClassificationResult.family_votes`**: Consolidated `FamilyEvaluation` list (`EOD_PRICE_VOLATILITY`, `OPENING_GAP`, `MORNING_INTRADAY_VOL`, `INDIA_VIX`, `ATM_IV`) preventing correlated-rule double-counting.

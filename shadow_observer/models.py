@@ -73,6 +73,9 @@ class EODSnapshot:
     expiry_date: Optional[str] = None
     dte: Optional[int] = None
     futures_context: Optional[FuturesContext] = None
+    rv_window_start_ist: str = "09:15:00"
+    rv_window_end_ist: str = "15:30:00"
+    bars: List[OHLCVBar] = field(default_factory=list)
     provider_name: str = "offline"
     missing_optional_fields: List[str] = field(default_factory=list)
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
@@ -123,6 +126,9 @@ class MorningSnapshot:
     iv_direction: str = "UNAVAILABLE"
     expiry_date: Optional[str] = None
     dte: Optional[int] = None
+    rv_window_start_ist: str = "09:15:00"
+    rv_window_end_ist: str = "09:30:00"
+    bars: List[OHLCVBar] = field(default_factory=list)
     provider_name: str = "offline"
     missing_optional_fields: List[str] = field(default_factory=list)
     raw_metadata: Dict[str, Any] = field(default_factory=dict)
@@ -162,7 +168,22 @@ class RuleEvaluation:
     observed_value: Optional[float]
     threshold_summary: str
     vote: str  # HIGH | NORMAL | LOW | UNAVAILABLE
+    family_id: str = ""
     requires_calibration: bool = True
+    rationale: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FamilyEvaluation:
+    """Consolidated vote for an independent volatility information family."""
+
+    family_id: str
+    vote: str  # HIGH | NORMAL | LOW | UNAVAILABLE
+    contributing_rules: List[str] = field(default_factory=list)
+    dependence_note: str = ""
     rationale: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -178,10 +199,13 @@ class ClassificationResult:
     prev_eod_date: str
     regime: str
     confidence: str
+    confidence_explanation: str = ""
     summary_reasons: List[str] = field(default_factory=list)
     available_metrics: List[str] = field(default_factory=list)
     missing_optional_metrics: List[str] = field(default_factory=list)
     rule_trace: List[RuleEvaluation] = field(default_factory=list)
+    family_votes: List[FamilyEvaluation] = field(default_factory=list)
+    independent_families_count: int = 0
     comparison_metrics: Dict[str, Any] = field(default_factory=dict)
     calibration_status: str = "PROVISIONAL_REQUIRES_10_SESSION_CALIBRATION"
     research_disclaimer: str = RESEARCH_DISCLAIMER
