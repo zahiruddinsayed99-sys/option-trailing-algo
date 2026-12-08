@@ -3,7 +3,7 @@
 > **Purpose:** Beginner traders aur developers ke liye daily pre-market checks, safe launch, market-hours monitoring, troubleshooting, EOD audit, isolated Shadow Observer testing aur development governance ka practical operating manual.
 >
 > **Project:** `option-trailing-algo`  
-> **Effective baseline:** `dev` at `badca1cd20084f8b7ed68b7061d1169017dd7892`  
+> **Effective baseline:** `dev` at `8c375b51cf8b0d2649d4368cde1824dc8221dab0` *(Round 7 Post-Market BA Fixes merged)*  
 > **Timezone:** `Asia/Kolkata` (IST)  
 > **Operating mode:** Analyze / Paper Trading  
 > **Status:** **LIVE trading is NOT approved.**
@@ -43,7 +43,7 @@ Is setup mein ek supporting gateway, master launcher/utilities aur teen alag tra
 
 | Engine | `tmux` Window | Capital / Sizing (`config.py`) | Key Session Windows (IST) | Daily Limits & Kill-Switches | Trade / Telemetry Logs |
 |---|---|---|---|---|---|
-| **Options Momentum V4.0** | `algo_sess0:0` (`options`) | 1 lot (`₹4,000–₹5,500/lot` re-checked at order trigger; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`); `SENSEX=20` (Dec 2026) / `25` (`>= 2027-01-01`), `NIFTY=65`; `MIN_DTE=2` | **09:15–09:30** Observe & hydrate 3m<br>**09:30–11:00** `1.3x` Vol<br>**11:00–13:30** `0.95x` Vol *(midday regime-flip reassessment `OPTIONS_ENABLE_MIDDAY_REASSESSMENT=FALSE`)*<br>**15:15** MIS square-off | Max `3` trades/day; Max `25%` SL cap; `-₹1,200` daily loss cap + pre-trade 1R headroom guard | `v3_paper_trades_log.csv`<br>`logs/v3_telemetry.jsonl` |
+| **Options Momentum V4.0** | `algo_sess0:0` (`options`) | 1 lot (`₹4,000–₹5,500/lot` re-checked at order trigger; `₹1,500–₹2,500` if `IS_EXPIRY_DAY=TRUE`); `SENSEX=20` (Dec 2026) / `25` (`>= 2027-01-01`), `NIFTY=65`; `MIN_DTE=2` | **09:15–09:30** Observe & hydrate 3m *(PDH/PDL spot-structure bias)*<br>**09:30–11:00** `1.3x` Vol<br>**11:00–13:30** `0.95x` Vol *(midday spot-MSS reassessment at `10:00`/`10:30`/`11:30`/`12:30` via `OPTIONS_ENABLE_MIDDAY_REASSESSMENT=TRUE`; `OPTIONS_ALLOW_NO_DEPTH_FALLBACK=TRUE`)*<br>**15:15** MIS square-off | Max `3` trades/day; Max `25%` SL cap; `-₹1,200` daily loss cap + pre-trade 1R headroom guard | `v3_paper_trades_log.csv`<br>`logs/v3_telemetry.jsonl` |
 | **Cash Equity Liquidity Sweep V2.1** | `algo_sess0:1` (`equity`) *(auto-launched jab watchlist non-empty ho)* | Up to `₹25,000` MIS notional; `₹400` fixed risk/trade (`<= 0.8%` SL); Top-4 Sensex-30 (`NSE`, `EQUITY_DIRECTION=BOTH`) | **09:15–10:15** OR observe & VWAP hydrate<br>**10:15–13:15** OR lock & bi-dir sweep/reclaim<br>**13:30** Hard flatten / MIS square-off | Max `2` trades/day; Max `1` open position; `-₹800` daily kill-switch; 4-state feed machine + verified exit | `equity_paper_trades_log.csv`<br>`logs/equity_sweep_telemetry.jsonl` |
 | **Liquidity Sweep + VWAP** | `algo_sess0:2` (`liq_vwap`) *(controlled by `ENABLE_LIQUIDITY_VWAP_ENGINE`)* | Strictly 1 lot closest-to-ATM in `₹4,000–₹5,500/lot`; `SENSEX 20/25`, `NIFTY 65`; `MIN_DTE=2`; `LIQUIDITY_VWAP_PAPER_MODE=TRUE` default | **09:15–09:30** Opening cooldown<br>**09:30–11:30** `PDH`/`PDL` sweep<br>**09:30–13:30** 5-bar fractal marking<br>**13:30–14:45** `FSH`/`FSL` + Option VWAP<br>**15:15** Hard square-off | Max `3` trades/day; `2` full SLs or `-₹1,200` daily cap $\rightarrow$ `DAILY_HALT`; `+1.5R` BE; `3.0R` target; 30s WS watchdog | `logs/liquidity_vwap_telemetry.jsonl` |
 
@@ -64,7 +64,7 @@ Kuch bhi launch karne se **pehle** yeh sab checks `~/trading-projects/option-tra
    git rev-parse HEAD
    ```
    - **Purpose:** Confirm exact approved trading codebase launch ho rahi hai.
-   - **Expected output:** `dev` aur `badca1cd20084f8b7ed68b7061d1169017dd7892`.
+   - **Expected output:** `dev` aur `8c375b51cf8b0d2649d4368cde1824dc8221dab0`.
    - **Failure condition:** Different branch (e.g., `feature/shadow-observer-p1`) ya mismatching commit hash.
    - **Safe recovery:** Launch mat karein; branch/commit discrepancy Project Owner ko escalate karein (bina approval reset/checkout na karein).
 
@@ -129,7 +129,8 @@ Kuch bhi launch karne se **pehle** yeh sab checks `~/trading-projects/option-tra
    - `ENABLE_LIQUIDITY_VWAP_ENGINE=TRUE`
    - `MIN_DTE=2`
    - `AUTO_INDEX_ROTATION=TRUE`
-   - `OPTIONS_ENABLE_MIDDAY_REASSESSMENT=FALSE`
+   - `OPTIONS_ENABLE_MIDDAY_REASSESSMENT=TRUE`
+   - `OPTIONS_ALLOW_NO_DEPTH_FALLBACK=TRUE`
    - `EQUITY_DIRECTION=BOTH`
    - `IS_EXPIRY_DAY`: verify karein ki yeh actual selected instrument aur contract expiry se match karta ho (bina Project Owner approval ke koi unapproved override na lagayein).
 
@@ -302,14 +303,14 @@ Sabhi engines ke configured auto-square-off (`13:30 IST` Equity / `15:15 IST` Op
 
 ## 4. Forward Validation Governance
 
-- Trading baseline **`dev`** (`badca1cd20084f8b7ed68b7061d1169017dd7892`) par fixed rahega.
+- Trading baseline **`dev`** (`8c375b51cf8b0d2649d4368cde1824dc8221dab0`, Round 7 Post-Market BA Fixes merged) par fixed rahega *(Dec 8 post-market merge se pehle Dec 7 baseline `badca1cd` / `f236d35` tha)*.
 - **Target:** `5–6` eligible full market sessions.
 - **Authoritative Full-Session Eligibility Criteria** (`docs/EOD_AI_REPORT_GENERATION_PROMPT.md` aur `docs/SWINGPILOT_AI_HANDOFF_STATUS.md` ke mutabik):
   - **`PASS` (eligible — counts toward `5–6` target):** Sabhi safety invariants pass hon, broker state `VERIFIED_FLAT` ho (ya EOD-flattened cleanly), approved execution modes (`OPENALGO` Analyze / Paper) maintain rahe hon, koi unresolved order/exit na ho, aur required critical telemetry/archives (`completeness == "COMPLETE"`) complete hon. **Zero-trade days `PASS` hone par count hote hain.**
   - **`FAIL` (ineligible — investigate before advancing):** Koi bhi safety invariant violation, unexpected `LIVE` mode/order, unhandled engine crash, duplicate/uncontrolled order, empty-OR live trade, ya unresolved EOD exposure.
   - **`INCOMPLETE` (ineligible — does NOT count):** Critical telemetry/CSV missing, broker snapshot `NOT_VERIFIED`, ya `completeness == "PARTIAL"` required invariants verify karne se roke.
   - **Partial Baseline Rule:** **Dec 7, 2026** (`SESSION 1 — PARTIAL / BASELINE ACTIVATION`) is `5–6` full-session count mein **shamil nahi** kiya jayega.
-- **Dec 8, 2026** **Full Session 1** tabhi count hoga jab upar ke `PASS` criteria poori tarah satisfy hon.
+- **Dec 8, 2026 Full Session Record:** Archive `logs/eod_archive/2026-12-08/` **`COMPLETE`** (`30/30` SHA256 `OK`), broker `VERIFIED_FLAT` (`analyze_mode: true`): Options Momentum `0T ₹0.00` (`NO_DEPTH` blocks), Cash Equity V2.1 `0T ₹0.00`, `LIQ_VWAP` `1T -₹1,044.00` (`FULL_STOP_LOSS` on `SENSEX10DEC2684300PE`, `45` false `future_timestamp` `QUOTE_WARN`s logged and post-market Round 7 fix mein resolved). Dec 8 session classification Owner / Independent Audit sign-off ke adheen hai.
 - Validation period mein explicit owner approval ke bina koi strategy logic change na karein.
 - Failures, missed opportunities, API errors aur incomplete telemetry ko honestly record karein.
 - Chhote screening sample se strategy profitability ya permanent edge ka claim **na karein**.
@@ -404,23 +405,31 @@ Recovery ke baad hamesha verify karein (`tmux list-windows -t algo_sess0`, `tmux
 Shadow Observer P1 (`EOD-to-Morning Volatility Context`) ek **independent offline research component** hai — trading system se bilkul alag.
 
 - **Feature branch:** `feature/shadow-observer-p1`
-- **Current reviewed development commit:** `1b70436ea0f0ae31ff98bb5ddf13f627b2c5d4e1` (isolated worktree `~/trading-projects/option-trailing-algo-p1`)
+- **Current committed P1 checkpoint:** `3504fb80351cb9481beb3a4fe5986f6b4b3edbda` *(parent `1b70436ea0f0ae31ff98bb5ddf13f627b2c5d4e1`, isolated worktree `~/trading-projects/option-trailing-algo-p1`)*
+- **Validation Scope Status:** P1 offline implementation complete (`32/32` P1 tests & `128/128` worktree regression passing offline); **`REAL_MARKET_VALIDATION_PENDING`**, thresholds **`PROVISIONAL_REQUIRES_10_SESSION_CALIBRATION`**.
 - **Current Approved Scope Guardrails:**
-  - Sirf controlled fixtures ke saath **offline functional testing** approved hai (`15:30 IST` ke baad, trading aur EOD complete hone par).
+  - Sirf controlled static JSON / manual CSV fixtures ke saath **offline testing & replay** approved hai (`15:30 IST` ke baad, trading aur EOD complete hone par).
   - **Zero** live API capture ya broker polling (`allow_live_api=False`).
   - **Zero** order placement ya simulated trading.
   - Trading `logs/`, `engines/`, `backups/`, `config.py` ya `broker_adapter.py` mein **zero** changes.
   - `dev` mein **zero** merge ya cherry-pick.
 
-### Approved Offline Test Procedure (Run Only After Market & EOD Work — Preferably After `15:30 IST`)
+### Approved Offline & Manual CSV/JSON Workflow (`15:30+ IST`)
 
 Sabse pehle isolated P1 worktree aur trading repo ki `venv` interpreter path use karke supported CLI flags confirm karein:
 ```bash
 cd ~/trading-projects/option-trailing-algo-p1
 ../option-trailing-algo/venv/bin/python -m shadow_observer.controller --help
+../option-trailing-algo/venv/bin/python -m shadow_observer.manual_input --help
 ```
-- **Purpose:** Offline CLI ke supported arguments verify karna (`--fixture-dir`, `--eod-date`, `--morning-date`, aur `--data-root`). Unsupported live flags add na karein aur production clock behaviour modify na karein.
-- **Expected output:** Usage help text (`exit 0`). Note: `-m shadow_observer.controller` run karne par `<frozen runpy>:128: RuntimeWarning: 'shadow_observer.controller' found in sys.modules after import of package 'shadow_observer'...` print hota hai — yeh benign package-import warning hai, error nahi.
+- **Supported `controller` flags:** `--fixture-dir`, `--eod-date`, `--morning-date`, `--data-root`, `--instrument {ALL,NIFTY,SENSEX}`, `--validate-only`, aur `--format {json,text,both}`. Unsupported live flags add na karein aur production clock behaviour modify na karein.
+- **Expected output:** Usage help text (`exit 0`). Note: `-m shadow_observer.controller` run karne par `<frozen runpy>:128: RuntimeWarning` print hota hai — yeh benign package-import warning hai, error nahi.
+- **Manual CSV-to-JSON Workflow (`docs/SHADOW_OBSERVER_MANUAL_DATA_TEMPLATE.md`):**
+  1. `--init-templates --out-dir /tmp/shadow_templates --instrument NIFTY --eod-date <EOD_DATE> --morning-date <MORNING_DATE>` se blank CSV templates generate karein.
+  2. Trader raw OHLC / optional bars / India VIX / ATM IV fill karein (blank fields ko `None` preserve kiya jata hai).
+  3. `--convert --fixture-dir /tmp/shadow_fixtures --eod-csv ... --morning-csv ...` se StaticFixture JSONs banayein (provenance `"manual-data-based"` tag hoti hai).
+  4. `--validate-only` run karke schema, OHLCV, bar-interval gaps, aur expiry/DTE check karein (no snapshot writes).
+  5. Note: Sirf mandatory EOD/Morning OHLC (`R1` + `R3`) dene par result **`evidence_status="LIMITED_EVIDENCE"`** tag hota hai aur **`confidence` `"LOW"` par cap** hota hai (full 5-family observation ke equivalent **nahi** hai).
 - **Failure condition & safe recovery:** `RuntimeError` (`allow_live_api=True`) ya `ValueError` (agar `--data-root` trading `logs/`/`engines/`/`backups/` se overlap kare) aaye toh alag isolated `--data-root` (jaise `/tmp/shadow_p1_out`) use karein.
 
 - **Test A -- Controlled Fixture Replay (Simulated `09:20–09:30 IST` Window):**
