@@ -1272,7 +1272,12 @@ class LiquidityVWAPEngine:
                 self._log_event("DAILY_HALT", {"reason": self._daily_halt_reason}, ts=now_dt)
             self.save_state(now_dt)
 
-    def on_1m_bar(self, candle: Candle, sim_option_ltp: Optional[float] = None) -> None:
+    def on_1m_bar(
+        self,
+        candle: Candle,
+        sim_option_ltp: Optional[float] = None,
+        eval_dt: Optional[datetime] = None,
+    ) -> None:
         t = candle.timestamp.time()
 
         if self.state == EngineState.DAILY_HALT and not self.has_unresolved_exposure:
@@ -1298,12 +1303,22 @@ class LiquidityVWAPEngine:
             return
 
         # Manage recovered/open positions first (never enter new trades while exposure exists)
-        if self.recovered_positions:
-            self._manage_recovered_positions(candle, sim_option_ltp, now_dt=candle.timestamp)
-            return
-        if self.position is not None:
-            self._manage_open_position(candle, sim_option_ltp, now_dt=candle.timestamp)
-            return
+        if self.recovered_positions or self.position is not None:
+            bar_quote_dt = (
+                self._as_ist(eval_dt)
+                if eval_dt is not None
+                else (self._as_ist(candle.timestamp) + timedelta(minutes=1))
+            )
+            if self.recovered_positions:
+                self._manage_recovered_positions(
+                    candle, sim_option_ltp, now_dt=candle.timestamp, quote_dt=bar_quote_dt
+                )
+                return
+            if self.position is not None:
+                self._manage_open_position(
+                    candle, sim_option_ltp, now_dt=candle.timestamp, quote_dt=bar_quote_dt
+                )
+                return
         if self.state == EngineState.RECOVERY_REQUIRED:
             return
 
@@ -1620,19 +1635,30 @@ class LiquidityVWAPEngine:
             )
             return
 
-        planned_loss = round(opt_risk * qty, 2)
-        remaining_headroom = round(abs(self.cfg.daily_max_loss) - max(0.0, -self.daily_realized_pnl), 2)
-        if remaining_headroom < planned_loss:
+        charges = float(
+            self.cfg.estimated_charges_per_trade
+            if getattr(self.cfg, "estimated_charges_per_trade", None) is not None
+            else 55.0
+        )
+        planned_1r_loss = round((opt_risk * qty) + charges, 2)
+        remaining_headroom = round(
+            abs(self.cfg.daily_max_loss) - abs(min(0.0, self.daily_realized_pnl)),
+            2,
+        )
+        if planned_1r_loss > remaining_headroom:
             self._abort_setup(
                 sweep,
-                "ABORT_DAILY_LOSS_CAP",
+                "ABORT_INSUFFICIENT_HEADROOM",
                 {
                     "symbol": symbol,
                     "remaining_headroom": remaining_headroom,
-                    "planned_loss": planned_loss,
+                    "planned_1r_loss": planned_1r_loss,
+                    "opt_risk": opt_risk,
+                    "qty": qty,
+                    "charges": charges,
                     "daily_pnl": self.daily_realized_pnl,
                 },
-                reject_reason="ABORT_DAILY_LOSS_CAP",
+                reject_reason="ABORT_INSUFFICIENT_HEADROOM",
                 symbol=symbol,
                 direction=option_type,
                 ts=candle.timestamp,
@@ -1970,22 +1996,31 @@ class LiquidityVWAPEngine:
         return True
 
     def _manage_recovered_positions(
-        self, candle: Optional[Candle], sim_option_ltp: Optional[float], now_dt: Optional[datetime] = None
+        self,
+        candle: Optional[Candle],
+        sim_option_ltp: Optional[float],
+        now_dt: Optional[datetime] = None,
+        quote_dt: Optional[datetime] = None,
     ) -> None:
         eff_dt = candle.timestamp if candle is not None else (now_dt or datetime.now(IST))
         for rp in list(self.recovered_positions):
-            self._manage_single_position(rp, candle, sim_option_ltp, now_dt=eff_dt, check_stops_only=True)
+            self._manage_single_position(
+                rp, candle, sim_option_ltp, now_dt=eff_dt, quote_dt=quote_dt, check_stops_only=True
+            )
 
     def _manage_open_position(
         self,
         candle: Optional[Candle],
         sim_option_ltp: Optional[float],
         now_dt: Optional[datetime] = None,
+        quote_dt: Optional[datetime] = None,
     ) -> None:
         pos = self.position
         if pos is None:
             return
-        self._manage_single_position(pos, candle, sim_option_ltp, now_dt=now_dt, check_stops_only=False)
+        self._manage_single_position(
+            pos, candle, sim_option_ltp, now_dt=now_dt, quote_dt=quote_dt, check_stops_only=False
+        )
 
     def _manage_single_position(
         self,
@@ -1994,6 +2029,7 @@ class LiquidityVWAPEngine:
         sim_option_ltp: Optional[float],
         *,
         now_dt: Optional[datetime] = None,
+        quote_dt: Optional[datetime] = None,
         check_stops_only: bool = False,
     ) -> None:
         if pos.exit_verification_pending or pos.exit_submission_unknown:
@@ -2035,13 +2071,18 @@ class LiquidityVWAPEngine:
             self._spot_outage_since = None
             self._spot_outage_warned = False
 
+        quote_check_ts = (
+            self._as_ist(quote_dt)
+            if quote_dt is not None
+            else (self._as_ist(now_dt) if now_dt is not None else eff_ts)
+        )
         try:
             curr_ltp = self.broker.fetch_live_ltp(
                 pos.option_symbol,
                 self.opt_exchange,
                 fallback_sim_ltp=sim_option_ltp,
                 for_order_entry=True,
-                now_dt=eff_ts,
+                now_dt=quote_check_ts,
             )
         except ValueError as exc:
             self._log_event(
@@ -2052,7 +2093,7 @@ class LiquidityVWAPEngine:
                 ts=eff_ts,
             )
             return
-        self._record_valid_option_quote(curr_ltp, eff_ts)
+        self._record_valid_option_quote(curr_ltp, quote_check_ts)
 
         if pos.side == "SHORT":
             if curr_ltp >= pos.option_sl:
@@ -2246,15 +2287,24 @@ class LiquidityVWAPEngine:
             exit_ltp = float(pre_fetched_ltp)
             self._record_valid_option_quote(exit_ltp, eff_ts_ist)
         else:
+            quote_exit_ts = (
+                self._as_ist(exit_ts)
+                if exit_ts is not None
+                else (
+                    self._as_ist(candle.timestamp) + timedelta(minutes=1)
+                    if candle is not None
+                    else eff_ts_ist
+                )
+            )
             try:
                 exit_ltp = self.broker.fetch_live_ltp(
                     pos.option_symbol,
                     self.opt_exchange,
                     fallback_sim_ltp=sim_option_ltp,
                     for_order_entry=True,
-                    now_dt=eff_ts_ist,
+                    now_dt=quote_exit_ts,
                 )
-                self._record_valid_option_quote(exit_ltp, eff_ts_ist)
+                self._record_valid_option_quote(exit_ltp, quote_exit_ts)
             except ValueError as exc:
                 quote_age = (
                     (eff_ts_ist - self._as_ist(self._last_valid_option_quote_ts)).total_seconds()

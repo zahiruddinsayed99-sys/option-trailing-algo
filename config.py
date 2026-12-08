@@ -115,7 +115,10 @@ MARKET_REGIME_STATE_PATH = os.path.join(_REPO_DIR, "logs", "market_regime_state.
 EQUITY_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_telemetry.jsonl")
 V3_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "v3_telemetry.jsonl")
 OPTIONS_ENABLE_MIDDAY_REASSESSMENT = (
-    os.getenv("OPTIONS_ENABLE_MIDDAY_REASSESSMENT", "FALSE").upper() == "TRUE"
+    os.getenv("OPTIONS_ENABLE_MIDDAY_REASSESSMENT", "TRUE").upper() == "TRUE"
+)
+OPTIONS_ALLOW_NO_DEPTH_FALLBACK = (
+    os.getenv("OPTIONS_ALLOW_NO_DEPTH_FALLBACK", "TRUE").upper() == "TRUE"
 )
 
 MARKET_TREND_THRESHOLD_PCT = float(os.getenv("MARKET_TREND_THRESHOLD_PCT", "0.30"))

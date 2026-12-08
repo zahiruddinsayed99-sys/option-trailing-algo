@@ -659,6 +659,130 @@ def evaluate_confluence_conditions(
   }
 
 
+def evaluate_option_spread_and_depth(
+    broker,
+    sym: str,
+    exchange: str,
+    cached_quote,
+    *,
+    allow_no_depth_fallback: bool = True,
+    fetch_depth_on_miss: bool = True,
+):
+  """
+  Validates option bid/ask spread when L2 depth is present (`spread <= 0.5% of ltp`),
+  attempts a single bounded on-demand depth/quote fetch on miss, and handles LTP-only
+  feeds cleanly when `allow_no_depth_fallback=True` without disabling wide-spread checks.
+  Returns (cond_spread, updated_quote, spread_status, reject_reason).
+  """
+  q_now = cached_quote
+  valid_depth = bool(q_now and q_now.get("valid_depth", False))
+  ltp_now = float(q_now.get("ltp", 0.0) or 0.0) if isinstance(q_now, dict) else 0.0
+  spread_now = float(q_now.get("spread", 999.0) or 999.0) if isinstance(q_now, dict) else 999.0
+
+  if not valid_depth and fetch_depth_on_miss and broker is not None:
+    is_limited = getattr(broker, "is_rate_limited", None)
+    if not (callable(is_limited) and is_limited()) and hasattr(broker, "fetch_on_demand_depth"):
+      depth_q = broker.fetch_on_demand_depth(sym, exchange)
+      if isinstance(depth_q, dict) and float(depth_q.get("ltp", 0.0) or 0.0) > 0.0:
+        q_now = depth_q
+        valid_depth = bool(depth_q.get("valid_depth", False))
+        ltp_now = float(depth_q.get("ltp", 0.0) or 0.0)
+        spread_now = float(depth_q.get("spread", 999.0) or 999.0)
+
+  if valid_depth and ltp_now > 0.0:
+    spread_pct = (spread_now / ltp_now) * 100.0
+    sp_disp = f"{spread_pct:.2f}%"
+    if spread_now <= (ltp_now * 0.005):
+      return True, q_now, sp_disp, None
+    return False, q_now, sp_disp, "SPREAD_TOO_WIDE"
+
+  if ltp_now > 0.0:
+    if allow_no_depth_fallback:
+      return True, q_now, "NO_DEPTH_LTP_ONLY", None
+    return False, q_now, "NO_DEPTH", "NO_DEPTH"
+
+  return False, q_now, "NO_QUOTE", "NO_QUOTE"
+
+
+def evaluate_and_emit_candidate_telemetry(
+    telemetry,
+    *,
+    symbol: str,
+    direction: str,
+    c_open: float,
+    c_close: float,
+    session_vwap: float,
+    ema9: float,
+    ema21: float,
+    c_volume: float,
+    vol_sma20: float,
+    conf: dict,
+    cond_spread: bool,
+    spread_status: str,
+    spread_reason=None,
+    daily_pnl: float = 0.0,
+) -> list:
+  """Builds canonical rejection reasons and emits CANDIDATE_EVALUATED (+ CANDIDATE_REJECTED if rejected)."""
+  ext_pct = ((c_close - ema9) / ema9) * 100.0 if ema9 > 0 else 0.0
+  vol_ratio = (c_volume / vol_sma20) if vol_sma20 > 0 else 0.0
+  reasons = []
+  if not conf.get("cond_vwap", False):
+    reasons.append("BELOW_OR_AT_VWAP")
+  if not conf.get("cond_ema", False):
+    reasons.append("EMA_NOT_BULLISH")
+  if not conf.get("cond_bullish", False):
+    reasons.append("BEARISH_OR_DOJI_CANDLE")
+  if not conf.get("cond_vol", False):
+    reasons.append("VOL_BELOW_THRESHOLD")
+  if not conf.get("cond_ext", False):
+    reasons.append("EMA_EXTENSION_EXCEEDED")
+  if not cond_spread:
+    reasons.append(spread_reason or "SPREAD_OR_DEPTH_INVALID")
+
+  qualified = len(reasons) == 0
+  payload = {
+      "close": round(float(c_close), 2),
+      "open": round(float(c_open), 2),
+      "vwap": round(float(session_vwap), 2),
+      "ema9": round(float(ema9), 2),
+      "ema21": round(float(ema21), 2),
+      "ext_pct": round(ext_pct, 2),
+      "vol_ratio": round(vol_ratio, 2),
+      "spread_status": spread_status,
+      "qualified": qualified,
+      "reasons": reasons,
+  }
+  _v3_emit(
+      telemetry,
+      state=EnginePhase.HUNTING_SETUP,
+      event="CANDIDATE_EVALUATED",
+      symbol=symbol,
+      direction=direction,
+      daily_pnl=daily_pnl,
+      extra=payload,
+  )
+  if not qualified:
+    reason_str = ",".join(reasons)
+    _v3_emit(
+        telemetry,
+        state=EnginePhase.HUNTING_SETUP,
+        event="CANDIDATE_REJECTED",
+        symbol=symbol,
+        direction=direction,
+        daily_pnl=daily_pnl,
+        reject_reason=reason_str,
+        extra={
+            "reason": reason_str,
+            "close": payload["close"],
+            "vwap": payload["vwap"],
+            "ext_pct": payload["ext_pct"],
+            "vol_ratio": payload["vol_ratio"],
+            "spread_status": spread_status,
+        },
+    )
+  return reasons
+
+
 def compute_initial_sl(entry_price, candles, ema21=0.0, max_sl_pct=0.25):
   """Computes structural initial SL (min of last-3 lows / 21 EMA - 0.50) capped at max_sl_pct."""
   entry_px = float(entry_price)
@@ -749,6 +873,8 @@ def execute_validated_entry(
     charges_per_trade=55.0,
     estimated_slippage=None,
     entry_blocked: bool = False,
+    telemetry=None,
+    direction=None,
 ):
   """
   Final order-trigger execution guard:
@@ -757,13 +883,27 @@ def execute_validated_entry(
     3. Checks Remaining Headroom >= Planned Full 1R Risk, reserving pending-order risk across
        order submission and reconciling broker books if submission response is lost/ambiguous.
   """
+  def _emit_gate_reject(reason_code: str, ltp_val=None):
+    _v3_emit(
+        telemetry,
+        state=EnginePhase.PRE_TRADE_GATE,
+        event="CANDIDATE_REJECTED",
+        symbol=sym,
+        direction=direction,
+        daily_pnl=daily_pnl,
+        reject_reason=reason_code,
+        extra={"reason": reason_code, "ltp": ltp_val},
+    )
+
   if entry_blocked:
     print(f"[RECONCILE BLOCK | {sym}] Entries blocked due to unresolved broker state / outage reconciliation.")
+    _emit_gate_reject("RECONCILIATION_BLOCKED")
     return None, None
 
   latest_valid_ltp = resolve_latest_valid_ltp(broker, sym, exchange, cached_quote=cached_quote)
   if latest_valid_ltp is None:
     print(f"[CAPITAL BAND REJECT | {sym}] Missing or stale LTP at final order trigger — skipping entry.")
+    _emit_gate_reject("MISSING_OR_STALE_LTP")
     return None, None
 
   ok_band, _, band_reason = validate_order_capital_band(
@@ -771,6 +911,7 @@ def execute_validated_entry(
   )
   if not ok_band:
     print(f"[CAPITAL BAND REJECT | {sym}] {band_reason} — skipping entry (no strike substitution).")
+    _emit_gate_reject("CAPITAL_BAND_OUT_OF_RANGE", latest_valid_ltp)
     return None, latest_valid_ltp
 
   if (
@@ -783,11 +924,13 @@ def execute_validated_entry(
       print(f"[API BLOCK | {sym}] Broker positionbook unavailable — skipping entry.")
       if risk_guard is not None:
         risk_guard.entry_reconciliation_blocked = True
+      _emit_gate_reject("API_POSITIONBOOK_ERROR", latest_valid_ltp)
       return None, latest_valid_ltp
     if pos_st == "OPEN" or signed_q != 0:
       print(f"[DUPLICATE ENTRY GUARD | {sym}] Broker already holds qty={signed_q} — skipping BUY.")
       if risk_guard is not None:
         risk_guard.entry_reconciliation_blocked = True
+      _emit_gate_reject("DUPLICATE_OPEN_POSITION", latest_valid_ltp)
       return None, latest_valid_ltp
     try:
       ob = broker.get_orderbook()
@@ -797,6 +940,7 @@ def execute_validated_entry(
       print(f"[API BLOCK | {sym}] Broker orderbook unavailable — skipping entry.")
       if risk_guard is not None:
         risk_guard.entry_reconciliation_blocked = True
+      _emit_gate_reject("API_ORDERBOOK_ERROR", latest_valid_ltp)
       return None, latest_valid_ltp
     for o in ob:
       if (
@@ -808,6 +952,7 @@ def execute_validated_entry(
         print(f"[DUPLICATE ENTRY GUARD | {sym}] Open BUY order {o.get('orderid')} already exists — skipping BUY.")
         if risk_guard is not None:
           risk_guard.entry_reconciliation_blocked = True
+        _emit_gate_reject("DUPLICATE_OPEN_ORDER", latest_valid_ltp)
         return None, latest_valid_ltp
 
   reserve_token = None
@@ -830,6 +975,7 @@ def execute_validated_entry(
           f"< Planned 1R risk ₹{planned_1r:.2f} (SL ₹{planned_sl:.2f}, "
           f"Charges+Slip ₹{charges_per_trade + est_slip:.2f}) — skipping entry."
       )
+      _emit_gate_reject("DAILY_HEADROOM_INSUFFICIENT", latest_valid_ltp)
       return None, latest_valid_ltp
 
   submit_exc = None
@@ -1050,7 +1196,8 @@ def run_v3_engine(auto_mode=False):
   max_daily_loss = getattr(config, "OPTIONS_DAILY_MAX_LOSS", getattr(config, "MAX_DAILY_LOSS", -1200.0))
   risk_guard = OptionsRiskHeadroomGuard(daily_loss_cap=max_daily_loss)
   feed_health = FeedHealthMachine(symbols=strikes)
-  midday_reassessment_enabled = bool(getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", False))
+  midday_reassessment_enabled = bool(getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", True))
+  allow_no_depth_fallback = bool(getattr(config, "OPTIONS_ALLOW_NO_DEPTH_FALLBACK", True))
   reassessed_slots = set()
   current_direction = "CE" if (active_sym.endswith("CE")) else "PE"
 
@@ -1252,7 +1399,11 @@ def run_v3_engine(auto_mode=False):
         if st_active["candle_start_vol"] is None:
           st_active["candle_start_vol"] = cur_vol
         if not in_trade and now_t < window_start:
-          sp_txt = f"₹{q['spread']:.2f}" if q.get("valid_depth", True) else "NO_DEPTH"
+          sp_txt = (
+              f"₹{q['spread']:.2f}"
+              if q.get("valid_depth", True)
+              else ("NO_DEPTH(LTP)" if allow_no_depth_fallback else "NO_DEPTH")
+          )
           print(
               f"  [LIVE TICK] {active_sym} LTP: ₹{q['ltp']:.2f} | VWAP: ₹{st_active['session_vwap']:.2f} | Spread: {sp_txt}   ",
               end="\r",
@@ -1328,13 +1479,16 @@ def run_v3_engine(auto_mode=False):
             cand_s = strikes[next_i]
             cand_q = broker.get_quote(cand_s, exchange, advance_sim=False, allow_rest=allow_rot_rest)
             state[cand_s]["last_quote"] = cand_q
-            if (
+            cand_depth_ok = bool(
                 cand_q
-                and cand_q.get("valid_depth", False)
                 and cand_q["ltp"] > 0
                 and cand_q["ltp"] <= max_prem
-                and cand_q["spread"] <= round(cand_q["ltp"] * 0.005, 4)
-            ):
+                and (
+                    (cand_q.get("valid_depth", False) and cand_q["spread"] <= round(cand_q["ltp"] * 0.005, 4))
+                    or (not cand_q.get("valid_depth", False) and allow_no_depth_fallback)
+                )
+            )
+            if cand_depth_ok:
               print(
                   f"\n>>> [OTM ROTATE UP] {active_sym} LTP ₹{curr_ltp:.2f} > ₹{max_prem:.2f}."
                   f" Switching to {cand_s} @ ₹{cand_q['ltp']:.2f} <<<"
@@ -1352,12 +1506,15 @@ def run_v3_engine(auto_mode=False):
             cand_s = strikes[prev_i]
             cand_q = broker.get_quote(cand_s, exchange, advance_sim=False, allow_rest=allow_rot_rest)
             state[cand_s]["last_quote"] = cand_q
-            if (
+            cand_depth_ok = bool(
                 cand_q
-                and cand_q.get("valid_depth", False)
                 and min_prem <= cand_q["ltp"] <= max_prem
-                and cand_q["spread"] <= round(cand_q["ltp"] * 0.005, 4)
-            ):
+                and (
+                    (cand_q.get("valid_depth", False) and cand_q["spread"] <= round(cand_q["ltp"] * 0.005, 4))
+                    or (not cand_q.get("valid_depth", False) and allow_no_depth_fallback)
+                )
+            )
+            if cand_depth_ok:
               print(
                   f"\n>>> [OTM ROTATE DOWN] {active_sym} LTP ₹{curr_ltp:.2f} < ₹{min_prem:.2f}."
                   f" Switching back to {cand_s} @ ₹{cand_q['ltp']:.2f} <<<"
@@ -1370,45 +1527,64 @@ def run_v3_engine(auto_mode=False):
               state[active_sym]["candle_start_vol"] = float(cand_q.get("volume", 0.0) or 0.0)
               break
 
-        # Optional 10:00 / 11:30 IST CE<->PE MSS reassessment (disabled by default)
-        if not in_trade and midday_reassessment_enabled:
-          slot_key = "1130" if now_t >= datetime.time(11, 30) else ("1000" if now_t >= datetime.time(10, 0) else None)
-          if slot_key and slot_key not in reassessed_slots:
-            reassessed_slots.add(slot_key)
-            spot_sym = "SENSEX" if exchange == "BFO" else "NIFTY"
-            spot_exch = "BSE_INDEX" if spot_sym == "SENSEX" else "NSE_INDEX"
-            today_str = now.date().strftime("%Y-%m-%d")
-            spot_hist = broker.fetch_intraday_history(spot_sym, spot_exch, "3m", today_str, today_str) if hasattr(broker, "fetch_intraday_history") else []
-            new_dir, changed, reason_mss = evaluate_midday_direction_reassessment(
-                now_t=now_t,
-                current_direction=current_direction,
-                spot_candles=spot_hist,
-                enabled=midday_reassessment_enabled,
+        # Spot-MSS CE<->PE reassessment checkpoints when flat (enabled by default, 429-safe)
+        if not in_trade and not entry_reconciliation_blocked and midday_reassessment_enabled:
+          is_rl = getattr(broker, "is_rate_limited", None)
+          if not (callable(is_rl) and is_rl()):
+            slot_key = (
+                "1230" if now_t >= datetime.time(12, 30)
+                else ("1130" if now_t >= datetime.time(11, 30)
+                else ("1030" if now_t >= datetime.time(10, 30)
+                else ("1000" if now_t >= datetime.time(10, 0) else None)))
             )
-            if changed:
-              res = strike_screener.screen_strikes(index_name=spot_sym, opt_type=new_dir, auto=True, broker=broker)
-              if res and res.get("candidate_strikes"):
-                strikes = list(res["candidate_strikes"])
-                for ns in strikes:
-                  if ns not in state:
-                    state[ns] = {
-                        "ticks": [], "candles": [], "sum_pv": 0.0, "sum_vol": 0.0,
-                        "session_vwap": 0.0, "candle_start_vol": None, "hydrated": False, "last_quote": None,
-                    }
-                broker.subscribe_batch(strikes, exchange)
-                active_idx = 0
-                active_sym = strikes[0]
-                sync_strike_indicators(broker, state, active_sym, exchange)
-                current_direction = new_dir
-                _v3_emit(
-                    telemetry,
-                    state=EnginePhase.HUNTING_SETUP,
-                    event="MIDDAY_DIRECTION_REASSESSED",
-                    symbol=active_sym,
-                    direction=new_dir,
-                    daily_pnl=daily_pnl,
-                    extra={"slot": slot_key, "reason": reason_mss, "strikes": strikes},
-                )
+            if slot_key and slot_key not in reassessed_slots:
+              reassessed_slots.add(slot_key)
+              spot_sym = "SENSEX" if exchange == "BFO" else "NIFTY"
+              spot_exch = "BSE_INDEX" if spot_sym == "SENSEX" else "NSE_INDEX"
+              today_str = now.date().strftime("%Y-%m-%d")
+              spot_hist = broker.fetch_intraday_history(spot_sym, spot_exch, "3m", today_str, today_str) if hasattr(broker, "fetch_intraday_history") else []
+              spot_hist = [c for c in (spot_hist or []) if _is_today_candle(c.get("timestamp", ""), today_str)] or list(spot_hist or [])
+              new_dir, changed, reason_mss = evaluate_midday_direction_reassessment(
+                  now_t=now_t,
+                  current_direction=current_direction,
+                  spot_candles=spot_hist,
+                  enabled=midday_reassessment_enabled,
+              )
+              if changed:
+                res = strike_screener.screen_strikes(index_name=spot_sym, opt_type=new_dir, auto=True, broker=broker)
+                if res and res.get("candidate_strikes"):
+                  prev_dir = current_direction
+                  strikes = list(res["candidate_strikes"])
+                  for ns in strikes:
+                    if ns not in state:
+                      state[ns] = {
+                          "ticks": [], "candles": [], "sum_pv": 0.0, "sum_vol": 0.0,
+                          "session_vwap": 0.0, "candle_start_vol": None, "hydrated": False, "last_quote": None,
+                      }
+                    feed_health._ensure(ns)
+                  broker.subscribe_batch(strikes, exchange)
+                  active_idx = 0
+                  active_sym = strikes[0]
+                  state[active_sym]["ticks"].clear()
+                  sync_strike_indicators(broker, state, active_sym, exchange, force_rehydrate=True)
+                  current_direction = new_dir
+                  _persist_v3_state()
+                  _v3_emit(
+                      telemetry,
+                      state=EnginePhase.HUNTING_SETUP,
+                      event="MIDDAY_DIRECTION_REASSESSED",
+                      symbol=active_sym,
+                      direction=new_dir,
+                      daily_pnl=daily_pnl,
+                      extra={
+                          "slot": slot_key,
+                          "previous_direction": prev_dir,
+                          "new_direction": new_dir,
+                          "reason": reason_mss,
+                          "strikes": strikes,
+                      },
+                  )
+                  print(f"\n>>> [MIDDAY REASSESSMENT | {slot_key}] Flipped {prev_dir} -> {new_dir} ({reason_mss}) | Active: {active_sym} <<<")
 
       # 5. Intra-Candle Tick Exit Management
       if in_trade and state[active_sym]["last_quote"]:
@@ -1576,19 +1752,8 @@ def run_v3_engine(auto_mode=False):
         # PHASE B: VWAP + 9/21 EMA + Volume Confluence Entry Hunting
         elif not in_trade:
           q_now = st["last_quote"]
-          valid_depth = bool(q_now and q_now.get("valid_depth", False))
-          ltp_now = q_now["ltp"] if q_now else c_close
-          spread_now = q_now["spread"] if q_now else 999.0
-          spread_pct = (spread_now / ltp_now) * 100.0 if ltp_now > 0 else 999.0
           ext_pct = ((c_close - ema9) / ema9) * 100.0 if ema9 > 0 else 0.0
           vol_ratio = (c_volume / vol_sma20) if vol_sma20 > 0 else 0.0
-
-          sp_disp = f"{spread_pct:.2f}%" if valid_depth else "NO_DEPTH"
-          print(
-              f"[SCANNING 3M | {active_sym}] C:{c_close:.2f} | VWAP:{session_vwap:.2f}"
-              f" | 9E:{ema9:.2f} | 21E:{ema21:.2f} | Ext:{ext_pct:+.1f}%"
-              f" | Vol:{vol_ratio:.2f}x | Spr:{sp_disp}"
-          )
 
           midday_vol_mult = float(getattr(config, "MIDDAY_VOLUME_SURGE_MULT", MIDDAY_VOLUME_SURGE_MULT))
           conf = evaluate_confluence_conditions(
@@ -1613,31 +1778,42 @@ def run_v3_engine(auto_mode=False):
           cond_non_depth = conf["cond_non_depth"]
           eff_vol_mult = conf["eff_vol_mult"]
 
-          cond_spread = False
-          if cond_non_depth:
-            if not valid_depth and not (getattr(broker, "is_rate_limited", None) and broker.is_rate_limited()):
-              depth_q = broker.fetch_on_demand_depth(active_sym, exchange) if hasattr(broker, "fetch_on_demand_depth") else None
-              if depth_q and depth_q.get("ltp", 0) > 0:
-                st["last_quote"] = depth_q
-                q_now = depth_q
-                valid_depth = bool(depth_q.get("valid_depth", False))
-                ltp_now = depth_q["ltp"]
-                spread_now = depth_q["spread"]
+          cond_spread, q_now, sp_disp, spread_reason = evaluate_option_spread_and_depth(
+              broker,
+              active_sym,
+              exchange,
+              q_now,
+              allow_no_depth_fallback=allow_no_depth_fallback,
+              fetch_depth_on_miss=bool(cond_non_depth),
+          )
+          if q_now is not None:
+            st["last_quote"] = q_now
+          if not cond_spread and spread_reason == "SPREAD_TOO_WIDE" and isinstance(q_now, dict):
+            print(f"[SPREAD REJECT] {active_sym}: spread ₹{q_now.get('spread', 0.0):.2f} > 0.5% of ₹{q_now.get('ltp', c_close):.2f}")
 
-            if valid_depth and ltp_now > 0:
-              cond_spread = spread_now <= (ltp_now * 0.005)
-              if not cond_spread:
-                print(f"[SPREAD REJECT] {active_sym}: spread ₹{spread_now:.2f} > 0.5% of ₹{ltp_now:.2f}")
-            else:
-              broker_mode = getattr(config, "BROKER_MODE", getattr(config, "MODE", "")).upper()
-              is_analyze = bool(
-                  broker_mode == "OPENALGO"
-                  and getattr(broker, "is_analyze_or_paper_mode", None)
-                  and broker.is_analyze_or_paper_mode(strategy="V3_Momentum_Engine")
-              )
-              if is_analyze:
-                print(f"[PAPER MODE] Bypassing NO_DEPTH spread check for {active_sym}")
-                cond_spread = True
+          print(
+              f"[SCANNING 3M | {active_sym}] C:{c_close:.2f} | VWAP:{session_vwap:.2f}"
+              f" | 9E:{ema9:.2f} | 21E:{ema21:.2f} | Ext:{ext_pct:+.1f}%"
+              f" | Vol:{vol_ratio:.2f}x | Spr:{sp_disp}"
+          )
+
+          evaluate_and_emit_candidate_telemetry(
+              telemetry,
+              symbol=active_sym,
+              direction=current_direction,
+              c_open=c_open,
+              c_close=c_close,
+              session_vwap=session_vwap,
+              ema9=ema9,
+              ema21=ema21,
+              c_volume=c_volume,
+              vol_sma20=vol_sma20,
+              conf=conf,
+              cond_spread=cond_spread,
+              spread_status=sp_disp,
+              spread_reason=spread_reason,
+              daily_pnl=daily_pnl,
+          )
 
           if cond_non_depth and cond_spread:
             order_resp, _ = execute_validated_entry(
@@ -1655,6 +1831,8 @@ def run_v3_engine(auto_mode=False):
                 max_sl_pct=max_sl_pct,
                 charges_per_trade=charges_per_trade,
                 entry_blocked=(entry_reconciliation_blocked or feed_health.needs_reconciliation(active_sym)),
+                telemetry=telemetry,
+                direction=current_direction,
             )
             if getattr(risk_guard, "entry_reconciliation_blocked", False):
               entry_reconciliation_blocked = True

@@ -52,8 +52,8 @@ class TestPhase2Alignment(unittest.TestCase):
             if os.path.isfile(p):
                 os.remove(p)
 
-    def test_options_midday_reassessment_disabled_by_default_and_flips_when_enabled(self):
-        self.assertFalse(getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", False))
+    def test_options_midday_reassessment_enabled_by_default_and_flips_on_mss(self):
+        self.assertTrue(getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", True))
 
         spot_candles = [
             {"high": 25500.0, "low": 25450.0, "close": 25480.0},
@@ -66,7 +66,7 @@ class TestPhase2Alignment(unittest.TestCase):
             now_t=datetime.time(10, 0),
             current_direction="PE",
             spot_candles=spot_candles,
-            enabled=getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", False),
+            enabled=False,
         )
         self.assertEqual(d_off, "PE")
         self.assertFalse(changed_off)
@@ -76,7 +76,7 @@ class TestPhase2Alignment(unittest.TestCase):
             now_t=datetime.time(11, 30),
             current_direction="PE",
             spot_candles=spot_candles,
-            enabled=True,
+            enabled=getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", True),
         )
         self.assertEqual(d_on, "CE")
         self.assertTrue(changed_on)

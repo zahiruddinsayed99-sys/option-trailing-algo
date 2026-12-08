@@ -362,6 +362,27 @@ def _build_screener_result(
     }
 
 
+def _load_cached_index_levels(index_name: str, cache_path: str = None, today: datetime.date = None) -> dict:
+    """Loads prior-day PDH/PDL levels for `index_name` from logs/pdh_pdl_cache.json if present."""
+    path = cache_path or os.path.join(REPO_ROOT, "logs", "pdh_pdl_cache.json")
+    if not path or not os.path.isfile(path):
+        return {}
+    ref_today = (today or datetime.date.today()).strftime("%Y-%m-%d")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {}
+        day_entry = data.get(ref_today)
+        if isinstance(day_entry, dict):
+            idx_entry = day_entry.get(index_name.upper())
+            if isinstance(idx_entry, dict):
+                return dict(idx_entry)
+    except Exception:
+        pass
+    return {}
+
+
 def resolve_regime_direction(default: str = "PE", regime_path: str = None, today: datetime.date = None) -> str:
     """Reads today's market_regime_state.json if available to infer CE/PE when opt_type='AUTO'."""
     target = regime_path or getattr(config, "MARKET_REGIME_STATE_PATH", None)
@@ -383,12 +404,110 @@ def resolve_regime_direction(default: str = "PE", regime_path: str = None, today
     return default
 
 
+def resolve_market_structure_direction(
+    *,
+    equity_regime: str = "SIDEWAYS",
+    avg_move_pct: float = 0.0,
+    spot: float = 0.0,
+    pdh: float = 0.0,
+    pdl: float = 0.0,
+    prev_close: float = 0.0,
+    intraday_candles: list = None,
+    trend_threshold_pct: float = None,
+    regime_path: str = None,
+    today: datetime.date = None,
+    default: str = "PE",
+) -> tuple[str, str]:
+    """
+    Resolves CE/PE options bias using Sensex-30 breadth when directional, or index market structure
+    (spot vs PDH/PDL, prior close/midpoint, intraday candle trend, and today's regime state) when SIDEWAYS.
+    Returns (direction, reason).
+    """
+    reg_u = str(equity_regime or "SIDEWAYS").strip().upper()
+    thresh = float(
+        trend_threshold_pct
+        if trend_threshold_pct is not None
+        else getattr(config, "MARKET_TREND_THRESHOLD_PCT", 0.30)
+    )
+    if reg_u == "BULLISH" or float(avg_move_pct or 0.0) >= thresh:
+        return "CE", f"breadth_bullish({avg_move_pct:+.3f}%)"
+    if reg_u == "BEARISH" or float(avg_move_pct or 0.0) <= -thresh:
+        return "PE", f"breadth_bearish({avg_move_pct:+.3f}%)"
+
+    score = 0
+    reasons = []
+    spot_f = float(spot or 0.0)
+    pdh_f = float(pdh or 0.0)
+    pdl_f = float(pdl or 0.0)
+    prev_c = float(prev_close or 0.0)
+
+    if spot_f > 0.0 and pdh_f > 0.0 and pdl_f > 0.0 and pdh_f >= pdl_f:
+        if spot_f > pdh_f:
+            score += 2
+            reasons.append(f"spot_gt_pdh({spot_f:.2f}>{pdh_f:.2f})")
+        elif spot_f < pdl_f:
+            score -= 2
+            reasons.append(f"spot_lt_pdl({spot_f:.2f}<{pdl_f:.2f})")
+        else:
+            pd_mid = (pdh_f + pdl_f) * 0.5
+            if spot_f > pd_mid:
+                score += 1
+                reasons.append("spot_gt_pd_mid")
+            elif spot_f < pd_mid:
+                score -= 1
+                reasons.append("spot_lt_pd_mid")
+
+    if spot_f > 0.0 and prev_c > 0.0:
+        if spot_f > prev_c:
+            score += 1
+            reasons.append("spot_gt_prev_close")
+        elif spot_f < prev_c:
+            score -= 1
+            reasons.append("spot_lt_prev_close")
+
+    bars = list(intraday_candles or [])
+    if len(bars) >= 2:
+        try:
+            first_o = float(bars[0].get("open") or bars[0].get("close") or 0.0)
+            last_c = float(bars[-1].get("close") or 0.0)
+            hi = max(float(b.get("high") or last_c) for b in bars)
+            lo = min(float(b.get("low") or last_c) for b in bars)
+            mid = (hi + lo) * 0.5
+            if first_o > 0.0 and last_c > 0.0:
+                if last_c > first_o and last_c >= mid:
+                    score += 1
+                    reasons.append("intraday_bullish_structure")
+                elif last_c < first_o and last_c <= mid:
+                    score -= 1
+                    reasons.append("intraday_bearish_structure")
+        except Exception:
+            pass
+
+    reg_dir = resolve_regime_direction(default="NONE", regime_path=regime_path, today=today)
+    if reg_dir == "CE":
+        score += 1
+        reasons.append("regime_state_bull")
+    elif reg_dir == "PE":
+        score -= 1
+        reasons.append("regime_state_bear")
+
+    if score > 0:
+        return "CE", "structure:" + "+".join(reasons)
+    if score < 0:
+        return "PE", "structure:" + "+".join(reasons)
+
+    if spot_f > 0.0 and prev_c > 0.0:
+        return ("CE" if spot_f >= prev_c else "PE"), "tie_break_prev_close"
+    if reasons:
+        return default, "structure_neutral_default"
+    return ("CE" if float(avg_move_pct or 0.0) >= 0.0 else "PE"), "fallback_breadth_sign"
+
+
 def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = None, auto: bool = False, broker=None):
     """Screens up to 4 OTM strikes in the target capital band and returns structured result dict."""
     raw_opt = (opt_type or "PE").strip().upper()
-    opt_in = resolve_regime_direction(default="PE") if raw_opt == "AUTO" else raw_opt
-    if opt_in not in ("CE", "PE"):
-        print(f"[ERROR] Unsupported direction '{opt_in}'. Use CE or PE.")
+    if raw_opt != "AUTO" and raw_opt not in ("CE", "PE"):
+        print(f"[ERROR] Unsupported direction '{raw_opt}'. Use CE, PE, or AUTO.")
         return None
 
     min_dte = int(getattr(config, "MIN_DTE", 2))
@@ -433,6 +552,40 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
     if spot is None or spot <= 0:
         spot = _fetch_spot_price(idx_in, broker=broker, spot_symbol=spot_symbol, spot_exchange=spot_exchange)
         print(f"[SPOT AUTO-FETCH] {idx_in} Spot: {spot:.2f}")
+
+    if raw_opt == "AUTO":
+        cached_lvl = _load_cached_index_levels(idx_in)
+        pdh_val = float(cached_lvl.get("pdh") or 0.0)
+        pdl_val = float(cached_lvl.get("pdl") or 0.0)
+        prev_c_val = float(cached_lvl.get("prev_close") or 0.0)
+        intraday_bars = []
+        if broker is not None and not (getattr(broker, "is_rate_limited", None) and broker.is_rate_limited()):
+            today_str = datetime.date.today().strftime("%Y-%m-%d")
+            if (pdh_val <= 0 or pdl_val <= 0) and hasattr(broker, "fetch_multi_day_history"):
+                try:
+                    d_bars = broker.fetch_multi_day_history(spot_symbol, spot_exchange, interval="D", lookback_days=5) or []
+                    prior_bars = [b for b in d_bars if not str(b.get("timestamp", "")).startswith(today_str)]
+                    if prior_bars:
+                        pdh_val = float(prior_bars[-1].get("high") or 0.0)
+                        pdl_val = float(prior_bars[-1].get("low") or 0.0)
+                        prev_c_val = float(prior_bars[-1].get("close") or 0.0)
+                except Exception:
+                    pass
+            if hasattr(broker, "fetch_intraday_history"):
+                try:
+                    intraday_bars = broker.fetch_intraday_history(spot_symbol, spot_exchange, "3m", today_str, today_str) or []
+                except Exception:
+                    intraday_bars = []
+        opt_in, bias_why = resolve_market_structure_direction(
+            spot=spot,
+            pdh=pdh_val,
+            pdl=pdl_val,
+            prev_close=prev_c_val,
+            intraday_candles=intraday_bars,
+        )
+        print(f"[AUTO DIRECTION] Resolved {opt_in} ({bias_why})")
+    else:
+        opt_in = raw_opt
 
     t0 = time.perf_counter()
     target_exp_dt = resolved["expiry_date"] if resolved else None
@@ -507,6 +660,7 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
     sweet_spots = []
     all_valid = []
     valid_quote_count = 0
+    allow_no_depth_fallback = bool(getattr(config, "OPTIONS_ALLOW_NO_DEPTH_FALLBACK", True))
 
     print(f"{'SYMBOL':<24} | {'STRIKE':<8} | {'LTP':<8} | {'CAPITAL/LOT':<11} | {'SPREAD':<7} | STATUS")
     print("-" * 82)
@@ -528,19 +682,27 @@ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = N
         cap_per_lot = ltp * lot
         eff_max_spread = round(ltp * 0.005, 2)
 
-        if not valid_depth:
+        if not valid_depth and not allow_no_depth_fallback:
             status = "NO DEPTH"
         elif cap_per_lot > max_cap:
-            status = f"EXPENSIVE (>₹{max_cap/1000:.1f}K)"
+            status = (
+                f"EXPENSIVE (>₹{max_cap/1000:.1f}K)"
+                if valid_depth
+                else f"EXPENSIVE (>₹{max_cap/1000:.1f}K) [NO_DEPTH_LTP_ONLY]"
+            )
         elif cap_per_lot < min_cap:
-            status = f"DEEP OTM (<₹{min_cap/1000:.1f}K)"
-        elif spread > eff_max_spread:
+            status = (
+                f"DEEP OTM (<₹{min_cap/1000:.1f}K)"
+                if valid_depth
+                else f"DEEP OTM (<₹{min_cap/1000:.1f}K) [NO_DEPTH_LTP_ONLY]"
+            )
+        elif valid_depth and spread > eff_max_spread:
             status = f"WIDE SPREAD (>₹{eff_max_spread:.2f})"
         else:
-            status = "SWEET SPOT"
+            status = "SWEET SPOT" if valid_depth else "NO_DEPTH_LTP_ONLY"
             sweet_spots.append(sym)
 
-        if valid_depth and spread <= eff_max_spread:
+        if (valid_depth and spread <= eff_max_spread) or (not valid_depth and allow_no_depth_fallback):
             all_valid.append((sym, strike, cap_per_lot))
 
         spread_disp = f"₹{spread:<6.2f}" if valid_depth else "N/A    "

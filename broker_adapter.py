@@ -338,11 +338,33 @@ class BrokerAdapter:
         print(f"[WS BATCH WARNING] Batch subscription failed: {e}")
 
   @staticmethod
-  def _parse_depth_payload(data):
+  def _extract_top_book_price(levels):
+    if not isinstance(levels, list) or not levels:
+      return 0.0
+    top = levels[0]
+    if isinstance(top, dict):
+      return float(top.get("price") or top.get("p") or 0)
+    try:
+      return float(top or 0)
+    except (TypeError, ValueError):
+      return 0.0
+
+  @classmethod
+  def _parse_depth_payload(cls, data):
     """Strict depth parser: prevents false ₹0.00 spread when broker sends bid=0/ask=0."""
     ltp = float(data.get("ltp", 0) or 0)
-    raw_bid = float(data.get("bid", 0) or 0)
-    raw_ask = float(data.get("ask", 0) or 0)
+    raw_bid = float(data.get("bid") or data.get("bidPrice1") or 0)
+    raw_ask = float(data.get("ask") or data.get("askPrice1") or 0)
+    if raw_bid <= 0:
+      raw_bid = cls._extract_top_book_price(data.get("bids"))
+    if raw_ask <= 0:
+      raw_ask = cls._extract_top_book_price(data.get("asks"))
+    depth_blk = data.get("depth")
+    if isinstance(depth_blk, dict):
+      if raw_bid <= 0:
+        raw_bid = cls._extract_top_book_price(depth_blk.get("buy") or depth_blk.get("bids"))
+      if raw_ask <= 0:
+        raw_ask = cls._extract_top_book_price(depth_blk.get("sell") or depth_blk.get("asks"))
     valid_depth = raw_bid > 0 and raw_ask > 0 and raw_ask >= raw_bid
     if valid_depth:
       bid = raw_bid
@@ -1140,14 +1162,15 @@ class BrokerAdapter:
       self._last_rest_quote_ts = time.monotonic()
 
     try:
+      depth_ltp_fallback = None
       if hasattr(self.client, "depth"):
         resp = self.client.depth(symbol=symbol, exchange=exchange)
         if isinstance(resp, dict) and resp.get("status") == "success":
           d = resp.get("data", {}) if isinstance(resp.get("data"), dict) else {}
           bids = d.get("bids") or []
           asks = d.get("asks") or []
-          bid_px = float(bids[0].get("price", 0) or 0) if bids and isinstance(bids[0], dict) else float(d.get("bid", 0) or 0)
-          ask_px = float(asks[0].get("price", 0) or 0) if asks and isinstance(asks[0], dict) else float(d.get("ask", 0) or 0)
+          bid_px = self._extract_top_book_price(bids) or float(d.get("bid", 0) or 0)
+          ask_px = self._extract_top_book_price(asks) or float(d.get("ask", 0) or 0)
           ltp_px = float(d.get("ltp", 0) or 0)
           if ltp_px <= 0:
             cached = self._get_cached_quote(symbol, exchange, max_age_sec=30.0)
@@ -1159,20 +1182,29 @@ class BrokerAdapter:
             payload["bid"] = bid_px
             payload["ask"] = ask_px
             return self._cache_and_return_quote(symbol, exchange, payload)
-          return None
-        err = resp.get("message") if isinstance(resp, dict) else str(resp)
-        if self._is_429_error(err):
-          self._trigger_429_cooldown(60.0)
-        return None
+          if ltp_px > 0:
+            depth_ltp_fallback = dict(d)
+            depth_ltp_fallback["ltp"] = ltp_px
+        else:
+          err = resp.get("message") if isinstance(resp, dict) else str(resp)
+          if self._is_429_error(err):
+            self._trigger_429_cooldown(60.0)
+            return None
 
-      if hasattr(self.client, "quotes"):
+      if not self.is_rate_limited() and hasattr(self.client, "quotes"):
         resp = self.client.quotes(symbol=symbol, exchange=exchange)
         if isinstance(resp, dict) and resp.get("status") == "success":
           d = resp.get("data", {}) if isinstance(resp.get("data"), dict) else {}
-          return self._cache_and_return_quote(symbol, exchange, d)
+          parsed_q = self._cache_and_return_quote(symbol, exchange, d)
+          if parsed_q:
+            return parsed_q
         err = resp.get("message") if isinstance(resp, dict) else str(resp)
         if self._is_429_error(err):
           self._trigger_429_cooldown(60.0)
+          return None
+
+      if depth_ltp_fallback:
+        return self._cache_and_return_quote(symbol, exchange, depth_ltp_fallback)
     except Exception as e:
       if self._is_429_error(e):
         self._trigger_429_cooldown(60.0)

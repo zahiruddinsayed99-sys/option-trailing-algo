@@ -10,7 +10,13 @@ import time
 import broker_adapter
 import config
 from engines.equity_intraday.screener import seed_pdh_pdl_cache, select_trending_sensex_stocks
-from engines.options_momentum.screener import screen_strikes
+from engines.options_momentum.screener import (
+    _fetch_spot_price,
+    _load_cached_index_levels,
+    resolve_active_index,
+    resolve_market_structure_direction,
+    screen_strikes,
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DAILY_TARGETS_PATH = os.path.join(BASE_DIR, "daily_targets.json")
@@ -44,6 +50,7 @@ def save_daily_targets(options_res: dict, equity_res: dict, path: str = DAILY_TA
           "underlying": underlying,
           "index": underlying,
           "direction": opts_dict.get("direction", "PE"),
+          "bias_reason": opts_dict.get("bias_reason"),
           "exchange": exchange,
           "qty": int(qty),
           "expiry": opts_dict.get("expiry"),
@@ -201,21 +208,66 @@ def main():
     equity_res = select_trending_sensex_stocks(broker, return_details=True)
     time.sleep(1.5)
     opt_dir = args.direction
+    bias_reason = "cli_override" if opt_dir else None
+    pre_spot = args.spot
     if not opt_dir:
-      if equity_res.get("regime") == "BULLISH":
-        opt_dir = "CE"
-      elif equity_res.get("regime") == "BEARISH":
-        opt_dir = "PE"
+      eq_regime = equity_res.get("regime", "SIDEWAYS")
+      eq_avg = float(equity_res.get("avg_move_pct", 0.0) or 0.0)
+      if eq_regime in ("BULLISH", "BEARISH"):
+        opt_dir, bias_reason = resolve_market_structure_direction(
+            equity_regime=eq_regime, avg_move_pct=eq_avg
+        )
       else:
-        opt_dir = "CE" if equity_res.get("avg_move_pct", 0.0) >= 0 else "PE"
+        target_idx = args.index
+        if target_idx == "AUTO" and getattr(config, "AUTO_INDEX_ROTATION", True):
+          target_idx = resolve_active_index(min_dte=int(getattr(config, "MIN_DTE", 2))).get("underlying", "SENSEX")
+        elif target_idx == "AUTO":
+          target_idx = getattr(config, "PRIMARY_INDEX", "SENSEX")
+        spot_exch = "BSE_INDEX" if target_idx == "SENSEX" else "NSE_INDEX"
+        if pre_spot is None or pre_spot <= 0:
+          pre_spot = _fetch_spot_price(target_idx, broker=broker, spot_symbol=target_idx, spot_exchange=spot_exch)
+        lvl = _load_cached_index_levels(target_idx)
+        pdh_v = float(lvl.get("pdh") or 0.0)
+        pdl_v = float(lvl.get("pdl") or 0.0)
+        prev_c_v = float(lvl.get("prev_close") or 0.0)
+        today_s = datetime.date.today().strftime("%Y-%m-%d")
+        intraday_b = []
+        if not broker.is_rate_limited():
+          if (pdh_v <= 0 or pdl_v <= 0) and hasattr(broker, "fetch_multi_day_history"):
+            try:
+              d_bars = broker.fetch_multi_day_history(target_idx, spot_exch, interval="D", lookback_days=5) or []
+              prior_b = [b for b in d_bars if not str(b.get("timestamp", "")).startswith(today_s)]
+              if prior_b:
+                pdh_v = float(prior_b[-1].get("high") or 0.0)
+                pdl_v = float(prior_b[-1].get("low") or 0.0)
+                prev_c_v = float(prior_b[-1].get("close") or 0.0)
+            except Exception:
+              pass
+          if hasattr(broker, "fetch_intraday_history"):
+            try:
+              intraday_b = broker.fetch_intraday_history(target_idx, spot_exch, "3m", today_s, today_s) or []
+            except Exception:
+              intraday_b = []
+        opt_dir, bias_reason = resolve_market_structure_direction(
+            equity_regime=eq_regime,
+            avg_move_pct=eq_avg,
+            spot=float(pre_spot or 0.0),
+            pdh=pdh_v,
+            pdl=pdl_v,
+            prev_close=prev_c_v,
+            intraday_candles=intraday_b,
+        )
+      print(f"[OPTIONS BIAS] Selected {opt_dir} (reason={bias_reason})")
 
     options_res = screen_strikes(
         index_name=args.index,
         opt_type=opt_dir,
-        spot=args.spot,
+        spot=pre_spot,
         auto=True,
         broker=broker,
     )
+    if isinstance(options_res, dict) and bias_reason:
+      options_res["bias_reason"] = bias_reason
   finally:
     broker.shutdown()
 

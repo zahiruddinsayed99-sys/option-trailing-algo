@@ -634,7 +634,7 @@ def _process_live_tick_step(
     # 1. Hard 15:15 IST square-off (P0-1): never break while position/recovered exposure remains unresolved
     if now_t >= cfg.hard_squareoff_time:
         if current_bar is not None and current_bar.timestamp.time() < cfg.hard_squareoff_time:
-            engine.on_1m_bar(current_bar)
+            engine.on_1m_bar(current_bar, eval_dt=now)
         engine.force_squareoff_eod(now, exit_reason="HARD_SQUAREOFF_1515")
         if engine.has_unresolved_exposure:
             syms = [p.option_symbol for p in (engine.recovered_positions or ([engine.position] if engine.position else []))]
@@ -713,7 +713,7 @@ def _process_live_tick_step(
             volume=0.0,
         )
     elif bar_minute > current_bar.timestamp:
-        engine.on_1m_bar(current_bar)
+        engine.on_1m_bar(current_bar, eval_dt=now)
         current_bar = Candle(
             timestamp=bar_minute,
             open=spot_ltp,
