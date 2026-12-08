@@ -206,6 +206,7 @@ class ClassificationResult:
     rule_trace: List[RuleEvaluation] = field(default_factory=list)
     family_votes: List[FamilyEvaluation] = field(default_factory=list)
     distinct_families_count: int = 0
+    evidence_status: str = "FULL_EVIDENCE"
     comparison_metrics: Dict[str, Any] = field(default_factory=dict)
     calibration_status: str = "PROVISIONAL_REQUIRES_10_SESSION_CALIBRATION"
     research_disclaimer: str = RESEARCH_DISCLAIMER

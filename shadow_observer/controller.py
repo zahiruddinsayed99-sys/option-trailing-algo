@@ -19,7 +19,7 @@ from shadow_observer.models import (
     ValidationResult,
 )
 from shadow_observer.providers import SnapshotDataProvider, StaticFixtureProvider
-from shadow_observer.reporting import ShadowReportGenerator
+from shadow_observer.reporting import ShadowReportGenerator, format_trader_summary_text
 from shadow_observer.storage import ShadowStorage, create_shadow_logger
 from shadow_observer.validator import parse_trade_date, validate_eod_snapshot, validate_session_pair
 
@@ -193,6 +193,7 @@ class ShadowObserverController:
         reference_now_ist: Optional[datetime.datetime] = None,
     ) -> Dict[str, Any]:
         """Runs morning 9:20-9:30 IST snapshot collection, validation, classification, and reporting."""
+        clock_mode = "TEST_INJECTED" if reference_now_ist is not None else "WALL_CLOCK_IST"
         ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
         m_dt = parse_trade_date(trading_date)
         if m_dt is not None:
@@ -265,6 +266,11 @@ class ShadowObserverController:
                 instrument_outcomes[inst] = {
                     "status": save_status if val.is_valid else val.status_code,
                     "record_status": record_status,
+                    "execution_clock": clock_mode,
+                    "reference_now_ist": ref_now.isoformat(),
+                    "eod_timestamp_ist": eod_snap.source_timestamp_ist,
+                    "morning_timestamp_ist": morning_snap.source_timestamp_ist,
+                    "eod_snapshot": eod_snap.to_dict(),
                     "validation": val.to_dict(),
                     "morning_snapshot": morning_snap.to_dict(),
                     "classification": cls_res.to_dict(),
@@ -317,6 +323,65 @@ class ShadowObserverController:
             "experiment_summary": summary_report,
         }
 
+    def validate_fixtures(
+        self,
+        trading_date: str,
+        prev_eod_date: str,
+        reference_now_ist: Optional[datetime.datetime] = None,
+    ) -> Dict[str, Any]:
+        """Validates EOD + Morning raw fixtures without writing snapshots or mutating session state."""
+        clock_mode = "TEST_INJECTED" if reference_now_ist is not None else "WALL_CLOCK_IST"
+        ref_now = (reference_now_ist or datetime.datetime.now(IST)).astimezone(IST)
+        results: Dict[str, Dict[str, Any]] = {}
+        all_valid = True
+
+        for inst in self.cfg.instruments:
+            raw_eod = self.provider.get_eod_input(inst, prev_eod_date)
+            raw_morn = self.provider.get_morning_input(inst, trading_date)
+            if raw_eod is None or raw_morn is None:
+                code = "MISSING_EOD_SNAPSHOT" if raw_eod is None else "MISSING_MORNING_SNAPSHOT"
+                val = ValidationResult(
+                    is_valid=False,
+                    eligible_session=True,
+                    status_code=code,
+                    errors=[
+                        f"Missing {'EOD' if raw_eod is None else 'Morning'} fixture for {inst}"
+                    ],
+                )
+                all_valid = False
+                results[inst] = {
+                    "validation": val.to_dict(),
+                    "eod_timestamp_ist": raw_eod.source_timestamp_ist if raw_eod else None,
+                    "morning_timestamp_ist": raw_morn.source_timestamp_ist if raw_morn else None,
+                    "execution_clock": clock_mode,
+                }
+                continue
+
+            eod_snap = self.eod_collector.collect(raw_eod, collected_at_ist=ref_now)
+            morn_snap = self.morning_collector.collect(
+                raw_morn, prev_eod=eod_snap, collected_at_ist=ref_now
+            )
+            val = validate_session_pair(eod_snap, morn_snap, self.cfg, reference_now_ist=ref_now)
+            if not val.is_valid:
+                all_valid = False
+            results[inst] = {
+                "validation": val.to_dict(),
+                "eod_timestamp_ist": eod_snap.source_timestamp_ist,
+                "morning_timestamp_ist": morn_snap.source_timestamp_ist,
+                "missing_optional_fields": val.missing_optional_fields,
+                "execution_clock": clock_mode,
+            }
+
+        return {
+            "report_type": "P1_SHADOW_OBSERVER_FIXTURE_VALIDATION",
+            "validated_at_ist": ref_now.isoformat(),
+            "trading_date": trading_date,
+            "prev_eod_date": prev_eod_date,
+            "execution_clock": clock_mode,
+            "all_valid": all_valid,
+            "instruments": results,
+        }
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -326,19 +391,49 @@ def main() -> int:
     parser.add_argument("--eod-date", required=True, help="Previous trading-day EOD date (YYYY-MM-DD)")
     parser.add_argument("--morning-date", required=True, help="Morning observation date (YYYY-MM-DD)")
     parser.add_argument("--data-root", default=None, help="Override shadow_data output root")
+    parser.add_argument(
+        "--instrument",
+        default="ALL",
+        choices=["ALL", "NIFTY", "SENSEX"],
+        help="Instrument scope (default: ALL -> NIFTY and SENSEX)",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Validate EOD/Morning fixtures against wall-clock IST and quality gates without persisting state",
+    )
+    parser.add_argument(
+        "--format",
+        default="json",
+        choices=["json", "text", "both"],
+        help="Output format for stdout report (default: json)",
+    )
     args = parser.parse_args()
 
-    cfg = (
-        ShadowObserverConfig(data_root=args.data_root)
-        if args.data_root
-        else ShadowObserverConfig()
-    )
+    cfg_kwargs: Dict[str, Any] = {}
+    if args.data_root:
+        cfg_kwargs["data_root"] = args.data_root
+    if args.instrument != "ALL":
+        cfg_kwargs["instruments"] = (args.instrument,)
+    cfg = ShadowObserverConfig(**cfg_kwargs)
     provider = StaticFixtureProvider(args.fixture_dir)
     controller = ShadowObserverController(provider=provider, cfg=cfg)
     try:
+        if args.validate_only:
+            val_report = controller.validate_fixtures(args.morning_date, args.eod_date)
+            print(json.dumps(val_report, indent=2))
+            return 0 if val_report["all_valid"] else 1
+
         controller.collect_eod(args.eod_date)
         result = controller.run_morning_session(args.morning_date, args.eod_date)
-        print(json.dumps(result["session_report"], indent=2))
+        session_report = result["session_report"]
+        if args.format == "text":
+            print(format_trader_summary_text(session_report))
+        elif args.format == "both":
+            print(format_trader_summary_text(session_report))
+            print(json.dumps(session_report, indent=2))
+        else:
+            print(json.dumps(session_report, indent=2))
         return 0
     finally:
         controller.close()

@@ -79,7 +79,7 @@ def _sample_eod(
     india_vix_prev: float | None = 14.2,
     atm_iv: float | None = 14.8,
     expiry_date: str = "2026-12-10",
-    dte: int = 3,
+    dte: int | None = None,
 ) -> RawEODInput:
     closes = bar_closes or [
         base_price - 20,
@@ -126,7 +126,7 @@ def _sample_morning(
     ce_prem: float | None = 185.0,
     pe_prem: float | None = 175.0,
     expiry_date: str = "2026-12-10",
-    dte: int = 2,
+    dte: int | None = None,
     ts_str: str | None = None,
     index_volume: float | None = 0.0,
     fut_opt_volume: float | None = 42000.0,

@@ -190,6 +190,7 @@ class VolatilityClassifier:
                 rule_trace=[],
                 family_votes=[],
                 distinct_families_count=0,
+                evidence_status="INSUFFICIENT_EVIDENCE",
                 comparison_metrics={},
                 calibration_status=self.t.calibration_status,
                 research_disclaimer=RESEARCH_DISCLAIMER,
@@ -399,6 +400,7 @@ class VolatilityClassifier:
                 rule_trace=rules,
                 family_votes=family_votes,
                 distinct_families_count=len(active_families),
+                evidence_status="INSUFFICIENT_EVIDENCE",
                 comparison_metrics=comparison_metrics,
                 calibration_status=self.t.calibration_status,
                 research_disclaimer=RESEARCH_DISCLAIMER,
@@ -421,27 +423,46 @@ class VolatilityClassifier:
 
         agreement_ratio = top_fams / total_fams
         has_extreme_conflict = high_fams > 0 and low_fams > 0
-        if has_extreme_conflict and agreement_ratio < 0.60:
-            confidence = "LOW"
-            conflict_note = "Opposing HIGH and LOW family signals reduced confidence to LOW."
-        elif total_fams >= 4 and agreement_ratio >= 0.60 and not has_extreme_conflict:
-            confidence = "HIGH"
-            conflict_note = "Strong evidence coverage (>=4/5 distinct families) and >=60% agreement without HIGH/LOW conflict."
-        elif (total_fams >= 3 and agreement_ratio >= 0.50) or (
-            total_fams >= 2 and agreement_ratio == 1.0 and not has_extreme_conflict
-        ):
-            confidence = "MEDIUM"
-            conflict_note = "Moderate family coverage or partial disagreement across available distinct families."
-        else:
+        if total_fams <= 2:
+            evidence_status = "LIMITED_EVIDENCE"
             confidence = "LOW"
             conflict_note = (
-                "Opposing HIGH/LOW signals or sparse disagreement across families."
-                if has_extreme_conflict
-                else "Limited family coverage/agreement."
+                f"LIMITED_EVIDENCE: Only {total_fams}/{len(family_votes)} distinct evidence families active "
+                f"({len(evaluated_rules)}/{len(rules)} rules); minimum-evidence classification is NOT equivalent "
+                "to a full 5-family observation."
             )
+        elif total_fams == 3:
+            evidence_status = "PARTIAL_EVIDENCE"
+            if has_extreme_conflict and agreement_ratio < 0.60:
+                confidence = "LOW"
+                conflict_note = "PARTIAL_EVIDENCE with opposing HIGH and LOW family signals reduced confidence to LOW."
+            elif agreement_ratio >= 0.50:
+                confidence = "MEDIUM"
+                conflict_note = "PARTIAL_EVIDENCE: 3/5 distinct families active (2 families unavailable)."
+            else:
+                confidence = "LOW"
+                conflict_note = "PARTIAL_EVIDENCE with partial disagreement across 3 active families."
+        else:
+            evidence_status = "FULL_EVIDENCE"
+            if has_extreme_conflict and agreement_ratio < 0.60:
+                confidence = "LOW"
+                conflict_note = "Opposing HIGH and LOW family signals reduced confidence to LOW."
+            elif agreement_ratio >= 0.60 and not has_extreme_conflict:
+                confidence = "HIGH"
+                conflict_note = "Strong evidence coverage (>=4/5 distinct families) and >=60% agreement without HIGH/LOW conflict."
+            elif agreement_ratio >= 0.50:
+                confidence = "MEDIUM"
+                conflict_note = "Partial disagreement across available distinct families."
+            else:
+                confidence = "LOW"
+                conflict_note = (
+                    "Opposing HIGH/LOW signals or sparse disagreement across families."
+                    if has_extreme_conflict
+                    else "Limited agreement across families."
+                )
 
         confidence_explanation = (
-            f"{confidence}: {total_fams}/{len(family_votes)} distinct evidence families active "
+            f"{confidence} ({evidence_status}): {total_fams}/{len(family_votes)} distinct evidence families active "
             f"(HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}; "
             f"agreement={top_fams}/{total_fams}={agreement_ratio:.0%}). {conflict_note} "
             "Distinct evidence families are not assumed statistically independent; "
@@ -449,9 +470,13 @@ class VolatilityClassifier:
         )
 
         summary_reasons = [
-            f"Distinct evidence family votes ({total_fams}/{len(family_votes)}): HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}.",
+            f"Distinct evidence family votes ({total_fams}/{len(family_votes)}, {evidence_status}): HIGH={high_fams}, NORMAL={normal_fams}, LOW={low_fams}.",
             f"Raw rules ({len(evaluated_rules)}/{len(rules)}): EOD range={eod.daily_range_pct:.2f}%, gap={morning.opening_gap_pct:+.2f}%, IV={morning.iv_direction}.",
         ]
+        if evidence_status == "LIMITED_EVIDENCE":
+            summary_reasons.append(
+                f"LIMITED_EVIDENCE warning: only {total_fams}/5 families available; do not treat as equivalent to 5-family coverage."
+            )
         if missing_optional:
             summary_reasons.append(f"Unavailable optional metrics: {', '.join(missing_optional)}.")
 
@@ -468,6 +493,7 @@ class VolatilityClassifier:
             rule_trace=rules,
             family_votes=family_votes,
             distinct_families_count=total_fams,
+            evidence_status=evidence_status,
             comparison_metrics=comparison_metrics,
             calibration_status=self.t.calibration_status,
             research_disclaimer=RESEARCH_DISCLAIMER,

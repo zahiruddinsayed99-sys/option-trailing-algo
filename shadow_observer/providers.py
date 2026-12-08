@@ -100,6 +100,9 @@ def _parse_futures(raw: Optional[Dict[str, Any]]) -> Optional[FuturesContext]:
 
 def raw_eod_from_dict(data: Dict[str, Any], provider_name: str = "static_fixture") -> RawEODInput:
     """Constructs a RawEODInput from a parsed JSON dict."""
+    meta = dict(data.get("raw_metadata") or {})
+    if data.get("data_source") and "data_source" not in meta:
+        meta["data_source"] = str(data["data_source"])
     return RawEODInput(
         instrument=str(data.get("instrument", "")).upper(),
         trading_date=str(data.get("trading_date", "")),
@@ -118,12 +121,15 @@ def raw_eod_from_dict(data: Dict[str, Any], provider_name: str = "static_fixture
         dte=data.get("dte"),
         futures_context=_parse_futures(data.get("futures_context")),
         provider_name=provider_name,
-        raw_metadata=dict(data.get("raw_metadata") or {}),
+        raw_metadata=meta,
     )
 
 
 def raw_morning_from_dict(data: Dict[str, Any], provider_name: str = "static_fixture") -> RawMorningInput:
     """Constructs a RawMorningInput from a parsed JSON dict."""
+    meta = dict(data.get("raw_metadata") or {})
+    if data.get("data_source") and "data_source" not in meta:
+        meta["data_source"] = str(data["data_source"])
     return RawMorningInput(
         instrument=str(data.get("instrument", "")).upper(),
         trading_date=str(data.get("trading_date", "")),
@@ -145,7 +151,7 @@ def raw_morning_from_dict(data: Dict[str, Any], provider_name: str = "static_fix
         expiry_date=data.get("expiry_date"),
         dte=data.get("dte"),
         provider_name=provider_name,
-        raw_metadata=dict(data.get("raw_metadata") or {}),
+        raw_metadata=meta,
     )
 
 

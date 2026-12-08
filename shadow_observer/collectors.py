@@ -17,6 +17,26 @@ from shadow_observer.models import EODSnapshot, FuturesContext, MorningSnapshot
 from shadow_observer.providers import RawEODInput, RawMorningInput
 from shadow_observer.validator import parse_ist_timestamp, parse_trade_date, validate_intraday_bars
 
+STRIKE_STEP_BY_INSTRUMENT = {"NIFTY": 50.0, "SENSEX": 100.0}
+
+
+def derive_atm_strike(spot: object, instrument: str) -> Optional[float]:
+    """Derives nearest standard ATM strike from index price using step size (NIFTY=50, SENSEX=100)."""
+    if not is_finite_positive(spot):
+        return None
+    step = STRIKE_STEP_BY_INSTRUMENT.get(str(instrument).strip().upper(), 50.0)
+    return float(round(float(spot) / step) * step)
+
+
+def derive_dte(trading_date_str: str, expiry_date_str: Optional[str]) -> Optional[int]:
+    """Derives non-negative DTE calendar days when expiry_date and trading_date are valid."""
+    t_dt = parse_trade_date(trading_date_str)
+    e_dt = parse_trade_date(expiry_date_str)
+    if t_dt is None or e_dt is None:
+        return None
+    delta = (e_dt - t_dt).days
+    return delta if delta >= 0 else None
+
 
 class EODSnapshotCollector:
     """Builds a normalized EODSnapshot from offline RawEODInput."""
@@ -100,6 +120,24 @@ class EODSnapshotCollector:
         elif futures_ctx is None:
             missing_opt.append("futures_context")
 
+        meta = dict(raw.raw_metadata)
+        derived_fields = list(meta.get("derived_fields") or [])
+
+        atm_strike_val = raw.atm_strike
+        if atm_strike_val is None:
+            atm_strike_val = derive_atm_strike(raw.index_close, raw.instrument)
+            if atm_strike_val is not None and "atm_strike" not in derived_fields:
+                derived_fields.append("atm_strike")
+
+        dte_val = raw.dte
+        if dte_val is None and raw.expiry_date is not None:
+            dte_val = derive_dte(raw.trading_date, raw.expiry_date)
+            if dte_val is not None and "dte" not in derived_fields:
+                derived_fields.append("dte")
+
+        if derived_fields:
+            meta["derived_fields"] = derived_fields
+
         return EODSnapshot(
             instrument=raw.instrument.upper(),
             trading_date=raw.trading_date,
@@ -118,17 +156,17 @@ class EODSnapshotCollector:
             india_vix_prev_close=raw.india_vix_prev_close,
             india_vix_change=vix_change,
             india_vix_change_pct=vix_change_pct,
-            atm_strike=raw.atm_strike,
+            atm_strike=atm_strike_val,
             atm_iv_pct=raw.atm_iv_pct,
             expiry_date=raw.expiry_date,
-            dte=raw.dte,
+            dte=dte_val,
             futures_context=futures_ctx,
             rv_window_start_ist=self.cfg.eod_rv_window_start.strftime("%H:%M:%S"),
             rv_window_end_ist=self.cfg.eod_rv_window_end.strftime("%H:%M:%S"),
             bars=list(raw.bars),
             provider_name=raw.provider_name,
             missing_optional_fields=missing_opt,
-            raw_metadata=dict(raw.raw_metadata),
+            raw_metadata=meta,
         )
 
 
@@ -219,6 +257,24 @@ class MorningSnapshotCollector:
             else:
                 iv_dir = "UNCHANGED"
 
+        meta = dict(raw.raw_metadata)
+        derived_fields = list(meta.get("derived_fields") or [])
+
+        atm_strike_val = raw.atm_strike
+        if atm_strike_val is None:
+            atm_strike_val = derive_atm_strike(raw.morning_price, raw.instrument)
+            if atm_strike_val is not None and "atm_strike" not in derived_fields:
+                derived_fields.append("atm_strike")
+
+        dte_val = raw.dte
+        if dte_val is None and raw.expiry_date is not None:
+            dte_val = derive_dte(raw.trading_date, raw.expiry_date)
+            if dte_val is not None and "dte" not in derived_fields:
+                derived_fields.append("dte")
+
+        if derived_fields:
+            meta["derived_fields"] = derived_fields
+
         return MorningSnapshot(
             instrument=raw.instrument.upper(),
             trading_date=raw.trading_date,
@@ -239,7 +295,7 @@ class MorningSnapshotCollector:
             rv_bar_count=rv_bar_count,
             india_vix=raw.india_vix,
             india_vix_change_from_eod_pct=vix_chg_from_eod_pct,
-            atm_strike=raw.atm_strike,
+            atm_strike=atm_strike_val,
             atm_ce_symbol=raw.atm_ce_symbol,
             atm_pe_symbol=raw.atm_pe_symbol,
             atm_ce_premium=raw.atm_ce_premium,
@@ -251,11 +307,11 @@ class MorningSnapshotCollector:
             iv_change_from_eod_pct=iv_chg_pct,
             iv_direction=iv_dir,
             expiry_date=raw.expiry_date,
-            dte=raw.dte,
+            dte=dte_val,
             rv_window_start_ist=self.cfg.morning_rv_window_start.strftime("%H:%M:%S"),
             rv_window_end_ist=self.cfg.morning_rv_window_end.strftime("%H:%M:%S"),
             bars=list(raw.bars),
             provider_name=raw.provider_name,
             missing_optional_fields=missing_opt,
-            raw_metadata=dict(raw.raw_metadata),
+            raw_metadata=meta,
         )
