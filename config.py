@@ -44,13 +44,13 @@ EQUITY_DIRECTION = "BOTH" # Regime-agnostic bi-directional sweep ("LONG", "SHORT
 EQUITY_PAPER_MODE = os.getenv("EQUITY_PAPER_MODE", "TRUE").upper() == "TRUE"
 OPTIONS_OBSERVE_START = "09:15"   # Session VWAP/EMA hydration & tick collection start (IST)
 OPTIONS_WINDOW_START  = "09:30"   # Confluence entry window start (IST)
-OPTIONS_WINDOW_END    = "13:30"   # Entry window cutoff (IST)
-OPTIONS_EOD_EXIT      = "15:15"   # MIS square-off time (IST)
+OPTIONS_WINDOW_END    = "14:45"   # Entry window cutoff (IST)
+OPTIONS_EOD_EXIT      = "15:10"   # MIS square-off time (IST)
 
 EQUITY_OBSERVE_START = os.getenv("EQUITY_OBSERVE_START", "09:15")   # OR observe start (IST)
-EQUITY_WINDOW_START  = os.getenv("EQUITY_WINDOW_START", "10:15")    # OR lock & entry window start (IST)
-EQUITY_WINDOW_END    = os.getenv("EQUITY_WINDOW_END", "13:15")      # Entry window & pending-limit cutoff (IST)
-EQUITY_HARD_EXIT     = os.getenv("EQUITY_HARD_EXIT", "13:30")       # Hard flatten cutoff (IST)
+EQUITY_WINDOW_START  = os.getenv("EQUITY_WINDOW_START", "09:30")    # OR lock & entry window start (IST)
+EQUITY_WINDOW_END    = os.getenv("EQUITY_WINDOW_END", "14:45")      # Entry window & pending-limit cutoff (IST)
+EQUITY_HARD_EXIT     = os.getenv("EQUITY_HARD_EXIT", "15:10")       # Hard flatten cutoff (IST)
 EQUITY_EOD_EXIT      = os.getenv("EQUITY_EOD_EXIT", EQUITY_HARD_EXIT)  # MIS square-off time (IST)
 
 # --- DAILY RISK & CONFLUENCE PARAMETERS ---

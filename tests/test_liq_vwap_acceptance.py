@@ -244,7 +244,7 @@ class TestLiqVwapPhase2Acceptance(unittest.TestCase):
         self.assertTrue(should_break)
         self.assertIsNone(eng.position)
         self.assertEqual(eng.state, EngineState.DAILY_HALT)
-        self.assertEqual(eng.closed_positions[-1].exit_reason, "HARD_SQUAREOFF_1515")
+        self.assertEqual(eng.closed_positions[-1].exit_reason, "HARD_SQUAREOFF_1510")
 
     def test_spot_feed_drop_keeps_option_sl_active_and_emergency_exit_avoids_entry_fallback(self):
         rb = _MockLiqLiveRootBroker(mode="OPENALGO", ws_connected=True)

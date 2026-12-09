@@ -1152,8 +1152,8 @@ def run_v3_engine(auto_mode=False):
   else:
     observe_start = _parse_hhmm(getattr(config, "OPTIONS_OBSERVE_START", "09:15"), datetime.time(9, 15))
     window_start = _parse_hhmm(getattr(config, "OPTIONS_WINDOW_START", "09:30"), datetime.time(9, 30))
-    window_end = _parse_hhmm(getattr(config, "OPTIONS_WINDOW_END", "13:30"), datetime.time(13, 30))
-    eod_exit_time = _parse_hhmm(getattr(config, "OPTIONS_EOD_EXIT", "15:15"), datetime.time(15, 15))
+    window_end = _parse_hhmm(getattr(config, "OPTIONS_WINDOW_END", "14:45"), datetime.time(13, 30))
+    eod_exit_time = _parse_hhmm(getattr(config, "OPTIONS_EOD_EXIT", "15:10"), datetime.time(15, 15))
 
   state = {
       s: {

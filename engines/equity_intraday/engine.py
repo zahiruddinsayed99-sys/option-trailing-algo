@@ -562,9 +562,9 @@ class EquitySweepEngine:
 
         # V2.1 Parameters from config.py
         self.or_start = _parse_hhmm(getattr(config, "EQUITY_OBSERVE_START", "09:15"), datetime.time(9, 15))
-        self.window_start = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "10:15"), datetime.time(10, 15))
-        self.window_end = _parse_hhmm(getattr(config, "EQUITY_WINDOW_END", "13:15"), datetime.time(13, 15))
-        self.hard_exit_time = _parse_hhmm(getattr(config, "EQUITY_HARD_EXIT", "13:30"), datetime.time(13, 30))
+        self.window_start = _parse_hhmm(getattr(config, "EQUITY_WINDOW_START", "09:30"), datetime.time(9, 30))
+        self.window_end = _parse_hhmm(getattr(config, "EQUITY_WINDOW_END", "14:45"), datetime.time(14, 45))
+        self.hard_exit_time = _parse_hhmm(getattr(config, "EQUITY_HARD_EXIT", "15:10"), datetime.time(15, 10))
 
         self.max_trades = int(getattr(config, "EQUITY_MAX_TRADES_PER_DAY", 2))
         self.max_daily_loss = float(getattr(config, "EQUITY_MAX_DAILY_LOSS", -800.0))
@@ -2130,7 +2130,8 @@ class EquitySweepEngine:
                     self.reconcile_required_after_outage = True
                     self.entry_blocked_unreconciled = True
                     return
-                le.lock_opening_range(reason="10:15:00_IST_BOUNDARY")
+                le.lock_opening_range(reason=f"{self.window_start.strftime('%H:%M:%S')}_IST_BOUNDARY")
+
 
         if self.phase == EnginePhase.STRUCTURE_OBSERVE:
             self.phase = EnginePhase.HUNTING_SETUP

@@ -635,7 +635,7 @@ def _process_live_tick_step(
     if now_t >= cfg.hard_squareoff_time:
         if current_bar is not None and current_bar.timestamp.time() < cfg.hard_squareoff_time:
             engine.on_1m_bar(current_bar, eval_dt=now)
-        engine.force_squareoff_eod(now, exit_reason="HARD_SQUAREOFF_1515")
+        engine.force_squareoff_eod(now, exit_reason="HARD_SQUAREOFF_1510")
         if engine.has_unresolved_exposure:
             syms = [p.option_symbol for p in (engine.recovered_positions or ([engine.position] if engine.position else []))]
             print(

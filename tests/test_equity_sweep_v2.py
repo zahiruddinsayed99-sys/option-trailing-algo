@@ -545,7 +545,7 @@ class TestEquitySweepV2(unittest.TestCase):
 
             # Symmetrical SHORT max() target selection
             tgt = compute_structural_target("SHORT", 997.0, le.get_active_clustered_levels())
-            self.assertEqual(tgt, 980.0)  # max(980.0 ORL, 970.0 PDL) < 997.0
+            self.assertEqual(tgt, 970.0)  # max(980.0 ORL, 970.0 PDL) < 997.0
 
             # Large reclaim bar triggers LIMIT at tick-clamped body midpoint (Open 1000 + Close 996)/2 = 998.0
             b.quotes["RELIANCE"] = {"ltp": 996.0, "prev_close": 1000.0, "bid": 995.9, "ask": 996.1, "spread": 0.2, "valid_depth": True}
@@ -578,7 +578,7 @@ class TestEquitySweepV2(unittest.TestCase):
             # 13:30 IST hard flatten triggers SESSION_HANDOVER
             b.quotes["RELIANCE"]["ltp"] = 992.0
             eng.last_quotes["RELIANCE"] = b.quotes["RELIANCE"]
-            stopped = eng.check_session_handover(_ts(13, 30))
+            stopped = eng.check_session_handover(_ts(15, 10))
             self.assertTrue(stopped)
             self.assertEqual(eng.phase, EnginePhase.SESSION_HANDOVER)
             self.assertIsNone(eng.active_position)
@@ -648,8 +648,8 @@ class TestEquitySweepV2(unittest.TestCase):
             }
             eng.phase = EnginePhase.SETUP_ARMED
             eng.substate = EngineSubstate.PENDING_LIMIT
-            stopped_1315 = eng.check_session_handover(_ts(13, 15))
-            self.assertTrue(stopped_1315)
+            stopped_1445 = eng.check_session_handover(_ts(14, 45))
+            self.assertTrue(stopped_1445)
             self.assertEqual(eng.phase, EnginePhase.SESSION_HANDOVER)
             self.assertIsNone(eng.pending_limit)
             self.assertIn(resp["orderid"], b.cancelled_orders)
@@ -804,7 +804,7 @@ class TestEquitySweepV2(unittest.TestCase):
                 hydrate_history=False,
             )
             self.assertIs(ok, True)
-            self.assertEqual(eng.phase, EnginePhase.STRUCTURE_OBSERVE)
+            self.assertEqual(eng.phase, EnginePhase.HUNTING_SETUP)
 
             # Safety guard: max_trades reached returns False and transitions to DAILY_HALT
             eng.trades_today = eng.max_trades

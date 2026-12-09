@@ -1283,9 +1283,9 @@ class LiquidityVWAPEngine:
         if self.state == EngineState.DAILY_HALT and not self.has_unresolved_exposure:
             return
 
-        # Hard square-off at 15:15 IST (only halt once all exposure is confirmed flat)
+        # Hard square-off at 15:10 IST (only halt once all exposure is confirmed flat)
         if t >= self.cfg.hard_squareoff_time:
-            self.force_squareoff_eod(candle.timestamp, spot_ltp=candle.close, exit_reason="HARD_SQUAREOFF_1515")
+            self.force_squareoff_eod(candle.timestamp, spot_ltp=candle.close, exit_reason="HARD_SQUAREOFF_1510")
             return
 
         # Opening noise filter (09:15 - 09:30 IST)

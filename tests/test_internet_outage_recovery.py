@@ -652,13 +652,13 @@ class TestInternetOutageRecovery(unittest.TestCase):
             )
             rb.positions_rows = [{"symbol": "TCS", "exchange": "NSE", "quantity": 10, "netqty": 10, "average_price": 3506.0}]
             rb.internet_up = False
-            handover_done = eq.check_session_handover(datetime.datetime(2026, 12, 6, 13, 30, 5, tzinfo=IST))
+            handover_done = eq.check_session_handover(datetime.datetime(2026, 12, 6, 15, 10, 5, tzinfo=IST))
             self.assertFalse(handover_done)
             self.assertIsNotNone(eq.active_position)
 
             # Once internet returns at 13:32 (2m later), handover verifies exit & flattens cleanly
             rb.internet_up = True
-            handover_done = eq.check_session_handover(datetime.datetime(2026, 12, 6, 13, 32, 0, tzinfo=IST))
+            handover_done = eq.check_session_handover(datetime.datetime(2026, 12, 6, 15, 12, 0, tzinfo=IST))
             self.assertTrue(handover_done)
             self.assertIsNone(eq.active_position)
 

@@ -71,7 +71,7 @@ class EngineConfig:
     morning_window_end: time = time(11, 30)
     midday_marking_end: time = time(13, 30)
     afternoon_window_end: time = time(14, 45)
-    hard_squareoff_time: time = time(15, 15)
+    hard_squareoff_time: time = time(15, 10)
 
     # Liquidity & Sweep Detection Parameters
     fractal_lookback_n: int = 5
