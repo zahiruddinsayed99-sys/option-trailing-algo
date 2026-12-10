@@ -39,25 +39,58 @@ def resolve_exchange(symbol: str, explicit_exchange: str | None = None) -> str:
     sym = symbol.upper()
     if sym in INDEX_EXCHANGE_MAP:
         return INDEX_EXCHANGE_MAP[sym]
-    if sym.endswith("CE") or sym.endswith("PE") or sym.endswith("FUT"):
+    has_digits = any(ch.isdigit() for ch in sym)
+    if has_digits and (sym.endswith("CE") or sym.endswith("PE") or sym.endswith("FUT")):
         return "BFO" if sym.startswith(("SENSEX", "BANKEX")) else "NFO"
     return "NSE"
 
 
-def compute_indicators(bars: list[dict]) -> dict | None:
+def _parse_bar_ts(ts_val) -> datetime.datetime | None:
+    if not ts_val:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(ts_val))
+        return dt if dt.tzinfo else dt.replace(tzinfo=IST)
+    except ValueError:
+        return None
+
+
+def _interval_minutes(interval: str) -> int:
+    s = interval.strip().lower()
+    if s.endswith("m") and s[:-1].isdigit():
+        return int(s[:-1])
+    if s.endswith("h") and s[:-1].isdigit():
+        return int(s[:-1]) * 60
+    return 3
+
+
+def compute_indicators(
+    bars: list[dict], exchange: str = "NSE", interval: str = "3m"
+) -> dict | None:
     if not bars or len(bars) < 5:
         return None
 
-    # Intraday session filter (today IST) for accurate VWAP
-    today_str = datetime.datetime.now(IST).strftime("%Y-%m-%d")
+    now_ist = datetime.datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
     session_bars = [b for b in bars if str(b.get("timestamp", "")).startswith(today_str)]
     calc_bars = session_bars if len(session_bars) >= 3 else bars[-40:]
 
+    # Separate closed bars from an in-progress forming tail bar
+    bar_mins = _interval_minutes(interval)
+    last_ts = _parse_bar_ts(calc_bars[-1].get("timestamp"))
+    has_forming_bar = (
+        last_ts is not None
+        and (last_ts + datetime.timedelta(minutes=bar_mins)) > now_ist
+        and len(calc_bars) >= 4
+    )
+    closed_bars = calc_bars[:-1] if has_forming_bar else calc_bars
+
     closes = [float(b["close"]) for b in calc_bars]
-    opens = [float(b["open"]) for b in calc_bars]
-    highs = [float(b["high"]) for b in calc_bars]
-    lows = [float(b["low"]) for b in calc_bars]
-    vols = [float(b.get("volume", 0) or 0) for b in calc_bars]
+    closed_opens = [float(b["open"]) for b in closed_bars]
+    closed_highs = [float(b["high"]) for b in closed_bars]
+    closed_lows = [float(b["low"]) for b in closed_bars]
+    closed_closes = [float(b["close"]) for b in closed_bars]
+    closed_vols = [float(b.get("volume", 0) or 0) for b in closed_bars]
 
     # EMA helper
     def ema_series(vals: list[float], period: int) -> list[float]:
@@ -70,37 +103,37 @@ def compute_indicators(bars: list[dict]) -> dict | None:
     ema9 = ema_series(closes, 9)[-1]
     ema21 = ema_series(closes, 21)[-1]
 
-    # Session VWAP (falls back to typical price mean if index volume is 0)
+    # Session VWAP (spot indices have no real exchange volume)
+    is_index = exchange.upper().endswith("INDEX")
     cum_pv = 0.0
     cum_v = 0.0
     tp_list = []
     for b in calc_bars:
         tp = (float(b["high"]) + float(b["low"]) + float(b["close"])) / 3.0
-        v = float(b.get("volume", 0) or 0)
+        v = 0.0 if is_index else float(b.get("volume", 0) or 0)
         tp_list.append(tp)
         cum_pv += tp * v
         cum_v += v
     vwap = (cum_pv / cum_v) if cum_v > 0 else (sum(tp_list) / len(tp_list))
 
-    # Volume ratio vs SMA20
-    if len(vols) >= 2 and sum(vols) > 0:
-        lookback = vols[-21:-1] if len(vols) > 20 else vols[:-1]
+    # Completed-bar volume ratio vs SMA20 (suppressed for spot indices)
+    if not is_index and len(closed_vols) >= 2 and sum(closed_vols) > 0:
+        lookback = closed_vols[-21:-1] if len(closed_vols) > 20 else closed_vols[:-1]
         avg_vol = (sum(lookback) / len(lookback)) if lookback else 0.0
-        vol_ratio = (vols[-1] / avg_vol) if avg_vol > 0 else 1.0
+        vol_ratio = (closed_vols[-1] / avg_vol) if avg_vol > 0 else 1.0
     else:
-        vol_ratio = None  # Spot index without volume
+        vol_ratio = None
 
     last_close = closes[-1]
-    last_open = opens[-1]
-    prev_low = lows[-2] if len(lows) >= 2 else lows[-1]
-    prev_high = highs[-2] if len(highs) >= 2 else highs[-1]
+    prev_low = closed_lows[-2] if len(closed_lows) >= 2 else closed_lows[-1]
+    prev_high = closed_highs[-2] if len(closed_highs) >= 2 else closed_highs[-1]
     ext_pct = ((last_close - ema9) / ema9 * 100.0) if ema9 > 0 else 0.0
 
     return {
-        "ts": calc_bars[-1].get("timestamp", ""),
-        "open": last_open,
-        "high": highs[-1],
-        "low": lows[-1],
+        "ts": closed_bars[-1].get("timestamp", ""),
+        "open": closed_opens[-1],
+        "high": closed_highs[-1],
+        "low": closed_lows[-1],
         "close": last_close,
         "prev_low": prev_low,
         "prev_high": prev_high,
@@ -109,12 +142,14 @@ def compute_indicators(bars: list[dict]) -> dict | None:
         "ema21": round(ema21, 2),
         "ext_pct": round(ext_pct, 2),
         "vol_ratio": round(vol_ratio, 2) if vol_ratio is not None else None,
-        "bullish_candle": last_close > last_open,
-        "bearish_candle": last_close < last_open,
+        "bullish_candle": closed_closes[-1] > closed_opens[-1],
+        "bearish_candle": closed_closes[-1] < closed_opens[-1],
     }
 
 
-def fetch_snapshot(adapter: BrokerAdapter, symbol: str, exchange: str, interval: str = "3m") -> tuple[float | None, dict | None]:
+def fetch_snapshot(
+    adapter: BrokerAdapter, symbol: str, exchange: str, interval: str = "3m"
+) -> tuple[float | None, dict | None]:
     if adapter.is_rate_limited():
         print("[429 GUARD] BrokerAdapter is in active 429 cooldown — waiting before polling.")
         return None, None
@@ -123,7 +158,7 @@ def fetch_snapshot(adapter: BrokerAdapter, symbol: str, exchange: str, interval:
     ltp = float(q["ltp"]) if isinstance(q, dict) and q.get("ltp") else None
 
     bars = adapter.fetch_intraday_history(symbol, exchange=exchange, interval=interval)
-    ind = compute_indicators(bars) if bars else None
+    ind = compute_indicators(bars, exchange=exchange, interval=interval) if bars else None
     if ltp is None and ind:
         ltp = ind["close"]
     return ltp, ind
@@ -156,8 +191,13 @@ def run_scan(adapter: BrokerAdapter, symbols: list[str], interval: str) -> None:
             else:
                 status = f"TRIGGERED: BUY PE | Spot SL > {max(vwap, e21):.2f}"
         elif dist_vwap_pct <= 0.15 or abs(e9 - e21) / e21 * 100.0 <= 0.08:
-            bias = "CE (above/curling up)" if ltp >= e9 else "PE (below/curling down)"
-            status = f"GET READY — Coiling near VWAP ({vwap}) / 9-21 EMA cross | Bias: {bias}"
+            if ltp > vwap and e9 >= e21:
+                bias = f"CE WATCH (Above VWAP {vwap}, wait bullish 3m close + >=1.25x vol)"
+            elif ltp < vwap and e9 <= e21:
+                bias = f"PE WATCH (Below VWAP {vwap}, wait bearish 3m close + >=1.25x vol)"
+            else:
+                bias = f"COILING AT VWAP ({vwap}) — Wait clean break above/below VWAP + 9/21 EMA alignment"
+            status = f"GET READY — {bias}"
         else:
             status = "NO SETUP / CHOPPY — Stand down"
 
