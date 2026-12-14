@@ -1,0 +1,101 @@
+import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { FormsModule } from '@angular/forms';
+import { CockpitStore } from './services/cockpit.store';
+import { StrikeContractQuote, UnderlyingChainBatch } from './models/cockpit.models';
+
+@Component({
+  selector: 'app-root',
+  standalone: true,
+  imports: [CommonModule, FormsModule],
+  templateUrl: './app.component.html',
+  changeDetection: ChangeDetectionStrategy.OnPush,
+})
+export class AppComponent implements OnInit {
+  readonly store = inject(CockpitStore);
+
+  symbolSearch = signal('');
+  inspectInput = signal('nifty 26000 ce');
+  lateLtpInput = signal<number | null>(null);
+  lateHigherLowInput = signal<number | null>(null);
+
+  readonly lifecycleSteps = [
+    { key: 'TREND', label: 'Trend' },
+    { key: 'PULLBACK', label: 'Pullback' },
+    { key: 'ENTRY', label: 'Entry' },
+    { key: 'R1', label: '+1R' },
+    { key: 'R2', label: '+2R' },
+    { key: 'R3', label: '+3R' },
+  ];
+
+  ngOnInit(): void {
+    this.store.loadHealth();
+    this.store.loadRegime();
+  }
+
+  onFindBatch(batch: number): void {
+    this.store.loadBatch(batch);
+  }
+
+  onNextBatch(): void {
+    this.store.loadBatch(this.store.activeBatch() + 1);
+  }
+
+  onSymbolSearch(): void {
+    const sym = this.symbolSearch().trim();
+    if (!sym) return;
+    this.store.loadBatch(0, sym);
+  }
+
+  onInspectSubmit(): void {
+    this.store.inspectQuery(this.inspectInput());
+  }
+
+  onSelectTier(tier: 6000 | 8000 | 10000): void {
+    this.store.selectedTier.set(tier);
+  }
+
+  isInActiveTier(c: StrikeContractQuote | null): boolean {
+    if (!c || !c.liquid) return false;
+    const t = this.store.selectedTier();
+    if (t === 6000) return c.tier_6k;
+    if (t === 8000) return c.tier_8k;
+    return c.tier_10k;
+  }
+
+  onPickRow(chain: UnderlyingChainBatch, ce: StrikeContractQuote | null, pe: StrikeContractQuote | null, strike: number): void {
+    if (!ce?.symbol || !pe?.symbol) return;
+    this.store.selectPair({
+      underlying: chain.underlying,
+      underlyingExchange:
+        chain.exchange === 'BFO' ? 'BSE_INDEX' : chain.underlying === 'NIFTY' ? 'NSE_INDEX' : 'NSE',
+      optionExchange: chain.exchange,
+      ceSymbol: ce.symbol,
+      peSymbol: pe.symbol,
+      lotSize: chain.lot_size,
+      strike,
+    });
+  }
+
+  activeStepIndex(): number {
+    const lc = this.store.inspectResult()?.lifecycle;
+    const gatePassed = this.store.setupEval()?.gate_passed ?? false;
+    if (lc) {
+      if (lc.state === 'RUNNING_PROFIT') {
+        return (lc.r_multiple ?? 0) >= 2 ? 4 : 3;
+      }
+      if (lc.state === 'RUNNING_VIRTUAL' || lc.state === 'ENTRY_TRIGGERED') return 2;
+      if (lc.state === 'WAITING_FOR_ENTRY') return 1;
+      if (lc.state === 'TREND_ALIGNED') return 0;
+    }
+    if (gatePassed) return 2;
+    if ((this.store.setupEval()?.direction_lock ?? 'NONE') !== 'NONE') return 1;
+    return -1;
+  }
+
+  onCheckLateEntry(): void {
+    const ltp = this.lateLtpInput();
+    if (!ltp || ltp <= 0) return;
+    this.store.checkLateEntry(ltp, this.lateHigherLowInput() ?? undefined);
+  }
+}

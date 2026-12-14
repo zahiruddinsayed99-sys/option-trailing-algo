@@ -1,0 +1,339 @@
+<div class="cockpit-shell">
+  <!-- TOP REGIME & HEALTH BAR -->
+  <header class="topbar">
+    <div class="brand-group">
+      <span class="brand-title">SwingPilot V2.4 Cockpit</span>
+
+      @if (store.health(); as h) {
+        <span class="badge" [ngClass]="h.status === 'ok' ? 'badge-green' : 'badge-red'">
+          OpenAlgo: {{ h.status === 'ok' ? 'UP (RO)' : 'DOWN' }}
+        </span>
+      }
+
+      @if (store.regime(); as reg) {
+        <span
+          class="badge"
+          [ngClass]="reg.vix_regime === 'LOW_VOL_LE_16' ? 'badge-green' : 'badge-amber'"
+        >
+          India VIX: {{ reg.vix ?? 'N/A' }}
+          ({{ reg.vix_regime === 'LOW_VOL_LE_16' ? '<= 16' : '> 16' }})
+        </span>
+
+        @for (idx of reg.indices; track idx.symbol) {
+          <span
+            class="badge"
+            [ngClass]="idx.blocked ? 'badge-red' : idx.eligible ? 'badge-blue' : 'badge-muted'"
+            [title]="idx.reason"
+          >
+            {{ idx.symbol }} DTE:{{ idx.dte ?? '?' }}
+            {{ idx.blocked ? 'BLOCKED' : idx.eligible ? 'OK' : 'SKIP' }}
+          </span>
+        }
+      }
+    </div>
+
+    <div class="controls-group">
+      <button class="btn btn-primary" (click)="onFindBatch(0)" [disabled]="store.loadingBatch()">
+        Find Strikes (Batch 0)
+      </button>
+      <button
+        class="btn"
+        (click)="onNextBatch()"
+        [disabled]="store.loadingBatch() || !(store.batchData()?.has_next ?? true)"
+      >
+        Next 2 Stocks (Batch {{ store.activeBatch() + 1 }})
+      </button>
+      <input
+        class="input"
+        type="text"
+        placeholder="Symbol (e.g. INFY)"
+        [ngModel]="symbolSearch()"
+        (ngModelChange)="symbolSearch.set($event)"
+        (keyup.enter)="onSymbolSearch()"
+      />
+      <button class="btn" (click)="onSymbolSearch()">Lookup</button>
+      <button
+        class="btn"
+        (click)="store.audioEnabled.set(!store.audioEnabled())"
+        title="Toggle Web Audio Chime"
+      >
+        Chime: {{ store.audioEnabled() ? 'ON' : 'OFF' }}
+      </button>
+    </div>
+  </header>
+
+  @if (store.errorMsg(); as err) {
+    <div class="error-bar">{{ err }}</div>
+  }
+
+  <!-- PROGRESSIVE BUDGET TABS -->
+  <section class="tier-bar">
+    <div class="tier-tabs">
+      @for (tier of [6000, 8000, 10000]; track tier) {
+        <button
+          class="tier-tab"
+          [class.active]="store.selectedTier() === tier"
+          (click)="onSelectTier($any(tier))"
+        >
+          &lt;= ₹{{ tier | number }}
+        </button>
+      }
+    </div>
+    <div class="controls-group">
+      <span class="badge badge-muted">
+        Routing: {{ store.regime()?.routing_mode ?? 'LOADING' }}
+      </span>
+      @if (store.selectedPair(); as pair) {
+        <span class="badge badge-blue">
+          Selected: {{ pair.underlying }} {{ pair.strike }} (1 Lot = {{ pair.lotSize }})
+        </span>
+      }
+    </div>
+  </section>
+
+  <!-- 3-COLUMN DECISION WORKSPACE -->
+  <main class="grid-3col">
+    <!-- LEFT COLUMN: ELIGIBLE 1-LOT STRIKE PAIRS (ATM +/- 5) -->
+    <section class="card">
+      <div class="card-header">
+        <span class="card-title">1. Eligible Strikes (ATM ± 5)</span>
+        @if (store.loadingBatch()) {
+          <span class="badge badge-blue">Scanning...</span>
+        }
+      </div>
+
+      @if (store.batchData()?.underlyings?.length) {
+        @for (chain of store.batchData()!.underlyings; track chain.underlying) {
+          <div class="kv-row">
+            <strong>{{ chain.underlying }} ({{ chain.expiry }} | DTE {{ chain.dte }})</strong>
+            <span class="kv-label">Spot: {{ chain.spot }} | Lot: {{ chain.lot_size }}</span>
+          </div>
+          <table class="chain-table">
+            <thead>
+              <tr>
+                <th>CE LTP</th>
+                <th>1-Lot ₹</th>
+                <th class="strike-col">Strike</th>
+                <th>PE LTP</th>
+                <th>1-Lot ₹</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (row of chain.rows; track row.strike) {
+                <tr
+                  class="clickable"
+                  [class.atm-row]="row.is_atm"
+                  (click)="onPickRow(chain, row.ce, row.pe, row.strike)"
+                >
+                  <td [class.dimmed]="!isInActiveTier(row.ce)">
+                    {{ row.ce?.ltp ?? '—' }}
+                  </td>
+                  <td [class.dimmed]="!isInActiveTier(row.ce)">
+                    {{ row.ce?.lot_cost ? ('₹' + (row.ce!.lot_cost | number:'1.0-0')) : '—' }}
+                  </td>
+                  <td class="strike-col">{{ row.strike }}</td>
+                  <td [class.dimmed]="!isInActiveTier(row.pe)">
+                    {{ row.pe?.ltp ?? '—' }}
+                  </td>
+                  <td [class.dimmed]="!isInActiveTier(row.pe)">
+                    {{ row.pe?.lot_cost ? ('₹' + (row.pe!.lot_cost | number:'1.0-0')) : '—' }}
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        }
+      } @else {
+        <p class="kv-label">
+          Click <strong>Find Strikes (Batch 0)</strong> for eligible indices or
+          <strong>Next 2 Stocks</strong> to scan top movers.
+        </p>
+      }
+    </section>
+
+    <!-- CENTER COLUMN: CE VS PE DIRECTION LOCK & QUICK INSPECTOR -->
+    <section class="card">
+      <div class="card-header">
+        <span class="card-title">2. CE vs. PE Direction Lock</span>
+        @if (store.setupEval(); as ev) {
+          <span
+            class="badge"
+            [ngClass]="ev.direction_lock === 'NONE' ? 'badge-muted' : 'badge-green'"
+          >
+            {{ ev.direction_lock === 'NONE' ? 'NO LOCK' : ev.direction_lock + ' ONLY' }}
+          </span>
+        }
+      </div>
+
+      <!-- Quick Strike Setup Inspector -->
+      <div class="controls-group">
+        <input
+          class="input"
+          style="flex: 1"
+          type="text"
+          placeholder='Quick inspect e.g. "nifty 26000 ce"'
+          [ngModel]="inspectInput()"
+          (ngModelChange)="inspectInput.set($event)"
+          (keyup.enter)="onInspectSubmit()"
+        />
+        <button class="btn btn-primary" (click)="onInspectSubmit()" [disabled]="store.loadingSetup()">
+          Inspect
+        </button>
+      </div>
+
+      @if (store.setupEval(); as ev) {
+        <div class="compare-grid">
+          <div
+            class="side-box"
+            [class.locked]="ev.direction_lock === 'CE'"
+            [class.blocked]="ev.blocked_side === 'CE' || ev.blocked_side === 'BOTH'"
+          >
+            <div class="kv-row">
+              <strong>CE Telemetry</strong>
+              <span class="badge badge-muted">{{ ev.direction_lock === 'CE' ? 'LOCKED' : 'BLOCKED' }}</span>
+            </div>
+            @if (ev.ce_indicators; as ce) {
+              <div class="kv-row"><span class="kv-label">LTP / VWAP</span><span>{{ ce.close }} / {{ ce.vwap }}</span></div>
+              <div class="kv-row"><span class="kv-label">9E / 21E</span><span>{{ ce.ema9 }} / {{ ce.ema21 }}</span></div>
+              <div class="kv-row"><span class="kv-label">Vol Ratio</span><span>{{ ce.vol_ratio ?? 'N/A' }}x</span></div>
+              <div class="kv-row"><span class="kv-label">Ext %</span><span>{{ ce.ext_pct }}%</span></div>
+            }
+          </div>
+
+          <div
+            class="side-box"
+            [class.locked]="ev.direction_lock === 'PE'"
+            [class.blocked]="ev.blocked_side === 'PE' || ev.blocked_side === 'BOTH'"
+          >
+            <div class="kv-row">
+              <strong>PE Telemetry</strong>
+              <span class="badge badge-muted">{{ ev.direction_lock === 'PE' ? 'LOCKED' : 'BLOCKED' }}</span>
+            </div>
+            @if (ev.pe_indicators; as pe) {
+              <div class="kv-row"><span class="kv-label">LTP / VWAP</span><span>{{ pe.close }} / {{ pe.vwap }}</span></div>
+              <div class="kv-row"><span class="kv-label">9E / 21E</span><span>{{ pe.ema9 }} / {{ pe.ema21 }}</span></div>
+              <div class="kv-row"><span class="kv-label">Vol Ratio</span><span>{{ pe.vol_ratio ?? 'N/A' }}x</span></div>
+              <div class="kv-row"><span class="kv-label">Ext %</span><span>{{ pe.ext_pct }}%</span></div>
+            }
+          </div>
+        </div>
+        <div class="kv-label">{{ ev.lock_reason }}</div>
+      }
+
+      @if (store.inspectResult(); as insp) {
+        <div class="drawer">
+          <div class="kv-row">
+            <strong>Dual Entry Plan ({{ insp.selected_symbol }})</strong>
+            <span class="badge badge-blue">{{ insp.lifecycle.state }}</span>
+          </div>
+          @if (insp.dual_plan.pullback_plan; as pb) {
+            <div class="kv-row">
+              <span class="kv-label">{{ pb.label }}</span>
+              <span>Entry ₹{{ pb.entry_ref }} | SL ₹{{ pb.stop_loss }} | +2R ₹{{ pb.target_2r }}</span>
+            </div>
+          }
+          @if (insp.dual_plan.continuation_plan; as brk) {
+            <div class="kv-row">
+              <span class="kv-label">{{ brk.label }}</span>
+              <span>Entry ₹{{ brk.entry_ref }} | SL ₹{{ brk.stop_loss }} | +2R ₹{{ brk.target_2r }}</span>
+            </div>
+          }
+        </div>
+      }
+    </section>
+
+    <!-- RIGHT COLUMN: LIFECYCLE STEPPER, SETUP GATE & ORDER TICKET -->
+    <section class="card">
+      <div class="card-header">
+        <span class="card-title">3. Setup Gate &amp; Order Ticket</span>
+        @if (store.isTriggered()) {
+          <span class="badge badge-green">ENTRY TRIGGERED</span>
+        }
+      </div>
+
+      <!-- Visual Lifecycle Stepper -->
+      <div class="stepper">
+        @for (step of lifecycleSteps; track step.key; let i = $index) {
+          <div
+            class="step-pill"
+            [class.done]="i < activeStepIndex()"
+            [class.active]="i === activeStepIndex()"
+          >
+            {{ step.label }}
+          </div>
+        }
+      </div>
+
+      @if (store.isTriggered()) {
+        <div class="trigger-banner">
+          <span>ENTRY TRIGGERED — 4/4 GATE PASSED</span>
+          <span>CHIME ARMED</span>
+        </div>
+      }
+
+      @if (store.setupEval(); as ev) {
+        <div>
+          @for (cond of ev.conditions; track cond.name) {
+            <div class="kv-row">
+              <span>{{ cond.passed ? '✓' : '✕' }} {{ cond.name }}</span>
+              <span class="kv-label">{{ cond.detail }}</span>
+            </div>
+          }
+        </div>
+      }
+
+      @if (store.activeTicket(); as t) {
+        <div class="ticket-box">
+          <div class="kv-row"><strong>{{ t.symbol }} ({{ t.side }})</strong><span>Qty: {{ t.qty }} (1 Lot)</span></div>
+          <div class="kv-row"><span class="kv-label">Entry Ref</span><span>₹{{ t.entry_ref }}</span></div>
+          <div class="kv-row"><span class="kv-label">Stop Loss &amp; Max Risk</span><span>₹{{ t.stop_loss }} (Max -₹{{ t.max_risk_inr }})</span></div>
+          <div class="kv-row"><span class="kv-label">Target +1R</span><span>₹{{ t.target_1r }}</span></div>
+          <div class="kv-row"><span class="kv-label">Target +2R (Lock +1R SL)</span><span>₹{{ t.target_2r }}</span></div>
+          <div class="controls-group">
+            <button class="btn btn-green" (click)="store.copyTicket()">
+              {{ store.copiedToast() ? 'Copied!' : 'Copy Ticket' }}
+            </button>
+            <button
+              class="btn"
+              (click)="store.showLateEntryDrawer.set(!store.showLateEntryDrawer())"
+            >
+              Check Late-Entry Eligibility
+            </button>
+          </div>
+        </div>
+      }
+
+      @if (store.showLateEntryDrawer()) {
+        <div class="drawer">
+          <strong>Late-Entry SL &amp; Reward Room</strong>
+          <div class="controls-group">
+            <input
+              class="input"
+              type="number"
+              placeholder="Live LTP"
+              [ngModel]="lateLtpInput()"
+              (ngModelChange)="lateLtpInput.set($event)"
+            />
+            <input
+              class="input"
+              type="number"
+              placeholder="3m Higher-Low (opt)"
+              [ngModel]="lateHigherLowInput()"
+              (ngModelChange)="lateHigherLowInput.set($event)"
+            />
+            <button class="btn btn-primary" (click)="onCheckLateEntry()">Recalculate</button>
+          </div>
+          @if (store.lateEntryResult(); as le) {
+            <div class="kv-row">
+              <span class="badge" [ngClass]="le.verdict === 'ACCEPTABLE' ? 'badge-green' : 'badge-red'">
+                {{ le.verdict }}
+              </span>
+              <span>SL ₹{{ le.late_entry_sl }} | R:R {{ le.reward_risk_ratio }} | 1-Lot ₹{{ le.lot_cost }}</span>
+            </div>
+            <div class="kv-label">{{ le.reason }}</div>
+          }
+        </div>
+      }
+    </section>
+  </main>
+</div>
