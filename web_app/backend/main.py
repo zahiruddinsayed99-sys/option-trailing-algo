@@ -30,10 +30,12 @@ app.include_router(setup_router)
 
 @app.get("/api/health", response_model=HealthResponse)
 def health() -> HealthResponse:
+    from engines.common.feed_health import is_cross_process_rate_limited
+
     sym_master = SymbolMasterService()
     return HealthResponse(
         status="ok",
         mode="READ_ONLY",
         symbol_master_available=sym_master.is_available(),
-        rate_limited=False,
+        rate_limited=bool(is_cross_process_rate_limited()),
     )

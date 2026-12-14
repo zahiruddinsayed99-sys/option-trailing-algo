@@ -109,8 +109,9 @@ export class CockpitStore {
         if (first?.selected_tier && (first.selected_tier === 6000 || first.selected_tier === 8000 || first.selected_tier === 10000)) {
           this.selectedTier.set(first.selected_tier);
         }
-        if (first) {
-          this.autoSelectBestPair(first);
+        const bestChain = res.underlyings.find((u) => u.best_ce && u.best_pe) ?? first;
+        if (bestChain) {
+          this.autoSelectBestPair(bestChain);
         }
       },
       error: (err) => {

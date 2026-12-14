@@ -98,6 +98,8 @@ export interface IndicatorSnapshot {
   ema21: number;
   ext_pct: number;
   vol_ratio: number | null;
+  day_low: number | null;
+  bounce_pct: number | null;
   bullish_candle: boolean;
   bearish_candle: boolean;
 }

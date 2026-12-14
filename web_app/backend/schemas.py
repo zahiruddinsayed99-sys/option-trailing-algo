@@ -133,6 +133,8 @@ class IndicatorSnapshot(BaseModel):
     ema21: float
     ext_pct: float
     vol_ratio: float | None = None
+    day_low: float | None = None
+    bounce_pct: float | None = None
     bullish_candle: bool = False
     bearish_candle: bool = False
 

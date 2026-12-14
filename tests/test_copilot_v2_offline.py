@@ -382,6 +382,7 @@ class TestSetupGateAndRiskMath(unittest.TestCase):
 
     def test_natural_language_query_and_inspect_dual_plan(self) -> None:
         self.assertEqual(parse_contract_query("nifty 26000 ce"), ("NIFTY", 26000.0, "CE"))
+        self.assertEqual(parse_contract_query("nifty26000ce"), ("NIFTY", 26000.0, "CE"))
         self.assertEqual(parse_contract_query("sensex 85000 pe"), ("SENSEX", 85000.0, "PE"))
         self.assertEqual(parse_contract_query("reliance 1330 ce"), ("RELIANCE", 1330.0, "CE"))
 
@@ -435,6 +436,8 @@ class TestSetupGateAndRiskMath(unittest.TestCase):
             )
             self.assertEqual(insp.scorecard.symbol, "NIFTY22DEC2626000CE")
             self.assertIsNotNone(insp.scorecard.vwap)
+            self.assertIsNotNone(insp.evaluation.ce_indicators.day_low)
+            self.assertGreater(insp.evaluation.ce_indicators.bounce_pct, 0.0)
             self.assertIsNotNone(insp.dual_plan.pullback_plan)
             self.assertEqual(insp.lifecycle.state, "ENTRY_TRIGGERED")
 

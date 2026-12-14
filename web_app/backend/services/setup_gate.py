@@ -104,6 +104,8 @@ def compute_closed_bar_indicators(
     last_close = closes[-1]
     prev_low = lows[-2] if len(lows) >= 2 else lows[-1]
     prev_high = highs[-2] if len(highs) >= 2 else highs[-1]
+    day_low = min(lows)
+    bounce_pct = ((last_close - day_low) / day_low * 100.0) if day_low > 0 else 0.0
     ext_pct = ((last_close - ema9) / ema9 * 100.0) if ema9 > 0 else 0.0
 
     return IndicatorSnapshot(
@@ -119,6 +121,8 @@ def compute_closed_bar_indicators(
         ema21=round(ema21, 2),
         ext_pct=round(ext_pct, 2),
         vol_ratio=round(vol_ratio, 2) if vol_ratio is not None else None,
+        day_low=round(day_low, 2),
+        bounce_pct=round(bounce_pct, 2),
         bullish_candle=closes[-1] > opens[-1],
         bearish_candle=closes[-1] < opens[-1],
     )

@@ -196,6 +196,7 @@
               <div class="kv-row"><span class="kv-label">LTP / VWAP</span><span>{{ ce.close }} / {{ ce.vwap }}</span></div>
               <div class="kv-row"><span class="kv-label">9E / 21E</span><span>{{ ce.ema9 }} / {{ ce.ema21 }}</span></div>
               <div class="kv-row"><span class="kv-label">Vol Ratio</span><span>{{ ce.vol_ratio ?? 'N/A' }}x</span></div>
+              <div class="kv-row"><span class="kv-label">Day Low Bounce</span><span>₹{{ ce.day_low ?? '—' }} (+{{ ce.bounce_pct ?? 0 }}%)</span></div>
               <div class="kv-row"><span class="kv-label">Ext %</span><span>{{ ce.ext_pct }}%</span></div>
             }
           </div>
@@ -213,6 +214,7 @@
               <div class="kv-row"><span class="kv-label">LTP / VWAP</span><span>{{ pe.close }} / {{ pe.vwap }}</span></div>
               <div class="kv-row"><span class="kv-label">9E / 21E</span><span>{{ pe.ema9 }} / {{ pe.ema21 }}</span></div>
               <div class="kv-row"><span class="kv-label">Vol Ratio</span><span>{{ pe.vol_ratio ?? 'N/A' }}x</span></div>
+              <div class="kv-row"><span class="kv-label">Day Low Bounce</span><span>₹{{ pe.day_low ?? '—' }} (+{{ pe.bounce_pct ?? 0 }}%)</span></div>
               <div class="kv-row"><span class="kv-label">Ext %</span><span>{{ pe.ext_pct }}%</span></div>
             }
           </div>

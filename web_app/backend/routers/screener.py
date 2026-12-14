@@ -127,14 +127,20 @@ def get_screener_batch(
                 part = broker.get_multiquotes(req_syms[i : i + 12], exchange=meta.exchange) or {}
                 raw_quotes.update(part)
 
-            underlyings.append(
-                build_underlying_chain_batch(
-                    meta=meta,
-                    spot=spot,
-                    raw_quotes=raw_quotes,
-                    requested_tier=tier,
-                )
+            chain = build_underlying_chain_batch(
+                meta=meta,
+                spot=spot,
+                raw_quotes=raw_quotes,
+                requested_tier=tier,
             )
+            if (
+                not symbol
+                and batch == 0
+                and regime.routing_mode == "STOCKS_PRIORITY_INDEX_IF_LE_10K"
+                and chain.selected_tier is None
+            ):
+                continue
+            underlyings.append(chain)
         return ScreenerBatchResponse(
             batch=batch,
             has_next=has_next,

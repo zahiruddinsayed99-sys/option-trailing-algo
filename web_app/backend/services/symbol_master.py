@@ -305,9 +305,9 @@ class SymbolMasterService:
 
 
 def parse_contract_query(query: str) -> tuple[str, float, str] | None:
-    """Parses e.g. 'nifty 26000 ce', 'sensex 85000 pe', 'reliance 1330 ce' -> (underlying, strike, side)."""
+    """Parses e.g. 'nifty 26000 ce', 'nifty26000ce', 'reliance 1330 ce' -> (underlying, strike, side)."""
     cleaned = re.sub(r"[,:/\-]+", " ", query.strip().upper())
-    m = re.match(r"^\s*([A-Z0-9&]+)\s+(\d+(?:\.\d+)?)\s*(CE|PE|CALL|PUT)\s*$", cleaned)
+    m = re.match(r"^\s*([A-Z&]+?)\s*(\d+(?:\.\d+)?)\s*(CE|PE|CALL|PUT)\s*$", cleaned)
     if not m:
         return None
     underlying = m.group(1)

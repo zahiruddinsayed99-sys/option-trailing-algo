@@ -82,7 +82,9 @@ export class AppComponent implements OnInit {
     const gatePassed = this.store.setupEval()?.gate_passed ?? false;
     if (lc) {
       if (lc.state === 'RUNNING_PROFIT') {
-        return (lc.r_multiple ?? 0) >= 2 ? 4 : 3;
+        const r = lc.r_multiple ?? 0;
+        if (r >= 3) return 5;
+        return r >= 2 ? 4 : 3;
       }
       if (lc.state === 'RUNNING_VIRTUAL' || lc.state === 'ENTRY_TRIGGERED') return 2;
       if (lc.state === 'WAITING_FOR_ENTRY') return 1;
