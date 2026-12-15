@@ -221,23 +221,21 @@ class SymbolMasterService:
         today_ist: datetime.date | None = None,
         min_dte: int | None = None,
     ) -> dict[str, object] | None:
-        """Resolves natural-language query ('nifty 26000 ce', 'reliance 1330 ce') or exact symbol."""
+        """Resolves natural-language query ('nifty 26000 ce', 'NTPC26DEC315PE') or exact symbol."""
         raw = query.strip().upper()
         if not raw or not self.is_available():
             return None
 
         today = today_ist or datetime.datetime.now(IST).date()
-        parsed = parse_contract_query(raw)
-        if parsed is None:
-            # Check exact symbol match in symtoken
-            with self._connect_ro() as conn:
-                row = conn.execute(
-                    "SELECT symbol, name, exchange, expiry, strike, lotsize, instrumenttype "
-                    "FROM symtoken WHERE symbol=? AND instrumenttype IN ('CE', 'PE') LIMIT 1",
-                    (raw,),
-                ).fetchone()
-            if not row:
-                return None
+
+        # Check exact symbol match in symtoken first so explicit expiry symbols resolve directly
+        with self._connect_ro() as conn:
+            row = conn.execute(
+                "SELECT symbol, name, exchange, expiry, strike, lotsize, instrumenttype "
+                "FROM symtoken WHERE symbol=? AND instrumenttype IN ('CE', 'PE') LIMIT 1",
+                (raw,),
+            ).fetchone()
+        if row:
             sym, name, exch, exp_str, strike, lot_sz, side = row
             exp_dt = parse_symtoken_expiry(str(exp_str))
             if exp_dt is None:
@@ -264,6 +262,10 @@ class SymbolMasterService:
                 "pe_symbol": str(pe_sym),
                 "selected_symbol": str(sym),
             }
+
+        parsed = parse_contract_query(raw)
+        if parsed is None:
+            return None
 
         underlying, strike_val, side = parsed
         exch = self.resolve_exchange_for_underlying(underlying)
@@ -304,10 +306,23 @@ class SymbolMasterService:
         }
 
 
+_MONTHS_RE = r"(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)"
+_EXPIRY_TOKEN_RE = (
+    rf"(?:"
+    rf"\d{{2}}\s+{_MONTHS_RE}\s+\d{{2}}(?=\s)"
+    rf"|"
+    rf"\d{{2}}{_MONTHS_RE}(?:2\d)?"
+    rf")"
+)
+_CONTRACT_QUERY_RE = re.compile(
+    rf"^\s*([A-Z&]+?)\s*(?:{_EXPIRY_TOKEN_RE}\s*)?([1-9]\d*(?:\.\d+)?|0\.\d+)\s*(CE|PE|CALL|PUT)\s*$"
+)
+
+
 def parse_contract_query(query: str) -> tuple[str, float, str] | None:
-    """Parses e.g. 'nifty 26000 ce', 'nifty26000ce', 'reliance 1330 ce' -> (underlying, strike, side)."""
+    """Parses e.g. 'nifty 26000 ce', 'NTPC26DEC315PE', 'SENSEX17DEC2685200CE' -> (underlying, strike, side)."""
     cleaned = re.sub(r"[,:/\-]+", " ", query.strip().upper())
-    m = re.match(r"^\s*([A-Z&]+?)\s*(\d+(?:\.\d+)?)\s*(CE|PE|CALL|PUT)\s*$", cleaned)
+    m = _CONTRACT_QUERY_RE.match(cleaned)
     if not m:
         return None
     underlying = m.group(1)

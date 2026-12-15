@@ -385,6 +385,18 @@ class TestSetupGateAndRiskMath(unittest.TestCase):
         self.assertEqual(parse_contract_query("nifty26000ce"), ("NIFTY", 26000.0, "CE"))
         self.assertEqual(parse_contract_query("sensex 85000 pe"), ("SENSEX", 85000.0, "PE"))
         self.assertEqual(parse_contract_query("reliance 1330 ce"), ("RELIANCE", 1330.0, "CE"))
+        # Zerodha / Kite YYMON and OpenAlgo DDMONYY formats
+        self.assertEqual(parse_contract_query("NTPC26DEC315PE"), ("NTPC", 315.0, "PE"))
+        self.assertEqual(parse_contract_query("NTPC 26DEC 315PE"), ("NTPC", 315.0, "PE"))
+        self.assertEqual(parse_contract_query("NTPC 26DEC 315 PE"), ("NTPC", 315.0, "PE"))
+        self.assertEqual(parse_contract_query("NIFTY26DEC26000CE"), ("NIFTY", 26000.0, "CE"))
+        self.assertEqual(parse_contract_query("SENSEX17DEC2685200CE"), ("SENSEX", 85200.0, "CE"))
+        self.assertEqual(parse_contract_query("NTPC29DEC26315PE"), ("NTPC", 315.0, "PE"))
+        self.assertEqual(parse_contract_query("NTPC 29DEC26 315PE"), ("NTPC", 315.0, "PE"))
+        self.assertEqual(parse_contract_query("NTPC 29-DEC-26 315 PE"), ("NTPC", 315.0, "PE"))
+        self.assertEqual(parse_contract_query("M&M 26DEC 2900 CALL"), ("M&M", 2900.0, "CE"))
+        self.assertIsNone(parse_contract_query("NIFTY CE"))
+        self.assertIsNone(parse_contract_query("NIFTY 26000"))
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "mock_nl.db")
@@ -400,6 +412,12 @@ class TestSetupGateAndRiskMath(unittest.TestCase):
                 ("NIFTY22DEC2626000PE", "NSE:NIFTY26000PE", "NIFTY", "NFO", "NFO", "2", "22-DEC-26", 26000.0, 65, "PE", 0.05, 0.0),
                 ("RELIANCE29DEC261330CE", "NSE:RELIANCE1330CE", "RELIANCE", "NFO", "NFO", "3", "29-DEC-26", 1330.0, 500, "CE", 0.05, 0.0),
                 ("RELIANCE29DEC261330PE", "NSE:RELIANCE1330PE", "RELIANCE", "NFO", "NFO", "4", "29-DEC-26", 1330.0, 500, "PE", 0.05, 0.0),
+                ("NTPC29DEC26315CE", "NSE:NTPC315CE", "NTPC", "NFO", "NFO", "5", "29-DEC-26", 315.0, 1500, "CE", 0.05, 0.0),
+                ("NTPC29DEC26315PE", "NSE:NTPC315PE", "NTPC", "NFO", "NFO", "6", "29-DEC-26", 315.0, 1500, "PE", 0.05, 0.0),
+                ("SENSEX17DEC2685200CE", "BSE:SENSEX85200CE", "SENSEX", "BFO", "BFO", "7", "17-DEC-26", 85200.0, 20, "CE", 0.05, 0.0),
+                ("SENSEX17DEC2685200PE", "BSE:SENSEX85200PE", "SENSEX", "BFO", "BFO", "8", "17-DEC-26", 85200.0, 20, "PE", 0.05, 0.0),
+                ("SENSEX24DEC2685200CE", "BSE:SENSEX85200CE2", "SENSEX", "BFO", "BFO", "9", "24-DEC-26", 85200.0, 20, "CE", 0.05, 0.0),
+                ("SENSEX24DEC2685200PE", "BSE:SENSEX85200PE2", "SENSEX", "BFO", "BFO", "10", "24-DEC-26", 85200.0, 20, "PE", 0.05, 0.0),
             ]
             conn.executemany(
                 "INSERT INTO symtoken (symbol, brsymbol, name, exchange, brexchange, token, expiry, strike, lotsize, instrumenttype, tick_size, contract_value) "
@@ -421,6 +439,23 @@ class TestSetupGateAndRiskMath(unittest.TestCase):
             self.assertIsNotNone(rel)
             self.assertEqual(rel["selected_symbol"], "RELIANCE29DEC261330CE")
             self.assertEqual(rel["lot_size"], 500)
+
+            for ntpc_q in ("NTPC26DEC315PE", "NTPC 26DEC 315PE", "NTPC29DEC26315PE"):
+                ntpc = svc.resolve_contract_query(ntpc_q, today_ist=today)
+                self.assertIsNotNone(ntpc, msg=ntpc_q)
+                self.assertEqual(ntpc["selected_symbol"], "NTPC29DEC26315PE")
+                self.assertEqual(ntpc["ce_symbol"], "NTPC29DEC26315CE")
+                self.assertEqual(ntpc["lot_size"], 1500)
+
+            sx_exact = svc.resolve_contract_query("SENSEX24DEC2685200CE", today_ist=today)
+            self.assertIsNotNone(sx_exact)
+            self.assertEqual(sx_exact["selected_symbol"], "SENSEX24DEC2685200CE")
+            self.assertEqual(sx_exact["expiry"], "24-DEC-26")
+
+            sx_kite = svc.resolve_contract_query("SENSEX17DEC2685200CE", today_ist=today)
+            self.assertIsNotNone(sx_kite)
+            self.assertEqual(sx_kite["selected_symbol"], "SENSEX17DEC2685200CE")
+            self.assertEqual(sx_kite["pe_symbol"], "SENSEX17DEC2685200PE")
 
             spot_bars = _make_mock_bars([25800 + i * 5 for i in range(25)])
             ce_bars = _make_mock_bars([100 + i * 0.25 for i in range(25)], vols=[1000.0] * 24 + [1800.0], pullback_last=True)
