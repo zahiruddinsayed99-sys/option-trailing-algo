@@ -75,6 +75,20 @@ export class AppComponent implements OnInit {
     this.store.inspectContract(this.inspectInput());
   }
 
+  onRestoreHistory(key: string): void {
+    this.store.restoreBatchFromHistory(key);
+  }
+
+  onRefreshHistory(key: string, event: Event): void {
+    event.stopPropagation();
+    this.store.refreshBatchFromHistory(key);
+  }
+
+  onQuickInspectRecent(query: string): void {
+    this.inspectInput.set(query);
+    this.store.inspectContract(query);
+  }
+
   onInspectSide(
     chain: UnderlyingChainBatch,
     ce: StrikeContractQuote | null,

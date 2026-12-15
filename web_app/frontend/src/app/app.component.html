@@ -98,6 +98,54 @@
     </div>
   </section>
 
+  <!-- RECENT BATCHES & STOCKS QUICK-JUMP BAR -->
+  @if (store.batchHistory().length || store.recentInspected().length) {
+    <section class="history-bar" aria-label="Recent Batches and Contracts">
+      @if (store.batchHistory().length) {
+        <div class="history-group">
+          <span class="history-label">Batches</span>
+          @for (entry of store.batchHistory(); track entry.key) {
+            <span
+              class="history-chip"
+              [class.active]="store.activeHistoryKey() === entry.key"
+              (click)="onRestoreHistory(entry.key)"
+              [title]="'Restore ' + entry.label + ' (cached)'"
+            >
+              <span>{{ entry.label }}</span>
+              @if (store.activeHistoryKey() === entry.key) {
+                <button
+                  type="button"
+                  class="history-refresh"
+                  (click)="onRefreshHistory(entry.key, $event)"
+                  title="Refresh live quotes for this batch"
+                  [disabled]="store.loadingBatch()"
+                >
+                  ↻
+                </button>
+              }
+            </span>
+          }
+        </div>
+      }
+
+      @if (store.recentInspected().length) {
+        <div class="history-group">
+          <span class="history-label">Recent</span>
+          @for (q of store.recentInspected(); track q) {
+            <button
+              type="button"
+              class="history-chip"
+              (click)="onQuickInspectRecent(q)"
+              [title]="'Inspect ' + q"
+            >
+              {{ q }}
+            </button>
+          }
+        </div>
+      }
+    </section>
+  }
+
   <!-- 3-COLUMN DECISION WORKSPACE -->
   <main class="grid-3col">
     <!-- LEFT COLUMN: ELIGIBLE 1-LOT STRIKE PAIRS (ATM +/- 5) -->

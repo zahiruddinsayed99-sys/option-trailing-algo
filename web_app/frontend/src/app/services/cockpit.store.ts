@@ -21,6 +21,19 @@ export interface SelectedPairContext {
   side?: 'CE' | 'PE';
 }
 
+export interface BatchHistoryEntry {
+  key: string;
+  label: string;
+  batch: number;
+  symbol?: string;
+  response: ScreenerBatchResponse;
+  timestamp: number;
+}
+
+const SESSION_BATCH_HISTORY_KEY = 'swingpilot_batch_history';
+const SESSION_RECENT_INSPECTED_KEY = 'swingpilot_recent_inspected';
+const MAX_RECENT_INSPECTED = 8;
+
 @Injectable({ providedIn: 'root' })
 export class CockpitStore {
   private readonly http = inject(HttpClient);
@@ -29,6 +42,9 @@ export class CockpitStore {
   readonly regime = signal<RegimeResponse | null>(null);
   readonly batchData = signal<ScreenerBatchResponse | null>(null);
   readonly activeBatch = signal<number>(0);
+  readonly activeHistoryKey = signal<string | null>(null);
+  readonly batchHistory = signal<BatchHistoryEntry[]>(this.readSessionBatchHistory());
+  readonly recentInspected = signal<string[]>(this.readSessionRecentInspected());
   readonly selectedTier = signal<6000 | 8000 | 10000>(6000);
   readonly selectedPair = signal<SelectedPairContext | null>(null);
   readonly setupEval = signal<SetupEvaluateResponse | null>(null);
@@ -106,6 +122,7 @@ export class CockpitStore {
       next: (res) => {
         this.batchData.set(res);
         this.loadingBatch.set(false);
+        this.recordBatchHistory(batch, symbol, res);
         const first = res.underlyings[0];
         if (first?.selected_tier && (first.selected_tier === 6000 || first.selected_tier === 8000 || first.selected_tier === 10000)) {
           this.selectedTier.set(first.selected_tier);
@@ -120,6 +137,25 @@ export class CockpitStore {
         this.errorMsg.set(err?.error?.detail || 'Failed to load option batch');
       },
     });
+  }
+
+  restoreBatchFromHistory(key: string): void {
+    const entry = this.batchHistory().find((item) => item.key === key);
+    if (!entry) return;
+    this.errorMsg.set(null);
+    this.activeBatch.set(entry.batch);
+    this.activeHistoryKey.set(entry.key);
+    this.batchData.set(entry.response);
+    const first = entry.response.underlyings[0];
+    if (first?.selected_tier && (first.selected_tier === 6000 || first.selected_tier === 8000 || first.selected_tier === 10000)) {
+      this.selectedTier.set(first.selected_tier);
+    }
+  }
+
+  refreshBatchFromHistory(key: string): void {
+    const entry = this.batchHistory().find((item) => item.key === key);
+    if (!entry) return;
+    this.loadBatch(entry.batch, entry.symbol);
   }
 
   private autoSelectBestPair(chain: UnderlyingChainBatch): void {
@@ -199,6 +235,7 @@ export class CockpitStore {
           strike: res.strike,
           side: res.side,
         });
+        this.recordRecentInspected(q);
         this.loadingSetup.set(false);
         if (!wasTriggered && res.lifecycle.state === 'ENTRY_TRIGGERED' && this.audioEnabled()) {
           this.playChime();
@@ -263,6 +300,76 @@ export class CockpitStore {
       });
     } catch {
       // Ignore Web Audio restrictions when tab is unfocused
+    }
+  }
+
+  private recordBatchHistory(batch: number, symbol: string | undefined, response: ScreenerBatchResponse): void {
+    const normalizedSymbol = symbol?.trim().toUpperCase() || undefined;
+    const underlyingNames = response.underlyings.map((u) => u.underlying).join(', ');
+    const key = normalizedSymbol ? `LOOKUP:${normalizedSymbol}` : `B${batch}`;
+    const label = normalizedSymbol
+      ? (underlyingNames || normalizedSymbol)
+      : (underlyingNames ? `B${batch}: ${underlyingNames}` : `B${batch}`);
+    const entry: BatchHistoryEntry = {
+      key,
+      label,
+      batch,
+      symbol: normalizedSymbol,
+      response,
+      timestamp: Date.now(),
+    };
+    const current = this.batchHistory();
+    const idx = current.findIndex((item) => item.key === key);
+    const updated = idx >= 0
+      ? current.map((item, i) => (i === idx ? entry : item))
+      : [...current, entry];
+    this.batchHistory.set(updated);
+    this.activeHistoryKey.set(key);
+    this.writeSessionStorage(SESSION_BATCH_HISTORY_KEY, updated);
+  }
+
+  private recordRecentInspected(query: string): void {
+    const normalized = query.trim().replace(/\s+/g, ' ').toUpperCase();
+    if (!normalized) return;
+    const updated = [
+      normalized,
+      ...this.recentInspected().filter((item) => item !== normalized),
+    ].slice(0, MAX_RECENT_INSPECTED);
+    this.recentInspected.set(updated);
+    this.writeSessionStorage(SESSION_RECENT_INSPECTED_KEY, updated);
+  }
+
+  private readSessionBatchHistory(): BatchHistoryEntry[] {
+    try {
+      if (typeof sessionStorage === 'undefined') return [];
+      const raw = sessionStorage.getItem(SESSION_BATCH_HISTORY_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private readSessionRecentInspected(): string[] {
+    try {
+      if (typeof sessionStorage === 'undefined') return [];
+      const raw = sessionStorage.getItem(SESSION_RECENT_INSPECTED_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_INSPECTED) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeSessionStorage(key: string, value: unknown): void {
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        sessionStorage.setItem(key, JSON.stringify(value));
+      }
+    } catch {
+      // Ignore storage quota or restricted context errors
     }
   }
 }
