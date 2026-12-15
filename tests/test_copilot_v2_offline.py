@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -231,6 +232,58 @@ class TestSymbolMasterSQLite(unittest.TestCase):
             self.assertEqual(len(meta.strikes), 11)
             self.assertEqual(meta.strikes[0], 1720.0)
             self.assertEqual(meta.strikes[-1], 1920.0)
+
+    def test_actual_symtoken_strikes_dividend_adjusted_and_paired(self) -> None:
+        """Verifies non-round dividend-adjusted strikes and 20-pt steps come from symtoken without synthetic/one-sided rows."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "mock_strikes.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE symtoken ("
+                "id INTEGER PRIMARY KEY, symbol TEXT, brsymbol TEXT, name TEXT, "
+                "exchange TEXT, brexchange TEXT, token TEXT, expiry TEXT, "
+                "strike REAL, lotsize INTEGER, instrumenttype TEXT, tick_size REAL, contract_value REAL)"
+            )
+            rows = []
+            # INFY dividend-adjusted strikes (1134..1254 step 20) + one-sided orphan strikes (1160 CE-only, 1180 PE-only)
+            for st in [1134, 1154, 1174, 1194, 1214, 1234, 1254]:
+                for side in ("CE", "PE"):
+                    rows.append((f"INFY29DEC26{st}{side}", f"NSE:INFY{st}{side}", "INFY", "NFO", "NFO", "1", "29-DEC-26", float(st), 400, side, 0.05, 0.0))
+            rows.append(("INFY29DEC261160CE", "NSE:INFY1160CE", "INFY", "NFO", "NFO", "1", "29-DEC-26", 1160.0, 400, "CE", 0.05, 0.0))
+            rows.append(("INFY29DEC261180PE", "NSE:INFY1180PE", "INFY", "NFO", "NFO", "1", "29-DEC-26", 1180.0, 400, "PE", 0.05, 0.0))
+
+            # ICICIBANK 20-point step strikes around spot 1660 (1560..1760)
+            for st in range(1540, 1800, 20):
+                for side in ("CE", "PE"):
+                    rows.append((f"ICICIBANK29DEC26{st}{side}", f"NSE:ICICIBANK{st}{side}", "ICICIBANK", "NFO", "NFO", "2", "29-DEC-26", float(st), 700, side, 0.05, 0.0))
+
+            conn.executemany(
+                "INSERT INTO symtoken (symbol, brsymbol, name, exchange, brexchange, token, expiry, strike, lotsize, instrumenttype, tick_size, contract_value) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+            conn.close()
+
+            svc = SymbolMasterService(db_path=db_path)
+            today = datetime.date(2026, 12, 14)
+
+            infy_meta = svc.get_chain_meta("INFY", spot=1192.0, today_ist=today)
+            self.assertIsNotNone(infy_meta)
+            self.assertEqual(infy_meta.strikes, [1134.0, 1154.0, 1174.0, 1194.0, 1214.0, 1234.0, 1254.0])
+            self.assertNotIn(1160.0, infy_meta.strikes)
+            self.assertNotIn(1180.0, infy_meta.strikes)
+            for st in infy_meta.strikes:
+                self.assertIn((st, "CE"), infy_meta.contracts)
+                self.assertIn((st, "PE"), infy_meta.contracts)
+
+            icici_meta = svc.get_chain_meta("ICICIBANK", spot=1660.0, today_ist=today)
+            self.assertIsNotNone(icici_meta)
+            self.assertEqual(icici_meta.strike_step, 20.0)
+            self.assertEqual(len(icici_meta.strikes), 11)
+            self.assertEqual(icici_meta.strikes[0], 1560.0)
+            self.assertEqual(icici_meta.strikes[5], 1660.0)
+            self.assertEqual(icici_meta.strikes[-1], 1760.0)
 
 
 class TestSingleFlightCache(unittest.TestCase):
@@ -489,6 +542,97 @@ class TestSetupGateAndRiskMath(unittest.TestCase):
             self.assertIsNotNone(dual_ext.pullback_plan)
             self.assertIsNotNone(dual_ext.continuation_plan)
             self.assertGreater(dual_ext.continuation_plan.entry_ref, 130.0)
+
+
+class TestScreenerBatchTwoStocks(unittest.TestCase):
+    def test_two_stock_batch_populates_both_underlyings_per_underlying_multiquotes(self) -> None:
+        from web_app.backend.routers import screener as screener_router
+        from web_app.backend.schemas import RankedStockSpot, RegimeResponse
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "mock_batch.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE symtoken ("
+                "id INTEGER PRIMARY KEY, symbol TEXT, brsymbol TEXT, name TEXT, "
+                "exchange TEXT, brexchange TEXT, token TEXT, expiry TEXT, "
+                "strike REAL, lotsize INTEGER, instrumenttype TEXT, tick_size REAL, contract_value REAL)"
+            )
+            rows = []
+            # Use future expiry relative to any today_ist
+            future_exp = (datetime.datetime.now(IST).date() + datetime.timedelta(days=15)).strftime("%d-%b-%y").upper()
+            for st in range(1094, 1314, 20):
+                for side in ("CE", "PE"):
+                    rows.append((f"INFY29DEC26{st}{side}", f"NSE:INFY{st}{side}", "INFY", "NFO", "NFO", "1", future_exp, float(st), 400, side, 0.05, 0.0))
+            for st in range(1560, 1780, 20):
+                for side in ("CE", "PE"):
+                    rows.append((f"ICICIBANK29DEC26{st}{side}", f"NSE:ICICIBANK{st}{side}", "ICICIBANK", "NFO", "NFO", "2", future_exp, float(st), 700, side, 0.05, 0.0))
+            conn.executemany(
+                "INSERT INTO symtoken (symbol, brsymbol, name, exchange, brexchange, token, expiry, strike, lotsize, instrumenttype, tick_size, contract_value) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+            conn.close()
+
+            local_cache = SingleFlightTTLCache()
+            local_sm = SymbolMasterService(db_path=db_path, cache=local_cache)
+            multiquote_calls: list[list[str]] = []
+
+            class _FakeBroker:
+                def is_rate_limited(self) -> bool:
+                    return False
+
+                def get_quote(self, sym: str, exch: str, **kwargs) -> dict:
+                    return {"ltp": 1194.0 if sym == "INFY" else 1660.0}
+
+                def get_multiquotes(self, symbols, exchange: str = "NSE") -> dict:
+                    names = [item["symbol"] if isinstance(item, dict) else str(item) for item in symbols]
+                    multiquote_calls.append(names)
+                    return {
+                        name: {"ltp": 12.5, "bid": 12.4, "ask": 12.6, "volume": 50000}
+                        for name in names
+                    }
+
+            fake_regime = RegimeResponse(
+                timestamp_ist=datetime.datetime.now(IST).isoformat(),
+                vix=14.0,
+                vix_regime="LOW_VOL_LE_16",
+                routing_mode="INDEX_AND_STOCKS",
+                indices=[],
+                ranked_stocks=[
+                    RankedStockSpot(symbol="INFY", exchange="NSE", ltp=1194.0, prev_close=1180.0, day_change_pct=1.19, abs_change_pct=1.19),
+                    RankedStockSpot(symbol="ICICIBANK", exchange="NSE", ltp=1660.0, prev_close=1640.0, day_change_pct=1.22, abs_change_pct=1.22),
+                ],
+                total_stock_batches=1,
+                cache_hit=False,
+            )
+
+            with (
+                patch.object(screener_router, "_cache", local_cache),
+                patch.object(screener_router, "_symbol_master", local_sm),
+                patch.object(screener_router, "_get_broker", return_value=_FakeBroker()),
+                patch.object(screener_router, "get_regime", return_value=fake_regime),
+                patch("web_app.backend.routers.screener.time.sleep") as mock_sleep,
+            ):
+                resp = screener_router.get_screener_batch(batch=1, symbol=None, tier=None)
+
+            self.assertEqual(len(resp.underlyings), 2)
+            self.assertEqual(resp.underlyings[0].underlying, "INFY")
+            self.assertEqual(resp.underlyings[1].underlying, "ICICIBANK")
+            # 1 multiquotes call per underlying (max 22 contracts each), with 0.15s pause between the 2 stocks
+            self.assertEqual(len(multiquote_calls), 2)
+            self.assertEqual(len(multiquote_calls[0]), 22)
+            self.assertEqual(len(multiquote_calls[1]), 22)
+            mock_sleep.assert_called_once_with(0.15)
+            # Both 1st and 2nd stock must have valid CE & PE quotes on every row
+            for chain in resp.underlyings:
+                self.assertEqual(len(chain.rows), 11)
+                for row in chain.rows:
+                    self.assertIsNotNone(row.ce)
+                    self.assertIsNotNone(row.pe)
+                    self.assertIsNotNone(row.ce.ltp)
+                    self.assertIsNotNone(row.pe.ltp)
 
 
 if __name__ == "__main__":

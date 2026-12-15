@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -23,6 +25,7 @@ from web_app.backend.services.screener import build_underlying_chain_batch
 from web_app.backend.services.symbol_master import SymbolMasterService
 
 router = APIRouter(prefix="/api/screener", tags=["screener"])
+logger = logging.getLogger(__name__)
 
 _cache = SingleFlightTTLCache[Any]()
 _symbol_master = SymbolMasterService(cache=_cache)
@@ -103,7 +106,9 @@ def get_screener_batch(
 
     def _load_batch() -> ScreenerBatchResponse:
         underlyings: list[UnderlyingChainBatch] = []
-        for sym in target_symbols:
+        for idx, sym in enumerate(target_symbols):
+            if idx > 0:
+                time.sleep(0.15)
             spot_exch = (
                 str(INDEX_SPECS[sym]["spot_exchange"])
                 if sym in INDEX_SPECS
@@ -122,10 +127,25 @@ def get_screener_batch(
                 {"symbol": opt_sym, "exchange": meta.exchange}
                 for opt_sym in meta.contracts.values()
             ]
-            raw_quotes: dict[str, dict[str, Any]] = {}
-            for i in range(0, len(req_syms), 12):
-                part = broker.get_multiquotes(req_syms[i : i + 12], exchange=meta.exchange) or {}
-                raw_quotes.update(part)
+            raw_quotes: dict[str, dict[str, Any]] = (
+                broker.get_multiquotes(req_syms, exchange=meta.exchange) or {}
+                if req_syms
+                else {}
+            )
+            missing_syms = [
+                r["symbol"]
+                for r in req_syms
+                if r["symbol"] not in raw_quotes and f"{meta.exchange}:{r['symbol']}" not in raw_quotes
+            ]
+            if missing_syms:
+                logger.warning(
+                    "Screener multiquotes partial response for %s (%s): missing %d/%d symbols: %s",
+                    sym,
+                    meta.exchange,
+                    len(missing_syms),
+                    len(req_syms),
+                    missing_syms[:10],
+                )
 
             chain = build_underlying_chain_batch(
                 meta=meta,

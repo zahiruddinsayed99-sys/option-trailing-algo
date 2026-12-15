@@ -195,13 +195,22 @@ class SymbolMasterService:
         if not contracts:
             return None
 
-        all_strikes = sorted({st for st, _ in contracts.keys()})
-        step = infer_strike_step(all_strikes, spot=spot)
-        _, window = select_atm_window(all_strikes, spot=spot, half_span=ATM_HALF_SPAN)
+        # Only include actual strikes from symtoken where both CE and PE contracts exist
+        paired_strikes = sorted(
+            st
+            for st in {s for s, _ in contracts.keys()}
+            if (st, "CE") in contracts and (st, "PE") in contracts
+        )
+        if not paired_strikes:
+            return None
+
+        step = infer_strike_step(paired_strikes, spot=spot)
+        _, window = select_atm_window(paired_strikes, spot=spot, half_span=ATM_HALF_SPAN)
+        window_set = set(window)
         window_contracts = {
             (st, side): sym
             for (st, side), sym in contracts.items()
-            if st in window
+            if st in window_set
         }
         return ExpiryChainMeta(
             name=u,
