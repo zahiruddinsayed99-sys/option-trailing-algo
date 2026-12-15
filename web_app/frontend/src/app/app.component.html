@@ -92,7 +92,7 @@
       </span>
       @if (store.selectedPair(); as pair) {
         <span class="badge badge-blue">
-          Selected: {{ pair.underlying }} {{ pair.strike }} (1 Lot = {{ pair.lotSize }})
+          Selected: {{ pair.underlying }} {{ pair.strike }}{{ pair.side ? (' ' + pair.side) : '' }} (1 Lot = {{ pair.lotSize }})
         </span>
       }
     </div>
@@ -127,22 +127,38 @@
             </thead>
             <tbody>
               @for (row of chain.rows; track row.strike) {
-                <tr
-                  class="clickable"
-                  [class.atm-row]="row.is_atm"
-                  (click)="onPickRow(chain, row.ce, row.pe, row.strike)"
-                >
-                  <td [class.dimmed]="!isInActiveTier(row.ce)">
+                <tr [class.atm-row]="row.is_atm">
+                  <td
+                    [class.cell-eligible]="isInActiveTier(row.ce)"
+                    [class.dimmed]="!isInActiveTier(row.ce)"
+                    [attr.title]="isInActiveTier(row.ce) ? ('Click to inspect ' + chain.underlying + ' ' + row.strike + ' CE') : null"
+                    (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'CE')"
+                  >
                     {{ row.ce?.ltp ?? '—' }}
                   </td>
-                  <td [class.dimmed]="!isInActiveTier(row.ce)">
+                  <td
+                    [class.cell-eligible]="isInActiveTier(row.ce)"
+                    [class.dimmed]="!isInActiveTier(row.ce)"
+                    [attr.title]="isInActiveTier(row.ce) ? ('Click to inspect ' + chain.underlying + ' ' + row.strike + ' CE') : null"
+                    (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'CE')"
+                  >
                     {{ row.ce?.lot_cost ? ('₹' + (row.ce!.lot_cost | number:'1.0-0')) : '—' }}
                   </td>
                   <td class="strike-col">{{ row.strike }}</td>
-                  <td [class.dimmed]="!isInActiveTier(row.pe)">
+                  <td
+                    [class.cell-eligible]="isInActiveTier(row.pe)"
+                    [class.dimmed]="!isInActiveTier(row.pe)"
+                    [attr.title]="isInActiveTier(row.pe) ? ('Click to inspect ' + chain.underlying + ' ' + row.strike + ' PE') : null"
+                    (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'PE')"
+                  >
                     {{ row.pe?.ltp ?? '—' }}
                   </td>
-                  <td [class.dimmed]="!isInActiveTier(row.pe)">
+                  <td
+                    [class.cell-eligible]="isInActiveTier(row.pe)"
+                    [class.dimmed]="!isInActiveTier(row.pe)"
+                    [attr.title]="isInActiveTier(row.pe) ? ('Click to inspect ' + chain.underlying + ' ' + row.strike + ' PE') : null"
+                    (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'PE')"
+                  >
                     {{ row.pe?.lot_cost ? ('₹' + (row.pe!.lot_cost | number:'1.0-0')) : '—' }}
                   </td>
                 </tr>

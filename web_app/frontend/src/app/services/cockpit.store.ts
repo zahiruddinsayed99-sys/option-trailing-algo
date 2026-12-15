@@ -18,6 +18,7 @@ export interface SelectedPairContext {
   peSymbol: string;
   lotSize: number;
   strike: number;
+  side?: 'CE' | 'PE';
 }
 
 @Injectable({ providedIn: 'root' })
@@ -173,6 +174,10 @@ export class CockpitStore {
   }
 
   inspectQuery(query: string): void {
+    this.inspectContract(query);
+  }
+
+  inspectContract(query: string): void {
     const q = query.trim();
     if (!q) return;
     const wasTriggered = this.isTriggered();
@@ -192,6 +197,7 @@ export class CockpitStore {
           peSymbol: res.pe_symbol,
           lotSize: res.lot_size,
           strike: res.strike,
+          side: res.side,
         });
         this.loadingSetup.set(false);
         if (!wasTriggered && res.lifecycle.state === 'ENTRY_TRIGGERED' && this.audioEnabled()) {

@@ -72,7 +72,33 @@ export class AppComponent implements OnInit {
   }
 
   onInspectSubmit(): void {
-    this.store.inspectQuery(this.inspectInput());
+    this.store.inspectContract(this.inspectInput());
+  }
+
+  onInspectSide(
+    chain: UnderlyingChainBatch,
+    ce: StrikeContractQuote | null,
+    pe: StrikeContractQuote | null,
+    strike: number,
+    side: 'CE' | 'PE',
+  ): void {
+    const target = side === 'CE' ? ce : pe;
+    if (!this.isInActiveTier(target)) return;
+
+    const query = `${chain.underlying} ${strike} ${side}`;
+    this.inspectInput.set(query);
+    this.store.selectedPair.set({
+      underlying: chain.underlying,
+      underlyingExchange:
+        chain.exchange === 'BFO' ? 'BSE_INDEX' : chain.underlying === 'NIFTY' ? 'NSE_INDEX' : 'NSE',
+      optionExchange: chain.exchange,
+      ceSymbol: ce?.symbol ?? '',
+      peSymbol: pe?.symbol ?? '',
+      lotSize: chain.lot_size,
+      strike,
+      side,
+    });
+    this.store.inspectContract(query);
   }
 
   onSelectTier(tier: 6000 | 8000 | 10000): void {

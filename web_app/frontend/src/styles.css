@@ -298,9 +298,22 @@ body {
   background: var(--atm-row-bg);
 }
 
-.chain-table tr.clickable:hover {
-  background: var(--row-hover-bg);
+.chain-table td.cell-eligible {
   cursor: pointer;
+  color: var(--text-primary);
+  font-weight: 600;
+  transition: background 0.15s, color 0.15s;
+}
+
+.chain-table td.cell-eligible:hover {
+  background: var(--blue-bg);
+  color: var(--blue-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.chain-table td.dimmed {
+  cursor: default;
 }
 
 .dimmed {
