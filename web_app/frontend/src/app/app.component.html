@@ -59,6 +59,13 @@
       >
         Chime: {{ store.audioEnabled() ? 'ON' : 'OFF' }}
       </button>
+      <button
+        class="btn"
+        (click)="toggleTheme()"
+        title="Toggle Dark / Light Theme"
+      >
+        Theme: {{ theme() === 'dark' ? 'Dark' : 'Light' }}
+      </button>
     </div>
   </header>
 

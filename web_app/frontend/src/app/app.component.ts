@@ -4,6 +4,8 @@ import { FormsModule } from '@angular/forms';
 import { CockpitStore } from './services/cockpit.store';
 import { StrikeContractQuote, UnderlyingChainBatch } from './models/cockpit.models';
 
+const THEME_STORAGE_KEY = 'swingpilot_theme';
+
 @Component({
   selector: 'app-root',
   standalone: true,
@@ -14,6 +16,7 @@ import { StrikeContractQuote, UnderlyingChainBatch } from './models/cockpit.mode
 export class AppComponent implements OnInit {
   readonly store = inject(CockpitStore);
 
+  theme = signal<'dark' | 'light'>(this.readStoredTheme());
   symbolSearch = signal('');
   inspectInput = signal('nifty 26000 ce');
   lateLtpInput = signal<number | null>(null);
@@ -29,8 +32,29 @@ export class AppComponent implements OnInit {
   ];
 
   ngOnInit(): void {
+    this.applyTheme(this.theme());
     this.store.loadHealth();
     this.store.loadRegime();
+  }
+
+  toggleTheme(): void {
+    const next: 'dark' | 'light' = this.theme() === 'dark' ? 'light' : 'dark';
+    this.theme.set(next);
+    this.applyTheme(next);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    }
+  }
+
+  private readStoredTheme(): 'dark' | 'light' {
+    if (typeof localStorage === 'undefined') return 'dark';
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'light' ? 'light' : 'dark';
+  }
+
+  private applyTheme(mode: 'dark' | 'light'): void {
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', mode);
+    }
   }
 
   onFindBatch(batch: number): void {
