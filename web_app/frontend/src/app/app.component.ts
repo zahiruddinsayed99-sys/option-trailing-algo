@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from '@ang
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { CockpitStore } from './services/cockpit.store';
+import { EodJournalComponent } from './eod-journal.component';
 import { HtfLevelsInfo, StrikeContractQuote, UnderlyingChainBatch } from './models/cockpit.models';
 
 const THEME_STORAGE_KEY = 'swingpilot_theme';
@@ -9,7 +10,7 @@ const THEME_STORAGE_KEY = 'swingpilot_theme';
 @Component({
   selector: 'app-root',
   standalone: true,
-  imports: [CommonModule, FormsModule],
+  imports: [CommonModule, FormsModule, EodJournalComponent],
   templateUrl: './app.component.html',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -17,6 +18,7 @@ export class AppComponent implements OnInit {
   readonly store = inject(CockpitStore);
 
   theme = signal<'dark' | 'light'>(this.readStoredTheme());
+  activeTab = signal<'cockpit' | 'journal'>('cockpit');
   symbolSearch = signal('');
   inspectInput = signal('nifty 26000 ce');
   lateLtpInput = signal<number | null>(null);

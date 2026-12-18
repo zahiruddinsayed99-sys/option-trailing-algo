@@ -35,6 +35,9 @@
         ></span>
       </div>
 
+      <button type="button" class="badge" [ngClass]="activeTab() === 'cockpit' ? 'badge-green' : ''" (click)="activeTab.set('cockpit')" style="cursor:pointer;">Cockpit</button>
+      <button type="button" class="badge" [ngClass]="activeTab() === 'journal' ? 'badge-green' : ''" (click)="activeTab.set('journal')" style="cursor:pointer;">EOD Journal</button>
+
       @if (store.health(); as h) {
         <span class="badge" [ngClass]="h.status === 'ok' ? 'badge-green' : 'badge-red'">
           OpenAlgo: {{ h.status === 'ok' ? 'UP (RO)' : 'DOWN' }}
@@ -112,6 +115,8 @@
       </button>
     </div>
   </header>
+
+  @if (activeTab() === 'cockpit') {
 
   @if (store.errorMsg(); as err) {
     <div class="error-bar">{{ err }}</div>
@@ -643,4 +648,8 @@
       }
     </section>
   </main>
+
+  } @else {
+    <app-eod-journal />
+  }
 </div>
