@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from web_app.backend.routers.screener import router as screener_router
 from web_app.backend.routers.setup import router as setup_router
+from web_app.backend.routers.journal import router as journal_router
 from web_app.backend.schemas import HealthResponse
 from web_app.backend.services.symbol_master import SymbolMasterService
 
@@ -26,6 +27,7 @@ app.add_middleware(
 
 app.include_router(screener_router)
 app.include_router(setup_router)
+app.include_router(journal_router)
 
 
 @app.get("/api/health", response_model=HealthResponse)
