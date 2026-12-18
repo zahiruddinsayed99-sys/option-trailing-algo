@@ -460,6 +460,29 @@
         }
       </div>
 
+      @if (store.setupEval(); as ev) {
+        @if (ev.conditions.length > 0) {
+          <div class="gate-summary">
+            <div class="gate-summary-row">
+              <span class="gate-summary-label">Gate Readiness</span>
+              <span
+                class="gate-summary-count"
+                [class.all-passed]="passedGatesCount(ev.conditions) === ev.conditions.length"
+              >
+                {{ passedGatesCount(ev.conditions) }} / {{ ev.conditions.length }} Gates Passed
+              </span>
+            </div>
+            <div class="gate-progress-track">
+              <div
+                class="gate-progress-fill"
+                [class.all-passed]="passedGatesCount(ev.conditions) === ev.conditions.length"
+                [style.width.%]="gateProgressPercent(ev.conditions)"
+              ></div>
+            </div>
+          </div>
+        }
+      }
+
       @if (store.isStaleBlocked()) {
         <div class="stale-banner">
           <span>STALE_BLOCKED — Quote feed is stale or missing; entry blocked</span>
@@ -477,11 +500,16 @@
       }
 
       @if (store.setupEval(); as ev) {
-        <div>
+        <div class="gate-cards">
           @for (cond of ev.conditions; track cond.name) {
-            <div class="kv-row">
-              <span>{{ cond.passed ? '✓' : '✕' }} {{ cond.name }}</span>
-              <span class="kv-label">{{ cond.detail }}</span>
+            <div class="gate-card" [class.gate-pass]="cond.passed" [class.gate-wait]="!cond.passed">
+              <div class="gate-card-header">
+                <span class="gate-card-title">{{ cond.name }}</span>
+                <span class="badge gate-badge" [ngClass]="cond.passed ? 'badge-green' : 'badge-amber'">
+                  {{ cond.passed ? 'PASS' : 'WAIT' }}
+                </span>
+              </div>
+              <div class="gate-card-detail">{{ cond.detail }}</div>
             </div>
           }
         </div>

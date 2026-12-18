@@ -160,6 +160,16 @@ export class AppComponent implements OnInit {
     return -1;
   }
 
+  passedGatesCount(conditions: ReadonlyArray<{ passed: boolean }> | null | undefined): number {
+    if (!conditions?.length) return 0;
+    return conditions.filter((c) => c.passed).length;
+  }
+
+  gateProgressPercent(conditions: ReadonlyArray<{ passed: boolean }> | null | undefined): number {
+    if (!conditions?.length) return 0;
+    return Math.round((this.passedGatesCount(conditions) / conditions.length) * 100);
+  }
+
   formatOi(oi: number | null | undefined): string {
     if (oi == null || !Number.isFinite(oi)) return '—';
     if (oi >= 100000) return `${(oi / 100000).toFixed(1)}L`;

@@ -563,6 +563,113 @@ body {
   border-color: var(--blue);
 }
 
+.gate-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gate-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.gate-summary-label {
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.gate-summary-count {
+  font-weight: 700;
+  color: var(--amber);
+}
+
+.gate-summary-count.all-passed {
+  color: var(--green);
+}
+
+.gate-progress-track {
+  height: 4px;
+  width: 100%;
+  background: var(--border-color);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.gate-progress-fill {
+  height: 100%;
+  background: var(--amber);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.gate-progress-fill.all-passed {
+  background: var(--green);
+}
+
+.gate-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gate-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  border-left-width: 3px;
+  border-radius: 7px;
+}
+
+.gate-card.gate-pass {
+  border-left-color: var(--green);
+}
+
+.gate-card.gate-wait {
+  border-left-color: var(--amber);
+}
+
+.gate-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gate-card-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.gate-badge {
+  padding: 1px 7px;
+  font-size: 10px;
+  letter-spacing: 0.3px;
+  flex-shrink: 0;
+}
+
+.gate-card-detail {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .trigger-banner {
   background: var(--green-bg);
   border: 1px solid var(--green);
