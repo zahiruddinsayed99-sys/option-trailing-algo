@@ -402,5 +402,62 @@ class TestSetupRouterV3Enrichment(unittest.TestCase):
         self.assertFalse(enriched.evaluation.gate_passed)
 
 
+class TestScreenerBatchPacingAndRetry(unittest.TestCase):
+    def test_multiquotes_retry_on_empty_and_transient_429_timeout(self) -> None:
+        from unittest.mock import patch
+        from web_app.backend.routers import screener as screener_router
+
+        req_syms = [{"symbol": "NIFTY26DEC24500CE", "exchange": "NFO"}]
+
+        class _EmptyThenSuccessBroker:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_multiquotes(self, symbols, exchange="NSE"):
+                self.calls += 1
+                if self.calls == 1:
+                    return []
+                return {"NIFTY26DEC24500CE": {"ltp": 120.0}}
+
+        b1 = _EmptyThenSuccessBroker()
+        with patch("web_app.backend.routers.screener.time.sleep") as mock_sleep:
+            res1 = screener_router._fetch_multiquotes_with_retry(b1, req_syms, "NFO", "NIFTY")
+        self.assertEqual(b1.calls, 2)
+        self.assertEqual(res1, {"NIFTY26DEC24500CE": {"ltp": 120.0}})
+        mock_sleep.assert_called_once_with(2.0)
+
+        class _TimeoutThenSuccessBroker:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_multiquotes(self, symbols, exchange="NSE"):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("HTTP 429 too many requests")
+                return {"NIFTY26DEC24500CE": {"ltp": 125.0}}
+
+        b2 = _TimeoutThenSuccessBroker()
+        with patch("web_app.backend.routers.screener.time.sleep") as mock_sleep:
+            res2 = screener_router._fetch_multiquotes_with_retry(b2, req_syms, "NFO", "NIFTY")
+        self.assertEqual(b2.calls, 2)
+        self.assertEqual(res2, {"NIFTY26DEC24500CE": {"ltp": 125.0}})
+        mock_sleep.assert_called_once_with(2.0)
+
+        class _AlwaysTimeoutBroker:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def get_multiquotes(self, symbols, exchange="NSE"):
+                self.calls += 1
+                raise TimeoutError("request timed out")
+
+        b3 = _AlwaysTimeoutBroker()
+        with patch("web_app.backend.routers.screener.time.sleep") as mock_sleep:
+            res3 = screener_router._fetch_multiquotes_with_retry(b3, req_syms, "NFO", "NIFTY")
+        self.assertEqual(b3.calls, 2)
+        self.assertEqual(res3, {})
+        mock_sleep.assert_called_once_with(2.0)
+
+
 if __name__ == "__main__":
     unittest.main()

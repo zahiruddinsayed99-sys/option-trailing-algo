@@ -620,11 +620,11 @@ class TestScreenerBatchTwoStocks(unittest.TestCase):
             self.assertEqual(len(resp.underlyings), 2)
             self.assertEqual(resp.underlyings[0].underlying, "INFY")
             self.assertEqual(resp.underlyings[1].underlying, "ICICIBANK")
-            # 1 multiquotes call per underlying (max 22 contracts each), with 0.15s pause between the 2 stocks
+            # 1 multiquotes call per underlying (max 22 contracts each), with 1.5s pause between the 2 stocks
             self.assertEqual(len(multiquote_calls), 2)
             self.assertEqual(len(multiquote_calls[0]), 22)
             self.assertEqual(len(multiquote_calls[1]), 22)
-            mock_sleep.assert_called_once_with(0.15)
+            mock_sleep.assert_called_once_with(1.5)
             # Both 1st and 2nd stock must have valid CE & PE quotes on every row
             for chain in resp.underlyings:
                 self.assertEqual(len(chain.rows), 11)

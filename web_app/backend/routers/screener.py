@@ -79,6 +79,62 @@ def get_regime() -> RegimeResponse:
     return res
 
 
+_INTER_UNDERLYING_PACING_SEC = 1.5
+_MULTIQUOTES_RETRY_BACKOFF_SEC = 2.0
+
+
+def _is_transient_multiquotes_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("429", "too many requests", "rate limit", "timeout", "timed out"))
+
+
+def _fetch_multiquotes_with_retry(
+    broker: Any,
+    req_syms: list[dict[str, str]],
+    exchange: str,
+    underlying: str,
+) -> dict[str, dict[str, Any]]:
+    if not req_syms:
+        return {}
+
+    for attempt in range(2):
+        try:
+            raw = broker.get_multiquotes(req_syms, exchange=exchange)
+            if isinstance(raw, dict) and raw:
+                return raw
+            if attempt == 0:
+                logger.warning(
+                    "Screener multiquotes returned empty for %s (%s); retrying once after %.1fs",
+                    underlying,
+                    exchange,
+                    _MULTIQUOTES_RETRY_BACKOFF_SEC,
+                )
+                time.sleep(_MULTIQUOTES_RETRY_BACKOFF_SEC)
+        except Exception as exc:
+            if not _is_transient_multiquotes_error(exc):
+                raise
+            if attempt == 0:
+                logger.warning(
+                    "Screener multiquotes transient error for %s (%s): %s; retrying once after %.1fs",
+                    underlying,
+                    exchange,
+                    exc,
+                    _MULTIQUOTES_RETRY_BACKOFF_SEC,
+                )
+                time.sleep(_MULTIQUOTES_RETRY_BACKOFF_SEC)
+            else:
+                logger.warning(
+                    "Screener multiquotes retry failed for %s (%s): %s; returning empty quotes",
+                    underlying,
+                    exchange,
+                    exc,
+                )
+                return {}
+    return {}
+
+
 @router.get("/batch", response_model=ScreenerBatchResponse)
 def get_screener_batch(
     batch: int = Query(0, ge=0),
@@ -108,7 +164,7 @@ def get_screener_batch(
         underlyings: list[UnderlyingChainBatch] = []
         for idx, sym in enumerate(target_symbols):
             if idx > 0:
-                time.sleep(0.15)
+                time.sleep(_INTER_UNDERLYING_PACING_SEC)
             spot_exch = (
                 str(INDEX_SPECS[sym]["spot_exchange"])
                 if sym in INDEX_SPECS
@@ -127,10 +183,11 @@ def get_screener_batch(
                 {"symbol": opt_sym, "exchange": meta.exchange}
                 for opt_sym in meta.contracts.values()
             ]
-            raw_quotes: dict[str, dict[str, Any]] = (
-                broker.get_multiquotes(req_syms, exchange=meta.exchange) or {}
-                if req_syms
-                else {}
+            raw_quotes = _fetch_multiquotes_with_retry(
+                broker=broker,
+                req_syms=req_syms,
+                exchange=meta.exchange,
+                underlying=sym,
             )
             missing_syms = [
                 r["symbol"]
