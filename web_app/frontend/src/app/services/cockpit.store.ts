@@ -115,11 +115,21 @@ export class CockpitStore {
     const lines: string[] = [];
     if (t) {
       lines.push(`SwingPilot V3.0 Trade Plan — ${t.symbol} (${t.side})`);
-      lines.push(`Qty: ${t.qty} (1 Lot) | Entry: ₹${t.entry_ref.toFixed(2)} | SL: ₹${t.stop_loss.toFixed(2)} (Max Risk: ₹${t.max_risk_inr.toFixed(2)})`);
+      lines.push(`Qty: ${t.qty} (1 Lot) | Entry: ₹${t.entry_ref.toFixed(2)} | SL: ₹${t.stop_loss.toFixed(2)} | Risk/Lot: ₹${t.max_risk_inr.toFixed(2)}`);
       lines.push(`Ticket Targets: +1R ₹${t.target_1r.toFixed(2)} | +2R ₹${t.target_2r.toFixed(2)}`);
     } else if (insp) {
       lines.push(`SwingPilot V3.0 Trade Plan — ${insp.selected_symbol} (${insp.side})`);
       lines.push(`Lifecycle: ${insp.lifecycle.state} | Lock: ${ev?.direction_lock ?? 'NONE'}`);
+      const plan = insp.dual_plan?.pullback_plan ?? insp.dual_plan?.continuation_plan ?? null;
+      const qtyLabel = insp.lot_size ? `${insp.lot_size} (1 Lot)` : '—';
+      if (plan) {
+        lines.push(
+          `Qty: ${qtyLabel} | Entry: ₹${plan.entry_ref.toFixed(2)} | SL: ₹${plan.stop_loss.toFixed(2)} | Risk/Lot: ₹${plan.max_risk_inr.toFixed(2)}`,
+        );
+      } else {
+        const ltpStr = insp.scorecard?.ltp != null ? `₹${insp.scorecard.ltp.toFixed(2)}` : '—';
+        lines.push(`Qty: ${qtyLabel} | Entry: ${ltpStr} | SL: — | Risk/Lot: —`);
+      }
     } else {
       return '';
     }
@@ -139,8 +149,11 @@ export class CockpitStore {
       );
     }
     if (greeks) {
+      const deltaStr = greeks.delta != null ? greeks.delta.toFixed(2) : '—';
+      const thetaStr = greeks.theta_per_hour != null ? greeks.theta_per_hour.toFixed(2) : '—';
+      const ivStr = greeks.iv != null ? `${(greeks.iv * 100).toFixed(2)}%` : '—';
       lines.push(
-        `Greeks: Δ ${greeks.delta ?? '—'} | Θ/hr ${greeks.theta_per_hour ?? '—'} | IV ${greeks.iv ?? '—'}%`,
+        `Greeks: Δ ${deltaStr} | Θ/hr ${thetaStr} | IV ${ivStr}`,
       );
     }
     if (htf) {
