@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, OnInit, inject, signal } from '@ang
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { CockpitStore } from './services/cockpit.store';
-import { StrikeContractQuote, UnderlyingChainBatch } from './models/cockpit.models';
+import { HtfLevelsInfo, StrikeContractQuote, UnderlyingChainBatch } from './models/cockpit.models';
 
 const THEME_STORAGE_KEY = 'swingpilot_theme';
 
@@ -145,18 +145,62 @@ export class AppComponent implements OnInit {
     const lc = this.store.inspectResult()?.lifecycle;
     const gatePassed = this.store.setupEval()?.gate_passed ?? false;
     if (lc) {
+      if (lc.state === 'STALE_BLOCKED') return -1;
       if (lc.state === 'RUNNING_PROFIT') {
         const r = lc.r_multiple ?? 0;
         if (r >= 3) return 5;
         return r >= 2 ? 4 : 3;
       }
-      if (lc.state === 'RUNNING_VIRTUAL' || lc.state === 'ENTRY_TRIGGERED') return 2;
-      if (lc.state === 'WAITING_FOR_ENTRY') return 1;
+      if (lc.state === 'RUNNING_VIRTUAL' || lc.state === 'ENTRY_TRIGGERED' || lc.state === 'TRIGGERED') return 2;
+      if (lc.state === 'WAITING_FOR_ENTRY' || lc.state === 'READY' || lc.state === 'WATCH_ZONE') return 1;
       if (lc.state === 'TREND_ALIGNED') return 0;
     }
     if (gatePassed) return 2;
     if ((this.store.setupEval()?.direction_lock ?? 'NONE') !== 'NONE') return 1;
     return -1;
+  }
+
+  formatOi(oi: number | null | undefined): string {
+    if (oi == null || !Number.isFinite(oi)) return '—';
+    if (oi >= 100000) return `${(oi / 100000).toFixed(1)}L`;
+    if (oi >= 1000) return `${(oi / 1000).toFixed(1)}K`;
+    return String(Math.round(oi));
+  }
+
+  formatDelta(delta: number | null | undefined): string {
+    if (delta == null || !Number.isFinite(delta)) return '—';
+    return delta.toFixed(2);
+  }
+
+  formatIv(iv: number | null | undefined): string {
+    if (iv == null || !Number.isFinite(iv)) return '—';
+    return `${(iv * 100).toFixed(2)}%`;
+  }
+
+  freshnessDotColor(status: string | undefined): string {
+    if (status === 'FRESH') return 'var(--green)';
+    if (status === 'STALE') return 'var(--amber)';
+    if (status === 'MISSING') return 'var(--red)';
+    return 'transparent';
+  }
+
+  isHtfAligned(htf: HtfLevelsInfo | null | undefined): boolean {
+    if (!htf) return false;
+    return Boolean(htf.htf_aligned ?? htf.aligned);
+  }
+
+  freshnessBadgeClass(status: string | undefined): string {
+    if (status === 'FRESH') return 'badge-green';
+    if (status === 'STALE') return 'badge-amber';
+    if (status === 'MISSING') return 'badge-red';
+    return 'badge-muted';
+  }
+
+  buyerRegimeBadgeClass(verdict: string | undefined): string {
+    if (verdict === 'FAVORABLE') return 'badge-green';
+    if (verdict === 'SELECTIVE') return 'badge-amber';
+    if (verdict === 'AVOID') return 'badge-red';
+    return 'badge-muted';
   }
 
   onCheckLateEntry(): void {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from web_app.backend.config import (
     BUDGET_TIERS_INR,
+    EST_ROUNDTRIP_CHARGES_RS,
     MAX_EXTENSION_PCT,
     MAX_SL_PCT,
     MIN_LATE_ENTRY_RR,
@@ -11,7 +12,9 @@ from web_app.backend.config import (
 )
 from web_app.backend.schemas import (
     DualEntryPlan,
+    DualHorizonTargets,
     EntryPlanOption,
+    HorizonTarget,
     LateEntryResponse,
     OrderTicket,
 )
@@ -192,3 +195,100 @@ def evaluate_late_entry(
         verdict="ACCEPTABLE",
         reason=f"Reward room intact (R:R={rr_ratio:.2f} to +2R @ {target_2r:.2f}, SL={late_sl:.2f}).",
     )
+
+
+def compute_post_friction_max_loss_rs(
+    entry: float,
+    sl: float,
+    qty: int,
+    roundtrip_charges_rs: float = EST_ROUNDTRIP_CHARGES_RS,
+) -> float:
+    """Computes post-friction max loss in INR: (entry - sl) * qty + EST_ROUNDTRIP_CHARGES_RS."""
+    raw_loss = max(0.0, (entry - sl) * qty)
+    return round(raw_loss + roundtrip_charges_rs, 2)
+
+
+def build_dual_horizon_targets(
+    entry: float,
+    sl: float,
+    delta: float | None = None,
+    theta_per_day: float | None = None,
+    dte: int | float | None = None,
+    ivp: float | None = None,
+    atr14: float | None = None,
+    nearest_sr: float | None = None,
+) -> DualHorizonTargets:
+    """Computes Intraday (+1R BE lock, +2R, +3R) and Short-Term (1-3d) option targets."""
+    if entry <= 0:
+        return DualHorizonTargets()
+
+    risk = max(entry - sl, entry * MIN_SL_PCT)
+    t1r = _round_tick(entry + risk)
+    t2r = _round_tick(entry + 2.0 * risk)
+    t3r = _round_tick(entry + 3.0 * risk)
+
+    sr_note = ""
+    if nearest_sr is not None and nearest_sr > entry:
+        if nearest_sr < t3r:
+            t3r = _round_tick(nearest_sr)
+            sr_note = f" | S/R cap @ {nearest_sr:.2f}"
+        if nearest_sr < t2r:
+            t2r = _round_tick(nearest_sr)
+            sr_note = f" | S/R cap @ {nearest_sr:.2f} (closer than +2R)"
+
+    intraday_rr = round((t2r - entry) / risk, 2) if risk > 0 else None
+    intraday_move_pct = round(((t2r - entry) / entry) * 100.0, 2)
+    intraday = HorizonTarget(
+        horizon="INTRADAY",
+        target_1r=t1r,
+        target_2r=t2r,
+        target_3r=t3r,
+        stop_loss=_round_tick(sl),
+        expected_move_pct=intraday_move_pct,
+        net_rr=intraday_rr,
+        enabled=True,
+        note=f"+1R ({t1r:.2f}) BE lock | +2R ({t2r:.2f}) | +3R ({t3r:.2f}){sr_note}",
+    )
+
+    dte_ok = dte is not None and float(dte) >= 5.0
+    ivp_ok = ivp is None or float(ivp) < 45.0
+    if not (dte_ok and ivp_ok):
+        reasons: list[str] = []
+        if not dte_ok:
+            reasons.append(f"DTE={dte} < 5")
+        if not ivp_ok:
+            reasons.append(f"IVP={ivp:.1f}% >= 45%" if ivp is not None else "IVP >= 45%")
+        short_term = HorizonTarget(
+            horizon="SHORT_TERM",
+            stop_loss=_round_tick(sl),
+            enabled=False,
+            note=f"Short-term (1-3d) disabled: {', '.join(reasons)}",
+        )
+        return DualHorizonTargets(intraday=intraday, short_term=short_term)
+
+    abs_delta = abs(delta) if delta is not None and abs(delta) > 0 else 0.5
+    theta_drag = abs(theta_per_day) if theta_per_day is not None else 0.0
+    atr_val = atr14 if atr14 is not None and atr14 > 0 else 0.0
+
+    proj_1d = max(0.0, atr_val * abs_delta - theta_drag)
+    proj_3d = max(0.0, (2.0 * atr_val) * abs_delta - (2.0 * theta_drag))
+    st_t1 = _round_tick(entry + (proj_1d if proj_1d > 0 else 1.5 * risk))
+    st_t2 = _round_tick(entry + (proj_3d if proj_3d > 0 else 3.0 * risk))
+    st_rr = round((st_t2 - entry) / risk, 2) if risk > 0 else None
+    st_move_pct = round(((st_t2 - entry) / entry) * 100.0, 2)
+
+    short_term = HorizonTarget(
+        horizon="SHORT_TERM",
+        target_1r=st_t1,
+        target_2r=st_t2,
+        stop_loss=_round_tick(sl),
+        expected_move_pct=st_move_pct,
+        net_rr=st_rr,
+        enabled=True,
+        note=(
+            f"1-3d swing enabled (DTE={dte}, IVP={ivp if ivp is not None else 'N/A'}): "
+            f"ATR*{abs_delta:.2f} - 1d theta ({theta_drag:.2f})"
+        ),
+    )
+
+    return DualHorizonTargets(intraday=intraday, short_term=short_term)

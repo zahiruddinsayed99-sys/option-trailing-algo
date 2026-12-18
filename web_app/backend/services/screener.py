@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+import datetime
+from typing import Any, Literal
 
 from web_app.backend.config import (
     BUDGET_TIERS_INR,
@@ -12,10 +13,13 @@ from web_app.backend.config import (
     STOCK_MAX_SPREAD_PCT,
 )
 from web_app.backend.schemas import (
+    OptionGreeksInfo,
     StrikeContractQuote,
     StrikeRow,
     UnderlyingChainBatch,
 )
+from web_app.backend.services.freshness import evaluate_freshness
+from web_app.backend.services.greeks import compute_option_greeks
 from web_app.backend.services.symbol_master import ExpiryChainMeta
 
 
@@ -27,6 +31,16 @@ def _compute_otm_pct(spot: float, strike: float, side: str) -> float:
     return max(0.0, ((spot - strike) / spot) * 100.0)
 
 
+def _safe_nonneg_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
 def evaluate_contract_quote(
     symbol: str,
     side: str,
@@ -35,6 +49,8 @@ def evaluate_contract_quote(
     lot_size: int,
     raw_quote: dict[str, Any] | None,
     is_stock: bool,
+    dte: float | None = None,
+    now_ist: datetime.datetime | None = None,
 ) -> StrikeContractQuote:
     """Evaluates a single CE/PE contract against liquidity, OTM, spread, and 6K/8K/10K tiers."""
     if not isinstance(raw_quote, dict):
@@ -44,7 +60,17 @@ def evaluate_contract_quote(
             strike=strike,
             liquid=False,
             reject_reason="Quote unavailable",
+            freshness=evaluate_freshness(None, now_ist=now_ist),
         )
+
+    quote_ts = (
+        raw_quote.get("timestamp")
+        or raw_quote.get("ts")
+        or raw_quote.get("last_trade_time")
+        or raw_quote.get("ltt")
+    )
+    freshness = evaluate_freshness(quote_ts, now_ist=now_ist)
+    oi = _safe_nonneg_float(raw_quote.get("oi") if raw_quote.get("oi") is not None else raw_quote.get("open_interest"))
 
     ltp = float(raw_quote.get("ltp") or raw_quote.get("last_price") or raw_quote.get("close") or 0.0)
     if ltp <= 0:
@@ -54,6 +80,8 @@ def evaluate_contract_quote(
             strike=strike,
             liquid=False,
             reject_reason="Invalid LTP",
+            oi=oi,
+            freshness=freshness,
         )
 
     raw_low = raw_quote.get("low") or raw_quote.get("day_low") or raw_quote.get("l")
@@ -88,6 +116,17 @@ def evaluate_contract_quote(
     tier_8k = liquid and lot_cost <= BUDGET_TIERS_INR[1]
     tier_10k = liquid and lot_cost <= BUDGET_TIERS_INR[2]
 
+    greeks: OptionGreeksInfo | None = None
+    if dte is not None and side in ("CE", "PE"):
+        opt_side: Literal["CE", "PE"] = "CE" if side == "CE" else "PE"
+        greeks = compute_option_greeks(
+            option_price=ltp,
+            spot=spot,
+            strike=strike,
+            dte=float(dte),
+            side=opt_side,
+        )
+
     return StrikeContractQuote(
         symbol=symbol,
         side=side,  # type: ignore[arg-type]
@@ -106,6 +145,9 @@ def evaluate_contract_quote(
         tier_10k=tier_10k,
         liquid=liquid,
         reject_reason=reject_reason,
+        oi=oi,
+        freshness=freshness,
+        greeks=greeks,
     )
 
 
@@ -140,6 +182,7 @@ def build_underlying_chain_batch(
     spot: float,
     raw_quotes: dict[str, dict[str, Any]],
     requested_tier: int | None = None,
+    now_ist: datetime.datetime | None = None,
 ) -> UnderlyingChainBatch:
     """Builds the 11-row ATM±5 chain with progressive <=6K -> <=8K -> <=10K waterfall."""
     is_stock = meta.name not in INDEX_SPECS
@@ -161,6 +204,8 @@ def build_underlying_chain_batch(
                 lot_size=meta.lot_size,
                 raw_quote=raw_quotes.get(ce_sym) or raw_quotes.get(f"{meta.exchange}:{ce_sym}"),
                 is_stock=is_stock,
+                dte=meta.dte,
+                now_ist=now_ist,
             )
             if ce_sym
             else None
@@ -174,6 +219,8 @@ def build_underlying_chain_batch(
                 lot_size=meta.lot_size,
                 raw_quote=raw_quotes.get(pe_sym) or raw_quotes.get(f"{meta.exchange}:{pe_sym}"),
                 is_stock=is_stock,
+                dte=meta.dte,
+                now_ist=now_ist,
             )
             if pe_sym
             else None

@@ -58,11 +58,33 @@ export class CockpitStore {
   readonly audioEnabled = signal(true);
   readonly showLateEntryDrawer = signal(false);
   readonly copiedToast = signal(false);
+  readonly copiedPlanToast = signal(false);
+
+  readonly activeFreshness = computed(
+    () => this.inspectResult()?.freshness ?? this.setupEval()?.freshness ?? null,
+  );
+
+  readonly activeGreeks = computed(
+    () => this.inspectResult()?.greeks ?? this.setupEval()?.greeks ?? null,
+  );
+
+  readonly activeHtfLevels = computed(
+    () => this.inspectResult()?.htf_levels ?? this.setupEval()?.htf_levels ?? null,
+  );
+
+  readonly activeDualTargets = computed(
+    () => this.inspectResult()?.dual_targets ?? this.setupEval()?.dual_targets ?? null,
+  );
+
+  readonly isStaleBlocked = computed(
+    () => this.inspectResult()?.lifecycle.state === 'STALE_BLOCKED',
+  );
 
   readonly isTriggered = computed(() => {
+    const lcState = this.inspectResult()?.lifecycle.state;
+    if (lcState === 'STALE_BLOCKED') return false;
     const evalState = this.setupEval()?.gate_passed ?? false;
-    const lifecycleState = this.inspectResult()?.lifecycle.state === 'ENTRY_TRIGGERED';
-    return evalState || lifecycleState;
+    return evalState || lcState === 'ENTRY_TRIGGERED' || lcState === 'TRIGGERED';
   });
 
   readonly activeTicket = computed(() => {
@@ -80,6 +102,53 @@ export class CockpitStore {
       `TARGET +1R: ₹${t.target_1r.toFixed(2)}`,
       `TARGET +2R: ₹${t.target_2r.toFixed(2)} (Lock +1R SL on Broker)`,
     ].join(' | ');
+  });
+
+  readonly copyableTradePlanText = computed(() => {
+    const t = this.activeTicket();
+    const insp = this.inspectResult();
+    const ev = this.setupEval();
+    const dual = this.activeDualTargets();
+    const htf = this.activeHtfLevels();
+    const greeks = this.activeGreeks();
+
+    const lines: string[] = [];
+    if (t) {
+      lines.push(`SwingPilot V3.0 Trade Plan — ${t.symbol} (${t.side})`);
+      lines.push(`Qty: ${t.qty} (1 Lot) | Entry: ₹${t.entry_ref.toFixed(2)} | SL: ₹${t.stop_loss.toFixed(2)} (Max Risk: ₹${t.max_risk_inr.toFixed(2)})`);
+      lines.push(`Ticket Targets: +1R ₹${t.target_1r.toFixed(2)} | +2R ₹${t.target_2r.toFixed(2)}`);
+    } else if (insp) {
+      lines.push(`SwingPilot V3.0 Trade Plan — ${insp.selected_symbol} (${insp.side})`);
+      lines.push(`Lifecycle: ${insp.lifecycle.state} | Lock: ${ev?.direction_lock ?? 'NONE'}`);
+    } else {
+      return '';
+    }
+
+    if (dual?.intraday) {
+      const i = dual.intraday;
+      lines.push(
+        `Intraday Targets: +1R ₹${i.target_1r ?? '—'} | +2R ₹${i.target_2r ?? '—'} | +3R ₹${i.target_3r ?? '—'}`,
+      );
+    }
+    if (dual?.short_term) {
+      const st = dual.short_term;
+      lines.push(
+        st.enabled
+          ? `Short-Term (1-3d): +1R ₹${st.target_1r ?? '—'} | +2R ₹${st.target_2r ?? '—'} | +3R ₹${st.target_3r ?? '—'}`
+          : `Short-Term (1-3d): Disabled (${st.note || 'N/A'})`,
+      );
+    }
+    if (greeks) {
+      lines.push(
+        `Greeks: Δ ${greeks.delta ?? '—'} | Θ/hr ${greeks.theta_per_hour ?? '—'} | IV ${greeks.iv ?? '—'}%`,
+      );
+    }
+    if (htf) {
+      lines.push(
+        `HTF Levels: PDH ${htf.pdh ?? '—'} / PDL ${htf.pdl ?? '—'} | ORH ${htf.orh ?? '—'} / ORL ${htf.orl ?? '—'} | Swing Inv ${htf.swing_invalidation ?? '—'}`,
+      );
+    }
+    return lines.join('\n');
   });
 
   loadHealth(): void {
@@ -279,6 +348,15 @@ export class CockpitStore {
     navigator.clipboard.writeText(txt).then(() => {
       this.copiedToast.set(true);
       setTimeout(() => this.copiedToast.set(false), 2000);
+    });
+  }
+
+  copyTradePlan(): void {
+    const txt = this.copyableTradePlanText();
+    if (!txt || !navigator?.clipboard) return;
+    navigator.clipboard.writeText(txt).then(() => {
+      this.copiedPlanToast.set(true);
+      setTimeout(() => this.copiedPlanToast.set(false), 2000);
     });
   }
 

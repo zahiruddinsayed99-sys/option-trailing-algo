@@ -25,6 +25,71 @@ export interface RankedStockSpot {
   abs_change_pct: number;
 }
 
+export interface IndexBuyerRegime {
+  score: number;
+  verdict: 'FAVORABLE' | 'SELECTIVE' | 'AVOID';
+  vix_score?: number;
+  breadth_score?: number;
+  session_score?: number;
+  dte_score?: number;
+  advances?: number;
+  declines?: number;
+  avg_abs_change_pct?: number;
+  session_window?: string;
+  reasons?: string[];
+}
+
+export interface FreshnessInfo {
+  status: 'FRESH' | 'STALE' | 'MISSING';
+  age_sec: number | null;
+  is_tradable: boolean;
+  quote_ts?: string | null;
+  reason?: string;
+}
+
+export interface OptionGreeksInfo {
+  delta: number | null;
+  gamma: number | null;
+  theta_per_day: number | null;
+  theta_per_hour: number | null;
+  vega: number | null;
+  iv: number | null;
+  ivp?: number | null;
+}
+
+export interface HtfLevelsInfo {
+  pdh: number | null;
+  pdl: number | null;
+  prev_close?: number | null;
+  orh: number | null;
+  orl: number | null;
+  ema9?: number | null;
+  ema21?: number | null;
+  vwap?: number | null;
+  rsi14?: number | null;
+  atr14?: number | null;
+  aligned?: boolean;
+  htf_aligned?: boolean;
+  swing_invalidation: number | null;
+}
+
+export interface HorizonTarget {
+  horizon: 'INTRADAY' | 'SHORT_TERM';
+  target_1r: number | null;
+  target_2r: number | null;
+  target_3r: number | null;
+  stop_loss: number | null;
+  expected_move_pct?: number | null;
+  net_rr?: number | null;
+  enabled: boolean;
+  note?: string;
+}
+
+export interface DualHorizonTargets {
+  intraday: HorizonTarget | null;
+  short_term: HorizonTarget | null;
+}
+
 export interface RegimeResponse {
   timestamp_ist: string;
   vix: number | null;
@@ -34,6 +99,7 @@ export interface RegimeResponse {
   ranked_stocks: RankedStockSpot[];
   total_stock_batches: number;
   cache_hit: boolean;
+  index_buyer_regime?: IndexBuyerRegime | null;
 }
 
 export interface StrikeContractQuote {
@@ -54,6 +120,9 @@ export interface StrikeContractQuote {
   tier_10k: boolean;
   liquid: boolean;
   reject_reason: string | null;
+  oi?: number | null;
+  freshness?: FreshnessInfo | null;
+  greeks?: OptionGreeksInfo | null;
 }
 
 export interface StrikeRow {
@@ -133,6 +202,10 @@ export interface SetupEvaluateResponse {
   gate_passed: boolean;
   conditions: GateCondition[];
   ticket: OrderTicket | null;
+  freshness?: FreshnessInfo | null;
+  greeks?: OptionGreeksInfo | null;
+  htf_levels?: HtfLevelsInfo | null;
+  dual_targets?: DualHorizonTargets | null;
 }
 
 export type LifecycleState =
@@ -142,7 +215,14 @@ export type LifecycleState =
   | 'ENTRY_TRIGGERED'
   | 'RUNNING_VIRTUAL'
   | 'RUNNING_PROFIT'
-  | 'SL_HIT';
+  | 'SL_HIT'
+  | 'WATCH_ZONE'
+  | 'READY'
+  | 'TRIGGERED'
+  | 'MISSED'
+  | 'INVALIDATED'
+  | 'EXPIRED'
+  | 'STALE_BLOCKED';
 
 export interface VirtualLifecycle {
   state: LifecycleState;
@@ -206,6 +286,10 @@ export interface SetupInspectResponse {
   lifecycle: VirtualLifecycle;
   dual_plan: DualEntryPlan;
   evaluation: SetupEvaluateResponse;
+  freshness?: FreshnessInfo | null;
+  greeks?: OptionGreeksInfo | null;
+  htf_levels?: HtfLevelsInfo | null;
+  dual_targets?: DualHorizonTargets | null;
 }
 
 export interface LateEntryResponse {

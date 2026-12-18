@@ -2,7 +2,38 @@
   <!-- TOP REGIME & HEALTH BAR -->
   <header class="topbar">
     <div class="brand-group">
-      <span class="brand-title">SwingPilot V2.4 Cockpit</span>
+      <div class="brand-mark">
+        <svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M3 15.5L8.5 10L12.5 13.5L21 5"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M15.5 5H21V10.5"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M3 19.5C7.5 17 13 16 21 16"
+            stroke="currentColor"
+            stroke-opacity="0.45"
+            stroke-width="1.6"
+            stroke-linecap="round"
+          />
+        </svg>
+        <span class="brand-title">SwingPilot</span>
+        <span class="version-pill">V3.0</span>
+        <span
+          class="live-dot"
+          [class.down]="store.health() && store.health()!.status !== 'ok'"
+          [title]="store.health()?.status === 'ok' ? 'Live Feed Connected' : 'Feed Status'"
+        ></span>
+      </div>
 
       @if (store.health(); as h) {
         <span class="badge" [ngClass]="h.status === 'ok' ? 'badge-green' : 'badge-red'">
@@ -12,16 +43,29 @@
 
       @if (store.regime(); as reg) {
         <span
-          class="badge"
+          class="badge tabular-nums"
           [ngClass]="reg.vix_regime === 'LOW_VOL_LE_16' ? 'badge-green' : 'badge-amber'"
         >
           India VIX: {{ reg.vix ?? 'N/A' }}
           ({{ reg.vix_regime === 'LOW_VOL_LE_16' ? '<= 16' : '> 16' }})
         </span>
 
+        @if (reg.index_buyer_regime; as ibr) {
+          <span
+            class="regime-gauge-badge"
+            [ngClass]="buyerRegimeBadgeClass(ibr.verdict)"
+            [title]="ibr.reasons?.join(' · ') || ('Index Buyer Regime: ' + ibr.verdict)"
+          >
+            <span>Buyer: {{ ibr.verdict }} ({{ ibr.score }}/100)</span>
+            <span class="regime-gauge-track" aria-hidden="true">
+              <span class="regime-gauge-fill" [style.width.%]="ibr.score"></span>
+            </span>
+          </span>
+        }
+
         @for (idx of reg.indices; track idx.symbol) {
           <span
-            class="badge"
+            class="badge tabular-nums"
             [ngClass]="idx.blocked ? 'badge-red' : idx.eligible ? 'badge-blue' : 'badge-muted'"
             [title]="idx.reason"
           >
@@ -168,9 +212,11 @@
               <tr>
                 <th>CE LTP</th>
                 <th>1-Lot ₹</th>
+                <th>OI / Δ</th>
                 <th class="strike-col">Strike</th>
                 <th>PE LTP</th>
                 <th>1-Lot ₹</th>
+                <th>OI / Δ</th>
               </tr>
             </thead>
             <tbody>
@@ -183,6 +229,13 @@
                     (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'CE')"
                   >
                     {{ row.ce?.ltp ?? '—' }}
+                    @if (row.ce?.freshness; as fr) {
+                      <span
+                        class="freshness-dot"
+                        [style.background]="freshnessDotColor(fr.status)"
+                        [title]="fr.status + (fr.age_sec != null ? (' (' + fr.age_sec + 's)') : '')"
+                      ></span>
+                    }
                   </td>
                   <td
                     [class.cell-eligible]="isInActiveTier(row.ce)"
@@ -192,6 +245,10 @@
                   >
                     {{ row.ce?.lot_cost ? ('₹' + (row.ce!.lot_cost | number:'1.0-0')) : '—' }}
                   </td>
+                  <td [class.dimmed]="!isInActiveTier(row.ce)">
+                    <span>{{ formatOi(row.ce?.oi) }}</span>
+                    <span class="sub-meta">Δ {{ formatDelta(row.ce?.greeks?.delta) }}</span>
+                  </td>
                   <td class="strike-col">{{ row.strike }}</td>
                   <td
                     [class.cell-eligible]="isInActiveTier(row.pe)"
@@ -200,6 +257,13 @@
                     (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'PE')"
                   >
                     {{ row.pe?.ltp ?? '—' }}
+                    @if (row.pe?.freshness; as fr) {
+                      <span
+                        class="freshness-dot"
+                        [style.background]="freshnessDotColor(fr.status)"
+                        [title]="fr.status + (fr.age_sec != null ? (' (' + fr.age_sec + 's)') : '')"
+                      ></span>
+                    }
                   </td>
                   <td
                     [class.cell-eligible]="isInActiveTier(row.pe)"
@@ -208,6 +272,10 @@
                     (click)="onInspectSide(chain, row.ce, row.pe, row.strike, 'PE')"
                   >
                     {{ row.pe?.lot_cost ? ('₹' + (row.pe!.lot_cost | number:'1.0-0')) : '—' }}
+                  </td>
+                  <td [class.dimmed]="!isInActiveTier(row.pe)">
+                    <span>{{ formatOi(row.pe?.oi) }}</span>
+                    <span class="sub-meta">Δ {{ formatDelta(row.pe?.greeks?.delta) }}</span>
                   </td>
                 </tr>
               }
@@ -253,7 +321,7 @@
       </div>
 
       @if (store.setupEval(); as ev) {
-        <div class="compare-grid">
+        <div class="compare-grid tabular-nums">
           <div
             class="side-box"
             [class.locked]="ev.direction_lock === 'CE'"
@@ -293,8 +361,63 @@
         <div class="kv-label">{{ ev.lock_reason }}</div>
       }
 
+      @if (store.activeGreeks() || store.activeFreshness()) {
+        <div class="telemetry-strip">
+          <div class="telemetry-cell">
+            <span class="telemetry-label">Delta (Δ)</span>
+            <span class="telemetry-val">{{ formatDelta(store.activeGreeks()?.delta) }}</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">Theta / hr</span>
+            <span class="telemetry-val">
+              {{ store.activeGreeks()?.theta_per_hour != null ? (store.activeGreeks()!.theta_per_hour | number:'1.2-2') : '—' }}
+            </span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">IV</span>
+            <span class="telemetry-val">{{ formatIv(store.activeGreeks()?.iv) }}</span>
+          </div>
+          <div class="telemetry-cell">
+            <span class="telemetry-label">Freshness</span>
+            @if (store.activeFreshness(); as fr) {
+              <span class="badge" [ngClass]="freshnessBadgeClass(fr.status)">
+                {{ fr.status }}{{ fr.age_sec != null ? (' ' + (fr.age_sec | number:'1.0-0') + 's') : '' }}
+              </span>
+            } @else {
+              <span class="telemetry-val">—</span>
+            }
+          </div>
+        </div>
+      }
+
+      @if (store.activeHtfLevels(); as htf) {
+        <div class="levels-box">
+          <div class="kv-row">
+            <strong>Auto S/R Levels</strong>
+            <span
+              class="badge"
+              [ngClass]="isHtfAligned(htf) ? 'badge-green' : 'badge-muted'"
+            >
+              15m HTF {{ isHtfAligned(htf) ? 'Aligned' : 'Unaligned' }}
+            </span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-label">PDH / PDL</span>
+            <span>{{ htf.pdh ?? '—' }} / {{ htf.pdl ?? '—' }}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-label">15m ORH / ORL</span>
+            <span>{{ htf.orh ?? '—' }} / {{ htf.orl ?? '—' }}</span>
+          </div>
+          <div class="kv-row">
+            <span class="kv-label">Swing Invalidation</span>
+            <span>{{ htf.swing_invalidation ?? '—' }}</span>
+          </div>
+        </div>
+      }
+
       @if (store.inspectResult(); as insp) {
-        <div class="drawer">
+        <div class="drawer tabular-nums">
           <div class="kv-row">
             <strong>Dual Entry Plan ({{ insp.selected_symbol }})</strong>
             <span class="badge badge-blue">{{ insp.lifecycle.state }}</span>
@@ -337,6 +460,15 @@
         }
       </div>
 
+      @if (store.isStaleBlocked()) {
+        <div class="stale-banner">
+          <span>STALE_BLOCKED — Quote feed is stale or missing; entry blocked</span>
+          @if (store.activeFreshness(); as fr) {
+            <span>{{ fr.status }}{{ fr.age_sec != null ? (' (' + (fr.age_sec | number:'1.0-0') + 's)') : '' }}</span>
+          }
+        </div>
+      }
+
       @if (store.isTriggered()) {
         <div class="trigger-banner">
           <span>ENTRY TRIGGERED — 4/4 GATE PASSED</span>
@@ -355,6 +487,71 @@
         </div>
       }
 
+      @if (store.activeDualTargets(); as dt) {
+        <div class="targets-grid">
+          <div class="target-card" [class.disabled]="dt.intraday && !dt.intraday.enabled">
+            <div class="kv-row">
+              <strong>Intraday</strong>
+              @if (dt.intraday?.net_rr != null) {
+                <span class="badge badge-blue">R:R {{ dt.intraday!.net_rr }}</span>
+              }
+            </div>
+            @if (dt.intraday; as intra) {
+              <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; white-space: nowrap;">
+                <div>
+                  <span class="sub-meta">+1R</span>
+                  <span>₹{{ intra.target_1r ?? '—' }}</span>
+                </div>
+                <div>
+                  <span class="sub-meta">+2R</span>
+                  <span>₹{{ intra.target_2r ?? '—' }}</span>
+                </div>
+                <div>
+                  <span class="sub-meta">+3R</span>
+                  <span>₹{{ intra.target_3r ?? '—' }}</span>
+                </div>
+              </div>
+              @if (!intra.enabled && intra.note) {
+                <span class="sub-meta">{{ intra.note }}</span>
+              }
+            } @else {
+              <span class="kv-label">—</span>
+            }
+          </div>
+
+          <div class="target-card" [class.disabled]="!dt.short_term || !dt.short_term.enabled">
+            <div class="kv-row">
+              <strong>Short-Term (1–3d)</strong>
+              <span class="badge" [ngClass]="dt.short_term?.enabled ? 'badge-green' : 'badge-muted'">
+                {{ dt.short_term?.enabled ? 'ACTIVE' : 'OFF' }}
+              </span>
+            </div>
+            @if (dt.short_term; as st) {
+              @if (st.enabled) {
+                <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; white-space: nowrap;">
+                  <div>
+                    <span class="sub-meta">+1R</span>
+                    <span>₹{{ st.target_1r ?? '—' }}</span>
+                  </div>
+                  <div>
+                    <span class="sub-meta">+2R</span>
+                    <span>₹{{ st.target_2r ?? '—' }}</span>
+                  </div>
+                  <div>
+                    <span class="sub-meta">+3R</span>
+                    <span>₹{{ st.target_3r ?? '—' }}</span>
+                  </div>
+                </div>
+              } @else {
+                <span class="sub-meta">{{ st.note || 'Disabled for current DTE / regime' }}</span>
+              }
+            } @else {
+              <span class="kv-label">—</span>
+            }
+          </div>
+        </div>
+      }
+
       @if (store.activeTicket(); as t) {
         <div class="ticket-box">
           <div class="kv-row"><strong>{{ t.symbol }} ({{ t.side }})</strong><span>Qty: {{ t.qty }} (1 Lot)</span></div>
@@ -366,6 +563,9 @@
             <button class="btn btn-green" (click)="store.copyTicket()">
               {{ store.copiedToast() ? 'Copied!' : 'Copy Ticket' }}
             </button>
+            <button class="btn btn-primary" (click)="store.copyTradePlan()">
+              {{ store.copiedPlanToast() ? 'Plan Copied!' : 'Copy Trade Plan' }}
+            </button>
             <button
               class="btn"
               (click)="store.showLateEntryDrawer.set(!store.showLateEntryDrawer())"
@@ -373,6 +573,12 @@
               Check Late-Entry Eligibility
             </button>
           </div>
+        </div>
+      } @else if (store.copyableTradePlanText()) {
+        <div class="controls-group">
+          <button class="btn btn-primary" (click)="store.copyTradePlan()">
+            {{ store.copiedPlanToast() ? 'Plan Copied!' : 'Copy Trade Plan' }}
+          </button>
         </div>
       }
 

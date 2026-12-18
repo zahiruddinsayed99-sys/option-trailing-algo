@@ -46,6 +46,31 @@ class RankedStockSpot(BaseModel):
     abs_change_pct: float = 0.0
 
 
+class IndexBuyerRegime(BaseModel):
+    score: int = 0
+    verdict: Literal["FAVORABLE", "SELECTIVE", "AVOID"] = "AVOID"
+    vix_score: int = 0
+    breadth_score: int = 0
+    session_score: int = 0
+    dte_score: int = 0
+    advances: int = 0
+    declines: int = 0
+    avg_abs_change_pct: float = 0.0
+    session_window: str = ""
+    reasons: list[str] = Field(default_factory=list)
+
+
+class StockBuyerScore(BaseModel):
+    score: int = 0
+    verdict: Literal["FAVORABLE", "SELECTIVE", "AVOID"] = "AVOID"
+    rvol_score: int = 0
+    ivp_score: int = 0
+    spread_score: int = 0
+    dte_score: int = 0
+    htf_score: int = 0
+    reasons: list[str] = Field(default_factory=list)
+
+
 class RegimeResponse(BaseModel):
     timestamp_ist: str
     vix: float | None = None
@@ -59,6 +84,7 @@ class RegimeResponse(BaseModel):
     ranked_stocks: list[RankedStockSpot] = Field(default_factory=list)
     total_stock_batches: int = 0
     cache_hit: bool = False
+    index_buyer_regime: IndexBuyerRegime | None = None
 
 
 class StrikeContractQuote(BaseModel):
@@ -79,6 +105,9 @@ class StrikeContractQuote(BaseModel):
     tier_10k: bool = False
     liquid: bool = False
     reject_reason: str | None = None
+    oi: float | None = None
+    freshness: FreshnessInfo | None = None
+    greeks: OptionGreeksInfo | None = None
 
 
 class StrikeRow(BaseModel):
@@ -168,6 +197,10 @@ class SetupEvaluateResponse(BaseModel):
     gate_passed: bool = False
     conditions: list[GateCondition] = Field(default_factory=list)
     ticket: OrderTicket | None = None
+    freshness: FreshnessInfo | None = None
+    greeks: OptionGreeksInfo | None = None
+    htf_levels: HtfLevelsInfo | None = None
+    dual_targets: DualHorizonTargets | None = None
 
 
 class LateEntryRequest(BaseModel):
@@ -202,7 +235,65 @@ LifecycleState = Literal[
     "RUNNING_VIRTUAL",
     "RUNNING_PROFIT",
     "SL_HIT",
+    # V3.0 lifecycle states
+    "WATCH_ZONE",
+    "READY",
+    "TRIGGERED",
+    "MISSED",
+    "INVALIDATED",
+    "EXPIRED",
+    "STALE_BLOCKED",
 ]
+
+
+class FreshnessInfo(BaseModel):
+    status: Literal["FRESH", "STALE", "MISSING"] = "MISSING"
+    age_sec: float | None = None
+    is_tradable: bool = False
+    quote_ts: str | None = None
+    reason: str = ""
+
+
+class OptionGreeksInfo(BaseModel):
+    delta: float | None = None
+    gamma: float | None = None
+    theta_per_day: float | None = None
+    theta_per_hour: float | None = None
+    vega: float | None = None
+    iv: float | None = None
+    ivp: float | None = None
+
+
+class HtfLevelsInfo(BaseModel):
+    pdh: float | None = None
+    pdl: float | None = None
+    prev_close: float | None = None
+    orh: float | None = None
+    orl: float | None = None
+    ema9: float | None = None
+    ema21: float | None = None
+    vwap: float | None = None
+    rsi14: float | None = None
+    atr14: float | None = None
+    aligned: bool = False
+    swing_invalidation: float | None = None
+
+
+class HorizonTarget(BaseModel):
+    horizon: Literal["INTRADAY", "SHORT_TERM"]
+    target_1r: float | None = None
+    target_2r: float | None = None
+    target_3r: float | None = None
+    stop_loss: float | None = None
+    expected_move_pct: float | None = None
+    net_rr: float | None = None
+    enabled: bool = True
+    note: str = ""
+
+
+class DualHorizonTargets(BaseModel):
+    intraday: HorizonTarget | None = None
+    short_term: HorizonTarget | None = None
 
 
 class VirtualLifecycle(BaseModel):
@@ -267,6 +358,10 @@ class SetupInspectResponse(BaseModel):
     lifecycle: VirtualLifecycle
     dual_plan: DualEntryPlan
     evaluation: SetupEvaluateResponse
+    freshness: FreshnessInfo | None = None
+    greeks: OptionGreeksInfo | None = None
+    htf_levels: HtfLevelsInfo | None = None
+    dual_targets: DualHorizonTargets | None = None
 
 
 class ShadowReplayRequest(BaseModel):
@@ -294,3 +389,15 @@ class ShadowReplayResponse(BaseModel):
     events: list[ShadowReplayEvent] = Field(default_factory=list)
     total_bars: int = 0
     triggered_count: int = 0
+
+
+for _model in (
+    StrikeContractQuote,
+    StrikeRow,
+    UnderlyingChainBatch,
+    ScreenerBatchResponse,
+    SetupEvaluateResponse,
+    SetupInspectResponse,
+):
+    if hasattr(_model, "model_rebuild"):
+        _model.model_rebuild()
