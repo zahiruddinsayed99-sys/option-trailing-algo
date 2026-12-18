@@ -6,3 +6,9 @@ __pycache__/
 *.bak
 config_local.py
 daily_targets.json
+logs/today_eod_raw.txt
+logs/eod_archive/
+logs/archive/
+backups/
+logs/*.json
+logs/*.jsonl

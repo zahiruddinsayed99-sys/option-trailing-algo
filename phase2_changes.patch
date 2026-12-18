@@ -1,0 +1,2566 @@
+diff --git a/config.py b/config.py
+index a6327ca..9fe463a 100644
+--- a/config.py
++++ b/config.py
+@@ -113,6 +113,10 @@ EQUITY_PDH_PDL_CACHE_PATH = os.path.join(_REPO_DIR, "logs", "equity_pdh_pdl_cach
+ EQUITY_STATE_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_state.json")
+ MARKET_REGIME_STATE_PATH = os.path.join(_REPO_DIR, "logs", "market_regime_state.json")
+ EQUITY_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "equity_sweep_telemetry.jsonl")
++V3_TELEMETRY_PATH = os.path.join(_REPO_DIR, "logs", "v3_telemetry.jsonl")
++OPTIONS_ENABLE_MIDDAY_REASSESSMENT = (
++    os.getenv("OPTIONS_ENABLE_MIDDAY_REASSESSMENT", "FALSE").upper() == "TRUE"
++)
+ 
+ MARKET_TREND_THRESHOLD_PCT = float(os.getenv("MARKET_TREND_THRESHOLD_PCT", "0.30"))
+ STOCK_MIN_MOVE_PCT = float(os.getenv("STOCK_MIN_MOVE_PCT", "0.80"))
+diff --git a/engines/liquidity_vwap/engine.py b/engines/liquidity_vwap/engine.py
+index 83518d5..52e0f94 100644
+--- a/engines/liquidity_vwap/engine.py
++++ b/engines/liquidity_vwap/engine.py
+@@ -12,6 +12,8 @@ if REPO_ROOT not in sys.path:
+ 
+ import broker_adapter as root_broker_adapter
+ import config as root_config
++from engines.common.feed_health import _verify_protective_exit, is_cross_process_rate_limited
++from engines.common.lifecycle import IST, EnginePhase, EngineSubstate, TelemetryWriter
+ from engines.liquidity_vwap.liquidity_tracker import LiquidityTracker
+ from engines.liquidity_vwap.models import (
+     ActiveSweep,
+@@ -80,6 +82,12 @@ class SharedBrokerBridge:
+                 if exp:
+                     dte = (exp - ref_today).days
+                     if dte >= self.cfg.min_dte:
++                        self.cfg.lot_sizes[idx] = root_config.get_lot_size(
++                            idx,
++                            expiry_date=exp,
++                            db_lotsize=self.cfg.lot_sizes.get(idx),
++                            ref_today=ref_today,
++                        )
+                         return idx, exp, dte
+             raise ValueError(f"No supported index meets MIN_DTE >= {self.cfg.min_dte} on {ref_today}")
+ 
+@@ -96,8 +104,9 @@ class SharedBrokerBridge:
+                 chosen = eligible[0] if eligible else (exps[0] if exps else None)
+                 if chosen:
+                     exp_dt, _, lot = chosen
+-                    if lot > 0:
+-                        self.cfg.lot_sizes[pref] = int(lot)
++                    self.cfg.lot_sizes[pref] = root_config.get_lot_size(
++                        pref, expiry_date=exp_dt, db_lotsize=lot, ref_today=ref_today
++                    )
+                     return pref, exp_dt, (exp_dt - ref_today).days
+ 
+         if self.cfg.auto_index_rotation and os.path.isfile(strike_screener.OPENALGO_DB_PATH):
+@@ -110,7 +119,11 @@ class SharedBrokerBridge:
+             exp_dt = resolved.get("expiry_date")
+             dte = resolved.get("dte")
+             lot = int(resolved.get("lot_size") or 0)
+-            if lot > 0:
++            if exp_dt is not None:
++                self.cfg.lot_sizes[idx] = root_config.get_lot_size(
++                    idx, expiry_date=exp_dt, db_lotsize=lot, ref_today=ref_today
++                )
++            elif lot > 0:
+                 self.cfg.lot_sizes[idx] = lot
+             if exp_dt is not None and dte is not None:
+                 return idx, exp_dt, int(dte)
+@@ -363,10 +376,54 @@ class SharedBrokerBridge:
+     def is_rate_limited(self) -> bool:
+         if self.offline_sim or self.root_broker is None:
+             return False
++        if getattr(self.root_broker, "mode", "").upper() != "SIMULATION" and is_cross_process_rate_limited():
++            return True
+         if hasattr(self.root_broker, "is_rate_limited"):
+             return bool(self.root_broker.is_rate_limited())
+         return False
+ 
++    def get_orderbook(self) -> Optional[List[Dict]]:
++        if self.offline_sim or self.root_broker is None or not hasattr(self.root_broker, "get_orderbook"):
++            return None
++        with self._rest_lock:
++            self._respect_rest_cooldown()
++            return self.root_broker.get_orderbook()
++
++    def get_positions(self) -> Optional[List[Dict]]:
++        if self.offline_sim or self.root_broker is None or not hasattr(self.root_broker, "get_positions"):
++            return None
++        with self._rest_lock:
++            self._respect_rest_cooldown()
++            return self.root_broker.get_positions()
++
++    def cancel_order(self, orderid: str) -> Dict:
++        if self.offline_sim or self.root_broker is None or not hasattr(self.root_broker, "cancel_order"):
++            return {"status": "error", "message": "cancel_order unavailable"}
++        with self._rest_lock:
++            self._respect_rest_cooldown()
++            return self.root_broker.cancel_order(orderid, strategy=self.cfg.strategy_name)
++
++    def _find_open_order(self, symbol: str, exchange: str, action: str) -> Optional[Dict]:
++        orders = self.get_orderbook()
++        if not isinstance(orders, list):
++            return None
++        sym_u = symbol.strip().upper()
++        exch_u = exchange.strip().upper()
++        act_u = action.strip().upper()
++        for o in orders:
++            if not isinstance(o, dict):
++                continue
++            st = str(o.get("order_status") or "").strip().lower()
++            if st not in ("open", "pending", "partial", "trigger pending"):
++                continue
++            if (
++                str(o.get("symbol") or "").strip().upper() == sym_u
++                and str(o.get("exchange") or exch_u).strip().upper() == exch_u
++                and str(o.get("action") or "").strip().upper() == act_u
++            ):
++                return o
++        return None
++
+     def fetch_ws_ltp(self, symbol: str, exchange: str) -> Optional[float]:
+         """Passive in-memory WebSocket-only LTP check (zero REST traffic, no re-subscribe)."""
+         if self.offline_sim or self.root_broker is None:
+@@ -448,6 +505,14 @@ class SharedBrokerBridge:
+                 "qty": qty,
+                 "fill_price": ltp,
+             }
++        existing = self._find_open_order(symbol, exchange, "BUY")
++        if existing is not None:
++            return {
++                "status": "duplicate_blocked",
++                "orderid": str(existing.get("orderid") or ""),
++                "symbol": symbol,
++                "existing_order": existing,
++            }
+         with self._rest_lock:
+             self._respect_rest_cooldown()
+             resp = self.root_broker.place_market_order(
+@@ -457,6 +522,61 @@ class SharedBrokerBridge:
+             raise RuntimeError(f"Entry order failed for {exchange}:{symbol}: {resp}")
+         return resp
+ 
++    def reconcile_entry_order(
++        self, order_resp: Dict, symbol: str, exchange: str, requested_qty: int, fallback_ltp: float
++    ) -> Tuple[str, int, float, str]:
++        """Reconciles entry order against broker orderbook (supports partial fills & unfilled cancellation)."""
++        oid = str(order_resp.get("orderid") or "").strip()
++        if order_resp.get("status") == "duplicate_blocked":
++            return "DUPLICATE", 0, 0.0, oid
++
++        default_px = float(order_resp.get("fill_price") or fallback_ltp)
++        if (
++            self.cfg.paper_mode
++            or self.offline_sim
++            or self.root_broker is None
++            or self.root_broker.mode == "SIMULATION"
++            or not hasattr(self.root_broker, "get_orderbook")
++            or not oid
++        ):
++            return "FILLED", int(order_resp.get("qty") or requested_qty), default_px, oid
++
++        orders = self.get_orderbook()
++        if not isinstance(orders, list):
++            return "FILLED", requested_qty, default_px, oid
++
++        matched = next((o for o in orders if isinstance(o, dict) and str(o.get("orderid", "")) == oid), None)
++        if matched is None:
++            return "FILLED", requested_qty, default_px, oid
++
++        st = str(matched.get("order_status") or "").strip().lower()
++        filled = int(matched.get("filled_quantity", 0) or 0)
++        avg_px = float(matched.get("average_price") or default_px)
++
++        if st in ("complete", "completed", "filled", "executed", "traded"):
++            eff_qty = filled if filled > 0 else requested_qty
++            tag = "PARTIAL_FILLED" if eff_qty < requested_qty else "FILLED"
++            return tag, eff_qty, avg_px, oid
++
++        if st in ("open", "pending", "partial", "trigger pending"):
++            cancel_resp = self.cancel_order(oid)
++            orders2 = self.get_orderbook()
++            if isinstance(orders2, list):
++                matched2 = next((o for o in orders2 if isinstance(o, dict) and str(o.get("orderid", "")) == oid), None)
++                if matched2:
++                    filled = int(matched2.get("filled_quantity", filled) or filled)
++                    avg_px = float(matched2.get("average_price") or avg_px)
++            elif isinstance(cancel_resp, dict) and cancel_resp.get("filled_quantity") is not None:
++                filled = int(cancel_resp.get("filled_quantity") or filled)
++                avg_px = float(cancel_resp.get("average_price") or avg_px)
++            if filled > 0:
++                return "PARTIAL_FILLED", filled, avg_px, oid
++            return "UNFILLED", 0, 0.0, oid
++
++        if filled > 0:
++            return "PARTIAL_FILLED", filled, avg_px, oid
++        return "UNFILLED", 0, 0.0, oid
++
+     def place_exit_order(self, symbol: str, exchange: str, qty: int, ltp: float) -> Dict:
+         if self.cfg.paper_mode or self.offline_sim or self.root_broker is None or self.root_broker.mode == "SIMULATION":
+             return {
+@@ -466,10 +586,25 @@ class SharedBrokerBridge:
+                 "qty": qty,
+                 "fill_price": ltp,
+             }
++        existing = self._find_open_order(symbol, exchange, "SELL")
++        if existing is not None:
++            return {
++                "status": "success",
++                "orderid": str(existing.get("orderid") or ""),
++                "symbol": symbol,
++                "qty": qty,
++                "fill_price": float(existing.get("average_price") or ltp or 0.0),
++                "duplicate_existing": True,
++            }
+         with self._rest_lock:
+             self._respect_rest_cooldown()
+             resp = self.root_broker.place_market_order(
+-                symbol, exchange, "SELL", qty, strategy=self.cfg.strategy_name, ltp=ltp
++                symbol,
++                exchange,
++                "SELL",
++                qty,
++                strategy=self.cfg.strategy_name,
++                ltp=(ltp if ltp and ltp > 0 else None),
+             )
+         if not resp or resp.get("status") != "success":
+             raise RuntimeError(f"Exit order failed for {exchange}:{symbol}: {resp}")
+@@ -507,6 +642,7 @@ class LiquidityVWAPEngine:
+             fractal_n=cfg.fractal_lookback_n,
+             min_sweep=cfg.sweep_min_points[index_name],
+             max_sweep=cfg.sweep_max_points[index_name],
++            mss_displacement_pct=cfg.mss_displacement_pct,
+         )
+ 
+         self.active_sweep: Optional[ActiveSweep] = None
+@@ -515,27 +651,325 @@ class LiquidityVWAPEngine:
+         self.daily_full_sls: int = 0
+         self.daily_realized_pnl: float = 0.0
+         self.trade_counter: int = 0
++        self._last_valid_option_ltp: Optional[float] = None
++        self._daily_halt_reason: Optional[str] = None
++        self._afternoon_mss_pruned_key: Optional[Tuple[str, str]] = None
++        self.telemetry = TelemetryWriter(
++            log_path=cfg.telemetry_log_path,
++            engine="liquidity_vwap",
++            mode=cfg.telemetry_mode_tag,
++        )
+ 
+         log_dir = os.path.dirname(cfg.telemetry_log_path)
+         if log_dir:
+             os.makedirs(log_dir, exist_ok=True)
+ 
+-    def _log_event(self, event_type: str, payload: dict) -> None:
+-        record = {
+-            "ts": datetime.now().isoformat(),
+-            "mode": self.cfg.telemetry_mode_tag,
+-            "state": self.state.value,
++    def _to_canonical_lifecycle(
++        self,
++        *,
++        phase_override: Optional[EnginePhase] = None,
++        substate_override: Optional[EngineSubstate] = None,
++        ts: Optional[datetime] = None,
++    ) -> Tuple[EnginePhase, Optional[EngineSubstate]]:
++        """Maps internal 9-state EngineState losslessly onto canonical 7-state EnginePhase + EngineSubstate."""
++        if phase_override is not None:
++            return phase_override, substate_override
++
++        st = self.state
++        if st in (EngineState.IDLE, EngineState.PRE_MARKET_LEVELS_SET):
++            return EnginePhase.PRE_MARKET_INIT, None
++        if st == EngineState.OPENING_COOLDOWN:
++            return EnginePhase.STRUCTURE_OBSERVE, None
++        if st == EngineState.SCANNING_LIQUIDITY:
++            ref_t = (ts or datetime.now(IST)).time()
++            if self.cfg.morning_window_end <= ref_t < self.cfg.midday_marking_end:
++                return EnginePhase.STRUCTURE_OBSERVE, None
++            return EnginePhase.HUNTING_SETUP, None
++        if st in (EngineState.SWEEP_DETECTED, EngineState.AWAITING_1M_CONFIRMATION):
++            return EnginePhase.SETUP_ARMED, EngineSubstate.AWAITING_RECLAIM
++        if st == EngineState.IN_POSITION:
++            return EnginePhase.IN_POSITION, EngineSubstate.INITIAL_SL
++        if st == EngineState.BREAKEVEN_ARMED:
++            return EnginePhase.IN_POSITION, EngineSubstate.BREAKEVEN
++        # EngineState.DAILY_HALT
++        if self._daily_halt_reason == "SESSION_END":
++            return EnginePhase.SESSION_HANDOVER, None
++        return EnginePhase.SESSION_HANDOVER, EngineSubstate.DAILY_HALT
++
++    def _log_event(
++        self,
++        event_type: str,
++        payload: dict,
++        *,
++        phase_override: Optional[EnginePhase] = None,
++        substate_override: Optional[EngineSubstate] = None,
++        reject_reason: Optional[str] = None,
++        symbol: Optional[str] = None,
++        direction: Optional[str] = None,
++        mfe_r: float = 0.0,
++        mae_r: float = 0.0,
++        pnl_net: float = 0.0,
++        ts: Optional[datetime] = None,
++    ) -> None:
++        phase, substate = self._to_canonical_lifecycle(
++            phase_override=phase_override,
++            substate_override=substate_override,
++            ts=ts,
++        )
++        eff_symbol = symbol if symbol is not None else payload.get("symbol")
++        extra = {
+             "index": self.index_name,
+-            "event": event_type,
++            "legacy_state": self.state.value,
+             **payload,
+         }
+-        with open(self.cfg.telemetry_log_path, "a", encoding="utf-8") as f:
+-            f.write(json.dumps(record) + "\n")
++        self.telemetry.emit(
++            state=phase,
++            substate=substate,
++            event=event_type,
++            symbol=eff_symbol,
++            direction=direction,
++            daily_pnl=self.daily_realized_pnl,
++            reject_reason=reject_reason,
++            mfe_r=mfe_r,
++            mae_r=mae_r,
++            pnl_net=pnl_net,
++            ts=ts,
++            extra=extra,
++        )
++
++    def save_state(self, now_dt: Optional[datetime] = None) -> None:
++        """Persists daily runtime state atomically for restart recovery and orphan protection."""
++        if not self.cfg.state_path:
++            return
++        ref = now_dt or datetime.now(IST)
++        if ref.tzinfo is None:
++            ref = ref.replace(tzinfo=IST)
++        else:
++            ref = ref.astimezone(IST)
++
++        pos_payload = None
++        if self.position is not None:
++            p = self.position
++            pos_payload = {
++                "trade_id": p.trade_id,
++                "index_name": p.index_name,
++                "option_symbol": p.option_symbol,
++                "opt_exchange": self.opt_exchange,
++                "option_type": p.option_type,
++                "qty": p.qty,
++                "entry_time": p.entry_time.isoformat(),
++                "option_entry": p.option_entry,
++                "option_sl": p.option_sl,
++                "option_target": p.option_target,
++                "index_stop_level": p.index_stop_level,
++                "risk_per_unit": p.risk_per_unit,
++                "liq_type": p.liq_type.value,
++                "breakeven_armed": p.breakeven_armed,
++                "orderid": p.orderid,
++                "mfe_r": p.mfe_r,
++                "mae_r": p.mae_r,
++                "exit_verification_pending": p.exit_verification_pending,
++                "exit_reason": p.exit_reason,
++                "option_exit": p.option_exit,
++            }
++
++        payload = {
++            "date": ref.date().strftime("%Y-%m-%d"),
++            "updated_at": ref.isoformat(),
++            "index_name": self.index_name,
++            "expiry_str": self.expiry_str,
++            "state": self.state.value,
++            "daily_halt_reason": self._daily_halt_reason,
++            "daily_realized_pnl": round(self.daily_realized_pnl, 2),
++            "daily_full_sls": int(self.daily_full_sls),
++            "trade_counter": int(self.trade_counter),
++            "used_levels": sorted(lid for lid, lvl in self.tracker.levels.items() if lvl.used),
++            "mss_invalidated_levels": sorted(
++                lid for lid, lvl in self.tracker.levels.items() if lvl.mss_invalidated
++            ),
++            "active_position": pos_payload,
++        }
++        parent = os.path.dirname(self.cfg.state_path)
++        if parent:
++            os.makedirs(parent, exist_ok=True)
++        tmp = f"{self.cfg.state_path}.{os.getpid()}.tmp"
++        with open(tmp, "w", encoding="utf-8") as f:
++            json.dump(payload, f, indent=2)
++        os.replace(tmp, self.cfg.state_path)
++
++    def reconcile_on_startup(self, now_dt: Optional[datetime] = None) -> None:
++        """Restores saved daily counters, consumed levels, and open/orphan broker option positions."""
++        ref = now_dt or datetime.now(IST)
++        today_str = ref.date().strftime("%Y-%m-%d")
++
++        saved: Dict = {}
++        if self.cfg.state_path and os.path.isfile(self.cfg.state_path):
++            try:
++                with open(self.cfg.state_path, "r", encoding="utf-8") as f:
++                    loaded = json.load(f)
++                if (
++                    isinstance(loaded, dict)
++                    and loaded.get("date") == today_str
++                    and loaded.get("index_name") == self.index_name
++                ):
++                    saved = loaded
++            except Exception:
++                saved = {}
++
++        if saved:
++            self.trade_counter = max(self.trade_counter, int(saved.get("trade_counter", 0) or 0))
++            self.daily_full_sls = max(self.daily_full_sls, int(saved.get("daily_full_sls", 0) or 0))
++            if self.daily_realized_pnl == 0.0 and float(saved.get("daily_realized_pnl", 0.0) or 0.0) != 0.0:
++                self.daily_realized_pnl = float(saved["daily_realized_pnl"])
++            for lid in saved.get("used_levels") or []:
++                lvl = self.tracker.levels.get(lid)
++                if lvl is not None:
++                    lvl.used = True
++            for lid in saved.get("mss_invalidated_levels") or []:
++                lvl = self.tracker.levels.get(lid)
++                if lvl is not None:
++                    lvl.used = True
++                    lvl.mss_invalidated = True
++
++        positions = self.broker.get_positions()
++        pos_map: Dict[str, Dict] = {}
++        if isinstance(positions, list):
++            for p in positions:
++                if not isinstance(p, dict):
++                    continue
++                exch = str(p.get("exchange") or self.opt_exchange).strip().upper()
++                if exch != self.opt_exchange:
++                    continue
++                qty_val = int(float(p.get("quantity") or p.get("netqty") or p.get("net_quantity") or 0))
++                if qty_val > 0:
++                    pos_map[str(p.get("symbol") or "").strip().upper()] = p
++
++        saved_pos = saved.get("active_position") if saved else None
++        if isinstance(saved_pos, dict) and saved_pos.get("option_symbol"):
++            sym = str(saved_pos["option_symbol"]).strip().upper()
++            should_restore = False
++            restored_qty = int(saved_pos.get("qty", 0) or 0)
++            if isinstance(positions, list):
++                bp = pos_map.get(sym)
++                if bp is not None:
++                    restored_qty = abs(int(float(bp.get("quantity") or bp.get("netqty") or restored_qty)))
++                    should_restore = True
++                else:
++                    self._log_event("RESTART_POSITION_CLOSED_EXTERNALLY", {"symbol": sym}, symbol=sym, ts=ref)
++            else:
++                # Conservatively preserve open position when broker positions cannot be queried
++                should_restore = True
++
++            if should_restore and restored_qty > 0:
++                liq_val = str(saved_pos.get("liq_type", LiquidityType.PDL.value))
++                try:
++                    liq_t = LiquidityType(liq_val)
++                except ValueError:
++                    liq_t = LiquidityType.PDL
++                entry_ts = ref
++                try:
++                    entry_ts = datetime.fromisoformat(str(saved_pos.get("entry_time")))
++                except Exception:
++                    pass
++                self.position = Position(
++                    trade_id=str(saved_pos.get("trade_id") or f"T{max(1, self.trade_counter):02d}"),
++                    index_name=self.index_name,
++                    option_symbol=sym,
++                    option_type=str(saved_pos.get("option_type") or ("PE" if sym.endswith("PE") else "CE")),
++                    qty=restored_qty,
++                    entry_time=entry_ts,
++                    option_entry=float(saved_pos.get("option_entry", 0.0)),
++                    option_sl=float(saved_pos.get("option_sl", 0.0)),
++                    option_target=float(saved_pos.get("option_target", 0.0)),
++                    index_stop_level=float(saved_pos.get("index_stop_level", 0.0)),
++                    risk_per_unit=float(saved_pos.get("risk_per_unit", 0.0)),
++                    liq_type=liq_t,
++                    breakeven_armed=bool(saved_pos.get("breakeven_armed", False)),
++                    orderid=str(saved_pos.get("orderid") or ""),
++                    mfe_r=float(saved_pos.get("mfe_r", 0.0)),
++                    mae_r=float(saved_pos.get("mae_r", 0.0)),
++                    exit_verification_pending=bool(saved_pos.get("exit_verification_pending", False)),
++                    exit_reason=saved_pos.get("exit_reason"),
++                    option_exit=saved_pos.get("option_exit"),
++                )
++                self.state = (
++                    EngineState.BREAKEVEN_ARMED if self.position.breakeven_armed else EngineState.IN_POSITION
++                )
++                self._log_event(
++                    "RESTART_RECONCILED_POSITION",
++                    {"trade_id": self.position.trade_id, "symbol": sym, "qty": restored_qty},
++                    symbol=sym,
++                    direction=self.position.option_type,
++                    ts=ref,
++                )
++
++        if self.position is None and pos_map:
++            for sym, bp in pos_map.items():
++                if not sym.startswith(self.index_name):
++                    continue
++                qty_val = abs(int(float(bp.get("quantity") or bp.get("netqty") or 0)))
++                avg_px = float(bp.get("average_price") or bp.get("avg_price") or 0.0)
++                if qty_val > 0 and avg_px > 0.0:
++                    opt_type = "PE" if sym.endswith("PE") else "CE"
++                    risk_u = round(max(1.0, avg_px * self.cfg.max_chase_pct), 2)
++                    self.trade_counter += 1
++                    self.position = Position(
++                        trade_id=f"T{self.trade_counter:02d}",
++                        index_name=self.index_name,
++                        option_symbol=sym,
++                        option_type=opt_type,
++                        qty=qty_val,
++                        entry_time=ref,
++                        option_entry=avg_px,
++                        option_sl=round(avg_px - risk_u, 2),
++                        option_target=round(avg_px + (risk_u * self.cfg.target_r), 2),
++                        index_stop_level=0.0 if opt_type == "CE" else 1e9,
++                        risk_per_unit=risk_u,
++                        liq_type=LiquidityType.PDL if opt_type == "CE" else LiquidityType.PDH,
++                    )
++                    self.state = EngineState.IN_POSITION
++                    self._log_event(
++                        "RESTART_ADOPTED_ORPHAN_POSITION",
++                        {"trade_id": self.position.trade_id, "symbol": sym, "qty": qty_val, "entry": avg_px},
++                        symbol=sym,
++                        direction=opt_type,
++                        ts=ref,
++                    )
++                    break
++
++        self.save_state(ref)
+ 
+     def initialize_pre_market(self, pdh: float, pdl: float, ts: datetime) -> None:
+         self.tracker.set_previous_day_levels(pdh=pdh, pdl=pdl, ts=ts)
+         self.state = EngineState.PRE_MARKET_LEVELS_SET
+-        self._log_event("PRE_MARKET_SET", {"pdh": pdh, "pdl": pdl})
++        self._log_event("PRE_MARKET_SET", {"pdh": pdh, "pdl": pdl}, ts=ts)
++
++    def force_squareoff_eod(
++        self,
++        now_dt: datetime,
++        spot_ltp: Optional[float] = None,
++        exit_reason: str = "HARD_SQUAREOFF_1515",
++    ) -> None:
++        """Deterministically flattens any open position and transitions cleanly to DAILY_HALT."""
++        tick_candle: Optional[Candle] = None
++        if spot_ltp is not None and float(spot_ltp) > 0.0:
++            s_px = float(spot_ltp)
++            tick_candle = Candle(
++                timestamp=now_dt,
++                open=s_px,
++                high=s_px,
++                low=s_px,
++                close=s_px,
++                volume=0.0,
++            )
++        if self.position is not None:
++            self._exit_position(tick_candle, reason=exit_reason, exit_ts=now_dt)
++        if self.position is None:
++            self._daily_halt_reason = "SESSION_END" if exit_reason == "HARD_SQUAREOFF_1515" else exit_reason
++            if self.state != EngineState.DAILY_HALT:
++                self.state = EngineState.DAILY_HALT
++                self._log_event("DAILY_HALT", {"reason": self._daily_halt_reason}, ts=now_dt)
++            self.save_state(now_dt)
+ 
+     def on_1m_bar(self, candle: Candle, sim_option_ltp: Optional[float] = None) -> None:
+         t = candle.timestamp.time()
+@@ -547,8 +981,10 @@ class LiquidityVWAPEngine:
+         if t >= self.cfg.hard_squareoff_time:
+             if self.position is not None:
+                 self._exit_position(candle, "HARD_SQUAREOFF_1515", sim_option_ltp)
++            self._daily_halt_reason = "SESSION_END"
+             self.state = EngineState.DAILY_HALT
+-            self._log_event("DAILY_HALT", {"reason": "SESSION_END"})
++            self._log_event("DAILY_HALT", {"reason": "SESSION_END"}, ts=candle.timestamp)
++            self.save_state(candle.timestamp)
+             return
+ 
+         # Opening noise filter (09:15 - 09:30 IST)
+@@ -556,7 +992,7 @@ class LiquidityVWAPEngine:
+             self.tracker.on_1m_candle(candle, allow_fresh_marking=False)
+             if self.state != EngineState.OPENING_COOLDOWN:
+                 self.state = EngineState.OPENING_COOLDOWN
+-                self._log_event("OPENING_COOLDOWN", {"bar": candle.timestamp.isoformat()})
++                self._log_event("OPENING_COOLDOWN", {"bar": candle.timestamp.isoformat()}, ts=candle.timestamp)
+             return
+ 
+         # Update candles, VWAP, and Fresh Swing levels (allowed 09:30 - 13:30 IST)
+@@ -570,17 +1006,25 @@ class LiquidityVWAPEngine:
+             self._manage_open_position(candle, sim_option_ltp)
+             return
+ 
+-        # Check daily circuit breakers (max full SLs, max trades, and ₹1,200 daily loss cap)
++        # Check daily circuit breakers (max full SLs, max trades including restarts, and ₹1,200 daily loss cap)
++        trades_taken = max(self.trade_counter, len(self.closed_positions))
+         if (
+             self.daily_full_sls >= self.cfg.max_daily_full_sls
+-            or len(self.closed_positions) >= self.cfg.max_daily_trades
++            or trades_taken >= self.cfg.max_daily_trades
+             or self.daily_realized_pnl <= self.cfg.daily_max_loss
+         ):
++            self._daily_halt_reason = "CIRCUIT_BREAKER"
+             self.state = EngineState.DAILY_HALT
+             self._log_event(
+                 "CIRCUIT_BREAKER_HALT",
+-                {"full_sls": self.daily_full_sls, "daily_pnl": self.daily_realized_pnl},
++                {
++                    "full_sls": self.daily_full_sls,
++                    "trades": trades_taken,
++                    "daily_pnl": self.daily_realized_pnl,
++                },
++                ts=candle.timestamp,
+             )
++            self.save_state(candle.timestamp)
+             return
+ 
+         # Determine active session liquidity targets
+@@ -588,11 +1032,31 @@ class LiquidityVWAPEngine:
+             allowed_liq = [LiquidityType.PDH, LiquidityType.PDL]
+         elif self.cfg.midday_marking_end <= t <= self.cfg.afternoon_window_end:
+             allowed_liq = [LiquidityType.FRESH_SWING_HIGH, LiquidityType.FRESH_SWING_LOW]
++            if self.cfg.enable_1330_mss_pruning and self.tracker.mss_direction:
++                mss_key = (self.tracker.mss_direction, self.tracker.mss_break_level_id or "")
++                if mss_key != self._afternoon_mss_pruned_key:
++                    self._afternoon_mss_pruned_key = mss_key
++                    pruned_ids = self.tracker.prune_opposite_levels_on_mss(candle.timestamp)
++                    if pruned_ids:
++                        self._log_event(
++                            "MSS_LEVELS_PRUNED",
++                            {
++                                "mss_direction": self.tracker.mss_direction,
++                                "break_level_id": self.tracker.mss_break_level_id,
++                                "pruned_levels": pruned_ids,
++                            },
++                            ts=candle.timestamp,
++                        )
+         else:
+-            # 11:30 - 13:30 Midday Liquidity Formation Window (Mark only, no new entries)
++            # 11:30 - 13:30 Midday or >14:45 Post-Cutoff: expire any pending sweep cleanly
++            self.expire_stale_window_sweep(candle.timestamp)
+             self.state = EngineState.SCANNING_LIQUIDITY
+             return
+ 
++        # If an active sweep carried over from an earlier window (e.g. morning -> afternoon), expire it
++        if self.active_sweep is not None and self.active_sweep.level.liq_type not in allowed_liq:
++            self.expire_stale_window_sweep(candle.timestamp)
++
+         # State: AWAITING_1M_CONFIRMATION after a liquidity sweep
+         if self.state == EngineState.AWAITING_1M_CONFIRMATION and self.active_sweep is not None:
+             self._evaluate_1m_confirmation(candle, sim_option_ltp)
+@@ -601,6 +1065,16 @@ class LiquidityVWAPEngine:
+         # State: SCANNING_LIQUIDITY
+         self.state = EngineState.SCANNING_LIQUIDITY
+         sweep = self.tracker.scan_for_sweep(candle, allowed_liq)
++        if sweep is None and self.tracker.last_sweep_conflict is not None:
++            conflict = dict(self.tracker.last_sweep_conflict)
++            self.tracker.last_sweep_conflict = None
++            self._log_event(
++                "CONFLICTING_SIGNALS_REJECT",
++                conflict,
++                reject_reason="AMBIGUOUS_OPPOSING_SWEEPS",
++                ts=candle.timestamp,
++            )
++            return
+         if sweep is not None:
+             self.active_sweep = sweep
+             self.state = EngineState.SWEEP_DETECTED
+@@ -611,27 +1085,51 @@ class LiquidityVWAPEngine:
+                     "level_price": sweep.level.price,
+                     "sweep_extreme": sweep.sweep_extreme,
+                 },
++                direction=("PE" if sweep.level.is_high else "CE"),
++                ts=candle.timestamp,
+             )
+             self.state = EngineState.AWAITING_1M_CONFIRMATION
+ 
++    def expire_stale_window_sweep(self, now_dt: datetime) -> bool:
++        """Clears pending active_sweep at session window cutoffs (11:30 / 14:45 IST) and emits SWEEP_EXPIRED."""
++        if self.active_sweep is None:
++            return False
++        sweep = self.active_sweep
++        sweep.level.used = True
++        self.active_sweep = None
++        if self.position is None and self.state != EngineState.DAILY_HALT:
++            self.state = EngineState.SCANNING_LIQUIDITY
++        self._log_event(
++            "SWEEP_EXPIRED",
++            {
++                "level_id": sweep.level.level_id,
++                "bars": sweep.candles_elapsed,
++                "reason": "SESSION_WINDOW_CUTOFF",
++                "ts_cutoff": now_dt.isoformat(),
++            },
++        )
++        return True
++
+     def check_open_position_tick(
+-        self, now_dt: datetime, spot_ltp: float, sim_option_ltp: Optional[float] = None
++        self, now_dt: datetime, spot_ltp: Optional[float] = None, sim_option_ltp: Optional[float] = None
+     ) -> None:
+-        """Evaluates open position on live ticks between 1m bar closes."""
++        """Evaluates open position on live ticks between 1m bar closes (spot_ltp=None safely pauses index SL)."""
+         if self.position is None or self.state == EngineState.DAILY_HALT:
+             return
+-        tick_candle = Candle(
+-            timestamp=now_dt,
+-            open=spot_ltp,
+-            high=spot_ltp,
+-            low=spot_ltp,
+-            close=spot_ltp,
+-            volume=0.0,
+-        )
++        if spot_ltp is not None and float(spot_ltp) > 0.0:
++            s_px = float(spot_ltp)
++            tick_candle: Optional[Candle] = Candle(
++                timestamp=now_dt,
++                open=s_px,
++                high=s_px,
++                low=s_px,
++                close=s_px,
++                volume=0.0,
++            )
++        else:
++            tick_candle = None
+         if now_dt.time() >= self.cfg.hard_squareoff_time:
+-            self._exit_position(tick_candle, "HARD_SQUAREOFF_1515", sim_option_ltp)
+-            self.state = EngineState.DAILY_HALT
+-            self._log_event("DAILY_HALT", {"reason": "SESSION_END"})
++            self.force_squareoff_eod(now_dt, spot_ltp=spot_ltp, exit_reason="HARD_SQUAREOFF_1515")
+             return
+         self._manage_open_position(tick_candle, sim_option_ltp)
+ 
+@@ -652,13 +1150,38 @@ class LiquidityVWAPEngine:
+         else:
+             sweep.sweep_extreme = min(sweep.sweep_extreme, candle.low)
+ 
++        overshoot = abs(sweep.sweep_extreme - sweep.level.price)
++        max_sweep = self.cfg.sweep_max_points[self.index_name]
++        if overshoot > max_sweep:
++            sweep.level.used = True
++            self.active_sweep = None
++            self.state = EngineState.SCANNING_LIQUIDITY
++            self._log_event(
++                "SWEEP_EXPIRED",
++                {
++                    "level_id": sweep.level.level_id,
++                    "bars": sweep.candles_elapsed,
++                    "reason": "MAX_SWEEP_EXCEEDED",
++                    "overshoot": round(overshoot, 2),
++                    "max_sweep": max_sweep,
++                },
++                reject_reason="MAX_SWEEP_EXCEEDED",
++                ts=candle.timestamp,
++            )
++            return
++
+         sweep.candles_elapsed += 1
+         max_bars = self._effective_sweep_expiry_candles(sweep)
+         if sweep.candles_elapsed > max_bars:
+             sweep.level.used = True
+             self.active_sweep = None
+             self.state = EngineState.SCANNING_LIQUIDITY
+-            self._log_event("SWEEP_EXPIRED", {"level_id": sweep.level.level_id, "bars": sweep.candles_elapsed})
++            self._log_event(
++                "SWEEP_EXPIRED",
++                {"level_id": sweep.level.level_id, "bars": max_bars},
++                reject_reason="RECLAIM_TIMEOUT",
++                ts=candle.timestamp,
++            )
+             return
+ 
+         if len(self.tracker.candles_1m) < 2:
+@@ -674,12 +1197,39 @@ class LiquidityVWAPEngine:
+             if prev_candle.is_red and candle.is_green and candle.close > prev_candle.high and candle.close > sweep.level.price:
+                 self._enter_trade(candle, option_type="CE", sweep=sweep, sim_option_ltp=sim_option_ltp)
+ 
++    def _abort_setup(
++        self,
++        sweep: ActiveSweep,
++        event_type: str,
++        payload: dict,
++        *,
++        reject_reason: str,
++        symbol: Optional[str] = None,
++        direction: Optional[str] = None,
++        ts: Optional[datetime] = None,
++    ) -> None:
++        sweep.level.used = True
++        self.active_sweep = None
++        self.state = EngineState.SCANNING_LIQUIDITY
++        self._log_event(
++            event_type,
++            payload,
++            phase_override=EnginePhase.PRE_TRADE_GATE,
++            reject_reason=reject_reason,
++            symbol=symbol,
++            direction=direction,
++            ts=ts,
++        )
++
+     def _enter_trade(
+         self, candle: Candle, option_type: str, sweep: ActiveSweep, sim_option_ltp: Optional[float]
+     ) -> None:
++        if self.position is not None:
++            return
+         if self.daily_realized_pnl <= self.cfg.daily_max_loss:
++            self._daily_halt_reason = "CIRCUIT_BREAKER"
+             self.state = EngineState.DAILY_HALT
+-            self._log_event("CIRCUIT_BREAKER_HALT", {"daily_pnl": self.daily_realized_pnl})
++            self._log_event("CIRCUIT_BREAKER_HALT", {"daily_pnl": self.daily_realized_pnl}, ts=candle.timestamp)
+             return
+ 
+         qty = self.cfg.lot_sizes[self.index_name] * self.cfg.lots_per_trade
+@@ -695,10 +1245,8 @@ class LiquidityVWAPEngine:
+             sim_option_ltp=sim_option_ltp,
+         )
+         if selected is None:
+-            sweep.level.used = True
+-            self.active_sweep = None
+-            self.state = EngineState.SCANNING_LIQUIDITY
+-            self._log_event(
++            self._abort_setup(
++                sweep,
+                 "ABORT_CAPITAL_BAND",
+                 {
+                     "spot": candle.close,
+@@ -706,15 +1254,23 @@ class LiquidityVWAPEngine:
+                     "qty": qty,
+                     "band": [self.cfg.min_capital_per_lot, self.cfg.max_capital_per_lot],
+                 },
++                reject_reason="ABORT_CAPITAL_BAND",
++                direction=option_type,
++                ts=candle.timestamp,
+             )
+             return
+ 
+         symbol, opt_ltp = selected
+         if opt_ltp <= 0.0:
+-            sweep.level.used = True
+-            self.active_sweep = None
+-            self.state = EngineState.SCANNING_LIQUIDITY
+-            self._log_event("ABORT_ZERO_QUOTE", {"symbol": symbol, "error": "Invalid LTP"})
++            self._abort_setup(
++                sweep,
++                "ABORT_ZERO_QUOTE",
++                {"symbol": symbol, "error": "Invalid LTP"},
++                reject_reason="ABORT_ZERO_QUOTE",
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
++            )
+             return
+ 
+         # Strike-chart Option VWAP validation (Close > Option VWAP) before entry
+@@ -725,12 +1281,14 @@ class LiquidityVWAPEngine:
+             fallback_ltp=opt_ltp,
+         )
+         if opt_vwap is None or opt_vwap <= 0.0 or opt_close is None or opt_close <= opt_vwap:
+-            sweep.level.used = True
+-            self.active_sweep = None
+-            self.state = EngineState.SCANNING_LIQUIDITY
+-            self._log_event(
++            self._abort_setup(
++                sweep,
+                 "ABORT_OPTION_VWAP",
+                 {"symbol": symbol, "opt_close": opt_close, "opt_vwap": opt_vwap},
++                reject_reason="ABORT_OPTION_VWAP",
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
+             )
+             return
+ 
+@@ -744,19 +1302,22 @@ class LiquidityVWAPEngine:
+ 
+         opt_risk = round(idx_risk * 0.5, 2)
+         if opt_risk / opt_ltp > self.cfg.max_chase_pct:
+-            sweep.level.used = True
+-            self.active_sweep = None
+-            self.state = EngineState.SCANNING_LIQUIDITY
+-            self._log_event("ABORT_CHASE_GUARD", {"symbol": symbol, "opt_risk": opt_risk, "opt_ltp": opt_ltp})
++            self._abort_setup(
++                sweep,
++                "ABORT_CHASE_GUARD",
++                {"symbol": symbol, "opt_risk": opt_risk, "opt_ltp": opt_ltp},
++                reject_reason="ABORT_CHASE_GUARD",
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
++            )
+             return
+ 
+         planned_loss = round(opt_risk * qty, 2)
+         remaining_headroom = round(abs(self.cfg.daily_max_loss) - max(0.0, -self.daily_realized_pnl), 2)
+         if remaining_headroom < planned_loss:
+-            sweep.level.used = True
+-            self.active_sweep = None
+-            self.state = EngineState.SCANNING_LIQUIDITY
+-            self._log_event(
++            self._abort_setup(
++                sweep,
+                 "ABORT_DAILY_LOSS_CAP",
+                 {
+                     "symbol": symbol,
+@@ -764,11 +1325,49 @@ class LiquidityVWAPEngine:
+                     "planned_loss": planned_loss,
+                     "daily_pnl": self.daily_realized_pnl,
+                 },
++                reject_reason="ABORT_DAILY_LOSS_CAP",
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
+             )
+             return
+ 
+         order = self.broker.place_entry_order(symbol, self.opt_exchange, qty, opt_ltp)
+-        fill_price = float(order.get("fill_price") or opt_ltp)
++        fill_state, filled_qty, fill_price, oid = self.broker.reconcile_entry_order(
++            order, symbol, self.opt_exchange, qty, opt_ltp
++        )
++        if fill_state == "DUPLICATE":
++            self._abort_setup(
++                sweep,
++                "ABORT_DUPLICATE_ORDER",
++                {"symbol": symbol, "orderid": oid},
++                reject_reason="DUPLICATE_ORDER_BLOCKED",
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
++            )
++            return
++        if fill_state == "UNFILLED" or filled_qty <= 0:
++            self._abort_setup(
++                sweep,
++                "ABORT_ORDER_UNFILLED",
++                {"symbol": symbol, "orderid": oid},
++                reject_reason="ORDER_UNFILLED",
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
++            )
++            return
++
++        if fill_state == "PARTIAL_FILLED":
++            self._log_event(
++                "ENTRY_PARTIAL_RECONCILED",
++                {"symbol": symbol, "orderid": oid, "requested_qty": qty, "filled_qty": filled_qty},
++                phase_override=EnginePhase.PRE_TRADE_GATE,
++                symbol=symbol,
++                direction=option_type,
++                ts=candle.timestamp,
++            )
+ 
+         self.trade_counter += 1
+         self.position = Position(
+@@ -776,7 +1375,7 @@ class LiquidityVWAPEngine:
+             index_name=self.index_name,
+             option_symbol=symbol,
+             option_type=option_type,
+-            qty=qty,
++            qty=filled_qty,
+             entry_time=candle.timestamp,
+             option_entry=fill_price,
+             option_sl=round(fill_price - opt_risk, 2),
+@@ -784,36 +1383,84 @@ class LiquidityVWAPEngine:
+             index_stop_level=idx_stop,
+             risk_per_unit=opt_risk,
+             liq_type=sweep.level.liq_type,
++            orderid=oid,
+         )
+ 
+         # Single-fire lock on swept level
+         sweep.level.used = True
+         self.active_sweep = None
++        self._last_valid_option_ltp = None
+         self.state = EngineState.IN_POSITION
+         self._log_event(
+             "ENTRY_FILLED",
+             {
+                 "trade_id": self.position.trade_id,
++                "orderid": oid,
+                 "symbol": symbol,
+-                "qty": qty,
++                "qty": filled_qty,
+                 "entry": fill_price,
+                 "sl": self.position.option_sl,
+                 "target": self.position.option_target,
+                 "liq_type": sweep.level.liq_type.value,
+             },
++            symbol=symbol,
++            direction=option_type,
++            ts=candle.timestamp,
+         )
++        self.save_state(candle.timestamp)
++
++    def _retry_pending_exit_verification(self, candle: Optional[Candle]) -> None:
++        pos = self.position
++        if pos is None or self.broker.is_rate_limited():
++            return
++        ref_ts = candle.timestamp if candle is not None else datetime.now(IST)
++        positions = self.broker.get_positions()
++        if isinstance(positions, list):
++            open_qty = 0
++            sym_u = pos.option_symbol.strip().upper()
++            for row in positions:
++                if not isinstance(row, dict):
++                    continue
++                exch = str(row.get("exchange") or self.opt_exchange).strip().upper()
++                if str(row.get("symbol") or "").strip().upper() == sym_u and exch == self.opt_exchange:
++                    open_qty = abs(int(float(row.get("quantity") or row.get("netqty") or row.get("net_quantity") or 0)))
++                    break
++            if open_qty == 0:
++                self._finalize_closed_position(
++                    pos=pos,
++                    fill_exit=float(pos.option_exit or pos.option_entry),
++                    eff_reason=pos.exit_reason or "EXIT_VERIFIED",
++                    eff_ts=ref_ts,
++                )
++                return
++            pos.qty = open_qty
++            pos.exit_verification_pending = False
++            self._exit_position(candle, reason=pos.exit_reason or "RETRY_PROTECTIVE_EXIT", exit_ts=ref_ts)
+ 
+-    def _manage_open_position(self, candle: Candle, sim_option_ltp: Optional[float]) -> None:
++    def _manage_open_position(self, candle: Optional[Candle], sim_option_ltp: Optional[float]) -> None:
+         pos = self.position
+         assert pos is not None
+ 
++        if pos.exit_verification_pending:
++            self._retry_pending_exit_verification(candle)
++            return
++
+         try:
+             curr_ltp = self.broker.fetch_live_ltp(
+-                pos.option_symbol, self.opt_exchange, fallback_sim_ltp=sim_option_ltp
++                pos.option_symbol,
++                self.opt_exchange,
++                fallback_sim_ltp=sim_option_ltp,
++                for_order_entry=True,
+             )
+         except ValueError as exc:
+-            self._log_event("QUOTE_WARN", {"trade_id": pos.trade_id, "error": str(exc)})
++            self._log_event("QUOTE_WARN", {"trade_id": pos.trade_id, "error": str(exc)}, symbol=pos.option_symbol, direction=pos.option_type)
+             return
++        self._last_valid_option_ltp = float(curr_ltp)
++
++        if pos.risk_per_unit > 0.0:
++            curr_r = (float(curr_ltp) - pos.option_entry) / pos.risk_per_unit
++            pos.mfe_r = max(pos.mfe_r, round(curr_r, 3))
++            pos.mae_r = min(pos.mae_r, round(curr_r, 3))
+ 
+         # 1. Check 1:1.5R Cost-to-Cost Breakeven Trigger
+         be_trigger_price = pos.option_entry + (pos.risk_per_unit * self.cfg.breakeven_trigger_r)
+@@ -824,12 +1471,22 @@ class LiquidityVWAPEngine:
+             self._log_event(
+                 "BREAKEVEN_ARMED_1_5R",
+                 {"trade_id": pos.trade_id, "new_sl": pos.option_sl, "curr_ltp": curr_ltp},
++                symbol=pos.option_symbol,
++                direction=pos.option_type,
++                mfe_r=pos.mfe_r,
++                mae_r=pos.mae_r,
++                ts=(candle.timestamp if candle is not None else None),
++            )
++            self.save_state(candle.timestamp if candle is not None else None)
++
++        # 2. Check Stop-Loss (Option SL always active; Index Wick Extreme paused when spot is unavailable)
++        has_valid_spot = candle is not None and candle.high > 0.0 and candle.low > 0.0
++        index_sl_hit = bool(
++            has_valid_spot
++            and (
++                (pos.option_type == "CE" and candle.low <= pos.index_stop_level)
++                or (pos.option_type == "PE" and candle.high >= pos.index_stop_level)
+             )
+-
+-        # 2. Check Stop-Loss (Option SL or Index Wick Extreme invalidated)
+-        index_sl_hit = (
+-            (pos.option_type == "CE" and candle.low <= pos.index_stop_level)
+-            or (pos.option_type == "PE" and candle.high >= pos.index_stop_level)
+         )
+         if curr_ltp <= pos.option_sl or index_sl_hit:
+             reason = "BREAKEVEN_STOP" if pos.breakeven_armed else "FULL_STOP_LOSS"
+@@ -840,58 +1497,185 @@ class LiquidityVWAPEngine:
+         if curr_ltp >= pos.option_target:
+             self._exit_position(candle, "TARGET_3R_HIT", curr_ltp, pre_fetched_ltp=curr_ltp)
+ 
+-    def _exit_position(
++    def _finalize_closed_position(
+         self,
+-        candle: Candle,
+-        reason: str,
+-        sim_option_ltp: Optional[float],
+-        pre_fetched_ltp: Optional[float] = None,
++        *,
++        pos: Position,
++        fill_exit: float,
++        eff_reason: str,
++        eff_ts: datetime,
+     ) -> None:
+-        pos = self.position
+-        assert pos is not None
++        charges = float(self.cfg.estimated_charges_per_trade or 0.0)
++        gross_pnl = round((fill_exit - pos.option_entry) * pos.qty, 2)
++        pnl_net = round(gross_pnl - charges, 2)
+ 
+-        if pre_fetched_ltp is not None and pre_fetched_ltp > 0:
+-            exit_ltp = float(pre_fetched_ltp)
+-        else:
+-            try:
+-                exit_ltp = self.broker.fetch_live_ltp(
+-                    pos.option_symbol, self.opt_exchange, fallback_sim_ltp=sim_option_ltp
+-                )
+-            except ValueError:
+-                exit_ltp = pos.option_entry
+-
+-        order = self.broker.place_exit_order(pos.option_symbol, self.opt_exchange, pos.qty, exit_ltp)
+-        fill_exit = float(order.get("fill_price") or exit_ltp)
+-
+-        pos.exit_time = candle.timestamp
++        pos.exit_time = eff_ts
+         pos.option_exit = fill_exit
+-        pos.exit_reason = reason
+-        pos.realized_pnl = round((fill_exit - pos.option_entry) * pos.qty, 2)
+-        self.daily_realized_pnl = round(self.daily_realized_pnl + pos.realized_pnl, 2)
+-
+-        if reason == "FULL_STOP_LOSS":
++        pos.exit_reason = eff_reason
++        pos.gross_pnl = gross_pnl
++        pos.charges = charges
++        pos.realized_pnl = pnl_net
++        pos.exit_verification_pending = False
++        self.daily_realized_pnl = round(self.daily_realized_pnl + pnl_net, 2)
++
++        if eff_reason == "FULL_STOP_LOSS":
+             self.daily_full_sls += 1
+ 
+         self.closed_positions.append(pos)
+         self.position = None
+-        self.state = (
+-            EngineState.DAILY_HALT
+-            if (
+-                self.daily_full_sls >= self.cfg.max_daily_full_sls
+-                or self.daily_realized_pnl <= self.cfg.daily_max_loss
+-            )
+-            else EngineState.SCANNING_LIQUIDITY
++        self._last_valid_option_ltp = None
++
++        trades_taken = max(self.trade_counter, len(self.closed_positions))
++        cb_hit = (
++            self.daily_full_sls >= self.cfg.max_daily_full_sls
++            or self.daily_realized_pnl <= self.cfg.daily_max_loss
++            or trades_taken >= self.cfg.max_daily_trades
+         )
++        if eff_reason == "HARD_SQUAREOFF_1515":
++            self._daily_halt_reason = "SESSION_END"
++            self.state = EngineState.DAILY_HALT
++        elif cb_hit:
++            self._daily_halt_reason = "CIRCUIT_BREAKER"
++            self.state = EngineState.DAILY_HALT
++        else:
++            self.state = EngineState.SCANNING_LIQUIDITY
++
+         self._log_event(
+             "POSITION_CLOSED",
+             {
+                 "trade_id": pos.trade_id,
+                 "symbol": pos.option_symbol,
+-                "reason": reason,
++                "reason": eff_reason,
+                 "entry": pos.option_entry,
+                 "exit": fill_exit,
+-                "pnl": pos.realized_pnl,
++                "qty": pos.qty,
++                "gross_pnl": gross_pnl,
++                "charges": charges,
++                "pnl": pnl_net,
+                 "daily_pnl": self.daily_realized_pnl,
+                 "daily_full_sls": self.daily_full_sls,
+             },
++            symbol=pos.option_symbol,
++            direction=pos.option_type,
++            mfe_r=pos.mfe_r,
++            mae_r=pos.mae_r,
++            pnl_net=pnl_net,
++            ts=eff_ts,
++        )
++        self.save_state(eff_ts)
++
++    def _exit_position(
++        self,
++        candle: Optional[Candle] = None,
++        reason: Optional[str] = None,
++        sim_option_ltp: Optional[float] = None,
++        pre_fetched_ltp: Optional[float] = None,
++        exit_reason: Optional[str] = None,
++        exit_ts: Optional[datetime] = None,
++    ) -> None:
++        pos = self.position
++        if pos is None:
++            return
++        eff_reason = exit_reason or reason or "EXIT"
++        eff_ts = candle.timestamp if candle is not None else (exit_ts or datetime.now(IST))
++
++        if pre_fetched_ltp is not None and pre_fetched_ltp > 0:
++            exit_ltp = float(pre_fetched_ltp)
++        else:
++            try:
++                exit_ltp = self.broker.fetch_live_ltp(
++                    pos.option_symbol,
++                    self.opt_exchange,
++                    fallback_sim_ltp=sim_option_ltp,
++                    for_order_entry=True,
++                )
++                self._last_valid_option_ltp = float(exit_ltp)
++            except ValueError as exc:
++                if self._last_valid_option_ltp is not None and self._last_valid_option_ltp > 0.0:
++                    exit_ltp = float(self._last_valid_option_ltp)
++                    self._log_event(
++                        "EMERGENCY_EXIT_FALLBACK_LTP",
++                        {
++                            "trade_id": pos.trade_id,
++                            "symbol": pos.option_symbol,
++                            "reason": eff_reason,
++                            "fallback_ltp": exit_ltp,
++                            "error": str(exc),
++                        },
++                        symbol=pos.option_symbol,
++                        direction=pos.option_type,
++                        ts=eff_ts,
++                    )
++                else:
++                    exit_ltp = 0.0
++                    self._log_event(
++                        "EMERGENCY_MARKET_EXIT",
++                        {
++                            "trade_id": pos.trade_id,
++                            "symbol": pos.option_symbol,
++                            "reason": eff_reason,
++                            "error": str(exc),
++                        },
++                        symbol=pos.option_symbol,
++                        direction=pos.option_type,
++                        ts=eff_ts,
++                    )
++
++        try:
++            order = self.broker.place_exit_order(pos.option_symbol, self.opt_exchange, pos.qty, exit_ltp)
++        except Exception as exc:
++            self._log_event(
++                "EXIT_ORDER_FAILED",
++                {
++                    "trade_id": pos.trade_id,
++                    "symbol": pos.option_symbol,
++                    "reason": eff_reason,
++                    "error": str(exc),
++                },
++                symbol=pos.option_symbol,
++                direction=pos.option_type,
++                ts=eff_ts,
++            )
++            return
++
++        fill_exit = float(order.get("fill_price") or exit_ltp)
++        if (
++            not self.cfg.paper_mode
++            and not self.broker.offline_sim
++            and self.broker.root_broker is not None
++            and getattr(self.broker.root_broker, "mode", "").upper() != "SIMULATION"
++        ):
++            ok_verified, verify_msg = _verify_protective_exit(
++                self.broker.root_broker,
++                pos.option_symbol,
++                self.opt_exchange,
++                order,
++                strategy=self.cfg.strategy_name,
++            )
++            if not ok_verified:
++                pos.exit_verification_pending = True
++                pos.exit_reason = eff_reason
++                pos.option_exit = fill_exit
++                self._log_event(
++                    "EXIT_VERIFICATION_PENDING",
++                    {
++                        "trade_id": pos.trade_id,
++                        "orderid": str(order.get("orderid") or ""),
++                        "reason": eff_reason,
++                    },
++                    symbol=pos.option_symbol,
++                    direction=pos.option_type,
++                    reject_reason=verify_msg,
++                    mfe_r=pos.mfe_r,
++                    mae_r=pos.mae_r,
++                    ts=eff_ts,
++                )
++                self.save_state(eff_ts)
++                return
++
++        self._finalize_closed_position(
++            pos=pos,
++            fill_exit=fill_exit,
++            eff_reason=eff_reason,
++            eff_ts=eff_ts,
+         )
+diff --git a/engines/liquidity_vwap/forward_test_runner.py b/engines/liquidity_vwap/forward_test_runner.py
+index e6a8147..0b14ea7 100644
+--- a/engines/liquidity_vwap/forward_test_runner.py
++++ b/engines/liquidity_vwap/forward_test_runner.py
+@@ -25,6 +25,7 @@ def run_synthetic_forward_test() -> None:
+         paper_mode=True,
+         telemetry_mode_tag="FORWARD_TEST",
+         telemetry_log_path=forward_test_log,
++        state_path=os.path.join(REPO_ROOT, "logs", "forward_test_state.json"),
+     )
+     broker = SharedBrokerBridge(cfg, offline_sim=True)
+     broker.sim_option_vwap = 68.0  # Strike-chart Option VWAP < entry premiums (75.0 / 78.0)
+diff --git a/engines/liquidity_vwap/liquidity_tracker.py b/engines/liquidity_vwap/liquidity_tracker.py
+index a694abf..b2ae4b4 100644
+--- a/engines/liquidity_vwap/liquidity_tracker.py
++++ b/engines/liquidity_vwap/liquidity_tracker.py
+@@ -13,11 +13,19 @@ from engines.liquidity_vwap.models import ActiveSweep, Candle, LiquidityLevel, L
+ class LiquidityTracker:
+     """Tracks PDH/PDL, intraday Fresh Swing Highs/Lows, session VWAP, and sweep events."""
+ 
+-    def __init__(self, index_name: str, fractal_n: int, min_sweep: float, max_sweep: float):
++    def __init__(
++        self,
++        index_name: str,
++        fractal_n: int,
++        min_sweep: float,
++        max_sweep: float,
++        mss_displacement_pct: float = 0.0005,
++    ):
+         self.index_name = index_name
+         self.fractal_n = fractal_n
+         self.min_sweep = min_sweep
+         self.max_sweep = max_sweep
++        self.mss_displacement_pct = float(mss_displacement_pct)
+ 
+         self.levels: Dict[str, LiquidityLevel] = {}
+         self.candles_1m: List[Candle] = []
+@@ -26,6 +34,15 @@ class LiquidityTracker:
+         self._prev_cum_pv: float = 0.0
+         self._prev_cum_vol: float = 0.0
+         self.vwap: Optional[float] = None
++        self.last_sweep_conflict: Optional[Dict] = None
++
++        self.mss_direction: Optional[str] = None
++        self.mss_confirmed_at: Optional[datetime] = None
++        self.mss_break_level_id: Optional[str] = None
++        self.mss_break_price: Optional[float] = None
++        self._mss_broken_levels: set[str] = set()
++        self._fsh_consec_above: Dict[str, int] = {}
++        self._fsl_consec_below: Dict[str, int] = {}
+ 
+     def set_previous_day_levels(self, pdh: float, pdl: float, ts: datetime) -> None:
+         self.levels["PDH"] = LiquidityLevel(
+@@ -61,6 +78,7 @@ class LiquidityTracker:
+ 
+         if allow_fresh_marking:
+             self._detect_fresh_fractals()
++        self._evaluate_mss(candle)
+         return True
+ 
+     def _recompute_last_vwap(self, candle: Candle) -> None:
+@@ -114,33 +132,177 @@ class LiquidityTracker:
+                     is_high=False,
+                 )
+ 
++    def _evaluate_mss(self, candle: Candle) -> None:
++        """Tracks 1m MSS confirmation via >=0.05% displacement close or 2 consecutive closes beyond FSH/FSL."""
++        if candle.close <= 0.0:
++            return
++        bull_hit: Optional[LiquidityLevel] = None
++        bear_hit: Optional[LiquidityLevel] = None
++
++        for lvl in self.levels.values():
++            if (
++                lvl.used
++                or lvl.mss_invalidated
++                or lvl.level_id in self._mss_broken_levels
++                or lvl.created_at >= candle.timestamp
++            ):
++                continue
++            if lvl.liq_type == LiquidityType.FRESH_SWING_HIGH:
++                if candle.close > lvl.price:
++                    consec = self._fsh_consec_above.get(lvl.level_id, 0) + 1
++                    self._fsh_consec_above[lvl.level_id] = consec
++                    disp_px = lvl.price * (1.0 + self.mss_displacement_pct)
++                    if candle.close >= disp_px or consec >= 2:
++                        bull_hit = lvl
++                else:
++                    self._fsh_consec_above[lvl.level_id] = 0
++            elif lvl.liq_type == LiquidityType.FRESH_SWING_LOW:
++                if candle.close < lvl.price:
++                    consec = self._fsl_consec_below.get(lvl.level_id, 0) + 1
++                    self._fsl_consec_below[lvl.level_id] = consec
++                    disp_px = lvl.price * (1.0 - self.mss_displacement_pct)
++                    if candle.close <= disp_px or consec >= 2:
++                        bear_hit = lvl
++                else:
++                    self._fsl_consec_below[lvl.level_id] = 0
++
++        if bull_hit is not None and bear_hit is None:
++            self._mss_broken_levels.add(bull_hit.level_id)
++            self.mss_direction = "BULLISH"
++            self.mss_confirmed_at = candle.timestamp
++            self.mss_break_level_id = bull_hit.level_id
++            self.mss_break_price = bull_hit.price
++        elif bear_hit is not None and bull_hit is None:
++            self._mss_broken_levels.add(bear_hit.level_id)
++            self.mss_direction = "BEARISH"
++            self.mss_confirmed_at = candle.timestamp
++            self.mss_break_level_id = bear_hit.level_id
++            self.mss_break_price = bear_hit.price
++
++    def prune_opposite_levels_on_mss(self, now_dt: datetime) -> List[str]:
++        """Prunes stale opposite-side FSH/FSL levels formed prior to confirmed MSS."""
++        if not self.mss_direction or self.mss_confirmed_at is None:
++            return []
++
++        pruned: List[str] = []
++        if self.mss_direction == "BULLISH":
++            post_fsl = [
++                lvl.price
++                for lvl in self.levels.values()
++                if lvl.liq_type == LiquidityType.FRESH_SWING_LOW and lvl.created_at > self.mss_confirmed_at
++            ]
++            protected_low = (
++                min(post_fsl)
++                if post_fsl
++                else min(
++                    (c.low for c in self.candles_1m if c.timestamp >= self.mss_confirmed_at),
++                    default=self.mss_break_price,
++                )
++            )
++            for lvl in self.levels.values():
++                if lvl.used:
++                    continue
++                if lvl.liq_type == LiquidityType.FRESH_SWING_HIGH and lvl.created_at <= self.mss_confirmed_at:
++                    lvl.used = True
++                    lvl.mss_invalidated = True
++                    pruned.append(lvl.level_id)
++                elif (
++                    lvl.liq_type == LiquidityType.FRESH_SWING_LOW
++                    and lvl.created_at < self.mss_confirmed_at
++                    and protected_low is not None
++                    and lvl.price < protected_low
++                ):
++                    lvl.used = True
++                    lvl.mss_invalidated = True
++                    pruned.append(lvl.level_id)
++        elif self.mss_direction == "BEARISH":
++            post_fsh = [
++                lvl.price
++                for lvl in self.levels.values()
++                if lvl.liq_type == LiquidityType.FRESH_SWING_HIGH and lvl.created_at > self.mss_confirmed_at
++            ]
++            protected_high = (
++                max(post_fsh)
++                if post_fsh
++                else max(
++                    (c.high for c in self.candles_1m if c.timestamp >= self.mss_confirmed_at),
++                    default=self.mss_break_price,
++                )
++            )
++            for lvl in self.levels.values():
++                if lvl.used:
++                    continue
++                if lvl.liq_type == LiquidityType.FRESH_SWING_LOW and lvl.created_at <= self.mss_confirmed_at:
++                    lvl.used = True
++                    lvl.mss_invalidated = True
++                    pruned.append(lvl.level_id)
++                elif (
++                    lvl.liq_type == LiquidityType.FRESH_SWING_HIGH
++                    and lvl.created_at < self.mss_confirmed_at
++                    and protected_high is not None
++                    and lvl.price > protected_high
++                ):
++                    lvl.used = True
++                    lvl.mss_invalidated = True
++                    pruned.append(lvl.level_id)
++        return sorted(pruned)
++
+     def scan_for_sweep(self, candle: Candle, allowed_types: List[LiquidityType]) -> Optional[ActiveSweep]:
++        self.last_sweep_conflict = None
++        high_matches: List[LiquidityLevel] = []
++        low_matches: List[LiquidityLevel] = []
++
+         for lvl in self.levels.values():
+             if lvl.used or lvl.liq_type not in allowed_types:
+                 continue
+ 
+             if lvl.is_high:
+                 overshoot = candle.high - lvl.price
+-                if self.min_sweep <= overshoot <= self.max_sweep:
+-                    lvl.swept = True
+-                    return ActiveSweep(
+-                        level=lvl,
+-                        sweep_candle_time=candle.timestamp,
+-                        sweep_extreme=candle.high,
+-                    )
+-                elif overshoot > self.max_sweep:
++                if overshoot > self.max_sweep:
+                     # Genuine trend breakout; invalidate level so we don't fade a runaway move
+                     lvl.used = True
++                elif overshoot >= self.min_sweep:
++                    high_matches.append(lvl)
+             else:
+                 overshoot = lvl.price - candle.low
+-                if self.min_sweep <= overshoot <= self.max_sweep:
+-                    lvl.swept = True
+-                    return ActiveSweep(
+-                        level=lvl,
+-                        sweep_candle_time=candle.timestamp,
+-                        sweep_extreme=candle.low,
+-                    )
+-                elif overshoot > self.max_sweep:
++                if overshoot > self.max_sweep:
+                     lvl.used = True
++                elif overshoot >= self.min_sweep:
++                    low_matches.append(lvl)
++
++        # T18 conflict rule: simultaneous opposing sweeps must not produce ambiguous orders
++        if high_matches and low_matches:
++            for lvl in high_matches + low_matches:
++                lvl.used = True
++            self.last_sweep_conflict = {
++                "high_levels": [l.level_id for l in high_matches],
++                "low_levels": [l.level_id for l in low_matches],
++                "candle_ts": candle.timestamp.isoformat(),
++            }
++            return None
++
++        if high_matches:
++            high_matches.sort(
++                key=lambda l: (0 if l.liq_type == LiquidityType.PDH else 1, -l.price, l.created_at)
++            )
++            winner = high_matches[0]
++            winner.swept = True
++            return ActiveSweep(
++                level=winner,
++                sweep_candle_time=candle.timestamp,
++                sweep_extreme=candle.high,
++            )
++
++        if low_matches:
++            low_matches.sort(
++                key=lambda l: (0 if l.liq_type == LiquidityType.PDL else 1, l.price, l.created_at)
++            )
++            winner = low_matches[0]
++            winner.swept = True
++            return ActiveSweep(
++                level=winner,
++                sweep_candle_time=candle.timestamp,
++                sweep_extreme=candle.low,
++            )
+ 
+         return None
+diff --git a/engines/liquidity_vwap/live_runner.py b/engines/liquidity_vwap/live_runner.py
+index 9f54ae6..ba2031c 100644
+--- a/engines/liquidity_vwap/live_runner.py
++++ b/engines/liquidity_vwap/live_runner.py
+@@ -11,6 +11,15 @@ if REPO_ROOT not in sys.path:
+     sys.path.insert(0, REPO_ROOT)
+ 
+ import config as root_config
++from engines.common.feed_health import (
++    FEED_DEAD,
++    FEED_DEAD_TIMEOUT_SEC,
++    FEED_LIVE,
++    FEED_MAX_RECOVERY_ATTEMPTS,
++    FEED_RECOVERING,
++    FEED_STALE,
++    FeedHealthMachine,
++)
+ from engines.liquidity_vwap.engine import LiquidityVWAPEngine, SharedBrokerBridge
+ from engines.liquidity_vwap.models import Candle, EngineConfig, EngineState
+ 
+@@ -38,10 +47,21 @@ class FeedHealthWatchdog:
+         stale_threshold_sec: float = FEED_STALE_THRESHOLD_SEC,
+         resubscribe_cooldown_sec: float = FEED_RESUBSCRIBE_COOLDOWN_SEC,
+         rest_cooldown_sec: float = FEED_REST_COOLDOWN_SEC,
++        dead_timeout_sec: float = FEED_DEAD_TIMEOUT_SEC,
++        max_recovery_attempts: int = FEED_MAX_RECOVERY_ATTEMPTS,
+     ):
+         self.stale_threshold_sec = float(stale_threshold_sec)
+         self.resubscribe_cooldown_sec = float(resubscribe_cooldown_sec)
+         self.rest_cooldown_sec = float(rest_cooldown_sec)
++        self.dead_timeout_sec = float(dead_timeout_sec)
++        self.max_recovery_attempts = int(max_recovery_attempts)
++        self.machine = FeedHealthMachine(
++            stale_threshold_sec=self.stale_threshold_sec,
++            dead_timeout_sec=self.dead_timeout_sec,
++            recovery_cooldown_sec=self.resubscribe_cooldown_sec,
++            rest_cooldown_sec=self.rest_cooldown_sec,
++            max_recovery_attempts=self.max_recovery_attempts,
++        )
+         self._symbols: Dict[Tuple[str, str], Dict] = {}
+ 
+     def _ensure(self, symbol: str, exchange: str) -> Dict:
+@@ -51,6 +71,7 @@ class FeedHealthWatchdog:
+                 "last_valid_tick_ts": None,
+                 "last_ws_tick_ts": None,
+                 "stale": False,
++                "feed_state": FEED_LIVE,
+                 "stale_since": None,
+                 "last_stale_log_ts": 0.0,
+                 "last_rest_fallback_ts": 0.0,
+@@ -59,6 +80,9 @@ class FeedHealthWatchdog:
+             }
+         return self._symbols[key]
+ 
++    def is_feed_dead(self, symbol: str, exchange: str) -> bool:
++        return self._ensure(symbol, exchange).get("feed_state") == FEED_DEAD
++
+     def mark_initialized(self, symbol: str, exchange: str, now_mono: Optional[float] = None) -> None:
+         rec = self._ensure(symbol, exchange)
+         now_m = pytime.monotonic() if now_mono is None else float(now_mono)
+@@ -120,9 +144,11 @@ class FeedHealthWatchdog:
+                 if confirmed_fresh:
+                     was_stale = rec["stale"]
+                     rec["stale"] = False
++                    rec["feed_state"] = FEED_LIVE
+                     rec["stale_since"] = None
+                     rec["last_valid_tick_ts"] = now_m
+                     rec["last_ws_tick_ts"] = ws_tick_ts or now_m
++                    self.machine.process_quote(symbol, {"ltp": float(ws_ltp)}, now_ist=now_dt, now_mono=now_m)
+                     if was_stale:
+                         print(f"\n[FEED RESUMED] Fresh WebSocket ticks confirmed for {exchange}:{symbol} @ {ws_ltp:.2f}.")
+                     return float(ws_ltp), True
+@@ -143,6 +169,7 @@ class FeedHealthWatchdog:
+             ):
+                 if not rec["stale"]:
+                     rec["stale"] = True
++                    rec["feed_state"] = FEED_STALE
+                     rec["stale_since"] = now_m
+ 
+                 if (now_m - rec["last_stale_log_ts"]) >= 15.0:
+@@ -155,6 +182,8 @@ class FeedHealthWatchdog:
+                 if hasattr(rb, "resubscribe_quote"):
+                     if rb.resubscribe_quote(symbol, exchange, cooldown_sec=self.resubscribe_cooldown_sec):
+                         rec["resub_attempts"] += 1
++                        if rec["feed_state"] == FEED_STALE:
++                            rec["feed_state"] = FEED_RECOVERING
+ 
+                 # Controlled REST fallback strictly honoring 60s global REST cooldown (never a 15s bypass)
+                 if (
+@@ -174,6 +203,18 @@ class FeedHealthWatchdog:
+                     except Exception:
+                         pass
+ 
++                stale_elapsed = max(0.0, now_m - rec["stale_since"]) if rec["stale_since"] is not None else 0.0
++                if (
++                    stale_elapsed >= self.dead_timeout_sec
++                    and rec["resub_attempts"] >= self.max_recovery_attempts
++                    and rec["feed_state"] != FEED_DEAD
++                ):
++                    rec["feed_state"] = FEED_DEAD
++                    print(
++                        f"\n[FEED DEAD] {exchange}:{symbol} recovery exhausted "
++                        f"({rec['resub_attempts']} attempts, {stale_elapsed:.1f}s stale)."
++                    )
++
+             return None, False
+ 
+         # Non-WS REST fallback path (still strictly respects 60s cooldown & blocks stale_cache)
+@@ -316,7 +357,7 @@ def _recover_daily_stats_from_telemetry(
+                     and rec.get("event") == "POSITION_CLOSED"
+                 ):
+                     trade_count += 1
+-                    daily_pnl += float(rec.get("pnl", 0.0) or 0.0)
++                    daily_pnl += float(rec.get("pnl_net", rec.get("pnl", 0.0)) or 0.0)
+                     if rec.get("reason") == "FULL_STOP_LOSS":
+                         full_sls += 1
+     except Exception:
+@@ -547,6 +588,126 @@ def _hydrate_today_1m_bars(
+     return hydrated
+ 
+ 
++def _process_live_tick_step(
++    *,
++    engine: LiquidityVWAPEngine,
++    bridge: SharedBrokerBridge,
++    watchdog: FeedHealthWatchdog,
++    cfg: EngineConfig,
++    idx: str,
++    spot_symbol: str,
++    spot_exchange: str,
++    now: datetime,
++    current_bar: Optional[Candle],
++    fallback_sim_ltp: Optional[float] = None,
++) -> Tuple[Optional[Candle], bool, float]:
++    """
++    Executes one live-runner polling iteration.
++    Returns (updated_current_bar, should_break, sleep_seconds).
++    """
++    now_t = now.time()
++
++    if engine.state == EngineState.DAILY_HALT:
++        print("\n[HALT] Engine reached DAILY_HALT. Stopping cleanly.")
++        return current_bar, True, 0.0
++
++    # 1. Hard 15:15 IST square-off: never skip exit due to unfinalized 15:14 bar or spot_ltp=0.0
++    if now_t >= cfg.hard_squareoff_time:
++        if current_bar is not None and current_bar.timestamp.time() < cfg.hard_squareoff_time:
++            engine.on_1m_bar(current_bar)
++        engine.force_squareoff_eod(now, exit_reason="HARD_SQUAREOFF_1515")
++        if engine.position is not None and getattr(engine.position, "exit_verification_pending", False):
++            return current_bar, False, FEED_PAUSE_POLL_SEC
++        print(f"\n[EOD] Reached {cfg.hard_squareoff_time.strftime('%H:%M')} IST square-off. Exiting.")
++        return current_bar, True, 0.0
++
++    if now_t < cfg.market_open:
++        return current_bar, False, cfg.quote_cooldown_sec
++
++    # 2. Poll spot feed; if stale, decouple open-position option SL/Target monitoring from spot skip
++    spot_ltp, is_fresh_tick = watchdog.poll_fresh_ltp(
++        spot_symbol,
++        spot_exchange,
++        bridge=bridge,
++        now_dt=now,
++        fallback_sim_ltp=fallback_sim_ltp,
++    )
++    spot_valid = bool(is_fresh_tick and spot_ltp is not None and spot_ltp > 0.0)
++
++    if not spot_valid:
++        if engine.position is not None:
++            opt_sym = engine.position.option_symbol
++            watchdog.mark_initialized(opt_sym, engine.opt_exchange)
++            if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
++                watchdog.poll_fresh_ltp(
++                    opt_sym,
++                    engine.opt_exchange,
++                    bridge=bridge,
++                    now_dt=now,
++                )
++            if watchdog.is_feed_dead(opt_sym, engine.opt_exchange):
++                engine.force_squareoff_eod(now, exit_reason="FEED_DEAD_EMERGENCY_EXIT")
++            else:
++                # Keep option SL / BE / Target monitoring active with spot_ltp=None (index SL paused)
++                engine.check_open_position_tick(now, spot_ltp=None)
++        sleep_sec = FEED_PAUSE_POLL_SEC if (
++            bridge.is_rate_limited() or watchdog.get_record(spot_symbol, spot_exchange).get("stale")
++        ) else cfg.quote_cooldown_sec
++        return current_bar, False, sleep_sec
++
++    assert spot_ltp is not None
++    # 3. Update 1m spot bar continuously (even if option feed pauses)
++    bar_minute = now.replace(second=0, microsecond=0)
++    if current_bar is None:
++        current_bar = Candle(
++            timestamp=bar_minute,
++            open=spot_ltp,
++            high=spot_ltp,
++            low=spot_ltp,
++            close=spot_ltp,
++            volume=0.0,
++        )
++    elif bar_minute > current_bar.timestamp:
++        engine.on_1m_bar(current_bar)
++        current_bar = Candle(
++            timestamp=bar_minute,
++            open=spot_ltp,
++            high=spot_ltp,
++            low=spot_ltp,
++            close=spot_ltp,
++            volume=0.0,
++        )
++    else:
++        current_bar.high = max(current_bar.high, spot_ltp)
++        current_bar.low = min(current_bar.low, spot_ltp)
++        current_bar.close = spot_ltp
++
++    # 4. Monitor active option position (refresh option watchdog, then run tick checks)
++    if engine.position is not None:
++        opt_sym = engine.position.option_symbol
++        watchdog.mark_initialized(opt_sym, engine.opt_exchange)
++        if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
++            watchdog.poll_fresh_ltp(
++                opt_sym,
++                engine.opt_exchange,
++                bridge=bridge,
++                now_dt=now,
++            )
++        if engine.position is not None:
++            if watchdog.is_feed_dead(opt_sym, engine.opt_exchange):
++                engine.force_squareoff_eod(now, spot_ltp=spot_ltp, exit_reason="FEED_DEAD_EMERGENCY_EXIT")
++            else:
++                engine.check_open_position_tick(now, spot_ltp=spot_ltp)
++
++    pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
++    print(
++        f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | Levels {len(engine.tracker.levels)} | {engine.state.value}{pos_s}   ",
++        end="\r",
++        flush=True,
++    )
++    return current_bar, False, cfg.quote_cooldown_sec
++
++
+ def run_live(
+     auto_mode: bool = False,
+     preferred_index: str = "AUTO",
+@@ -586,10 +747,14 @@ def run_live(
+         engine.daily_realized_pnl = rec_pnl
+         engine.daily_full_sls = rec_sls
+         engine.trade_counter = rec_trades
+-        if rec_pnl <= cfg.daily_max_loss or rec_sls >= cfg.max_daily_full_sls:
++        if (
++            rec_pnl <= cfg.daily_max_loss
++            or rec_sls >= cfg.max_daily_full_sls
++            or rec_trades >= cfg.max_daily_trades
++        ):
+             print(
+                 f"[DAILY CAP REACHED] Recovered today P&L ₹{rec_pnl:.2f} (cap ₹{cfg.daily_max_loss:.2f}) "
+-                f"| Full SLs: {rec_sls}/{cfg.max_daily_full_sls}. Halting."
++                f"| Full SLs: {rec_sls}/{cfg.max_daily_full_sls} | Trades: {rec_trades}/{cfg.max_daily_trades}. Halting."
+             )
+             return
+ 
+@@ -635,10 +800,12 @@ def run_live(
+         else:
+             hydrated = _hydrate_today_1m_bars(engine, bridge, spot_symbol, spot_exchange, today)
+             now = datetime.now()
+-        if engine.cfg.market_open <= now.time() < engine.cfg.morning_window_start:
+-            engine.state = EngineState.OPENING_COOLDOWN
+-        elif now.time() >= engine.cfg.morning_window_start:
+-            engine.state = EngineState.SCANNING_LIQUIDITY
++        engine.reconcile_on_startup(now)
++        if engine.position is None:
++            if engine.cfg.market_open <= now.time() < engine.cfg.morning_window_start:
++                engine.state = EngineState.OPENING_COOLDOWN
++            elif now.time() >= engine.cfg.morning_window_start:
++                engine.state = EngineState.SCANNING_LIQUIDITY
+         print(
+             f"[HYDRATED] {hydrated} 1m bars | Levels: {list(engine.tracker.levels.keys())} "
+             f"| Daily P&L: ₹{engine.daily_realized_pnl:.2f} (Cap: ₹{cfg.daily_max_loss:.0f})"
+@@ -650,89 +817,21 @@ def run_live(
+ 
+         while True:
+             now = datetime.now()
+-            now_t = now.time()
+-
+-            if engine.state == EngineState.DAILY_HALT:
+-                print("\n[HALT] Engine reached DAILY_HALT. Stopping cleanly.")
+-                break
+-
+-            if now_t >= cfg.hard_squareoff_time:
+-                if current_bar is not None:
+-                    engine.on_1m_bar(current_bar)
+-                elif engine.position is not None:
+-                    engine.check_open_position_tick(now, current_bar.close if current_bar else 0.0)
+-                print(f"\n[EOD] Reached {cfg.hard_squareoff_time.strftime('%H:%M')} IST square-off. Exiting.")
+-                break
+-
+-            if now_t < cfg.market_open:
+-                pytime.sleep(cfg.quote_cooldown_sec)
+-                continue
+-
+-            spot_ltp, is_fresh_tick = watchdog.poll_fresh_ltp(
+-                spot_symbol,
+-                spot_exchange,
++            current_bar, should_break, sleep_sec = _process_live_tick_step(
++                engine=engine,
+                 bridge=bridge,
+-                now_dt=now,
++                watchdog=watchdog,
++                cfg=cfg,
++                idx=idx,
++                spot_symbol=spot_symbol,
++                spot_exchange=spot_exchange,
++                now=now,
++                current_bar=current_bar,
+                 fallback_sim_ltp=84050.0 if root_config.MODE == "SIMULATION" else None,
+             )
+-            if not is_fresh_tick or spot_ltp is None or spot_ltp <= 0.0:
+-                sleep_sec = FEED_PAUSE_POLL_SEC if (
+-                    bridge.is_rate_limited() or watchdog.get_record(spot_symbol, spot_exchange).get("stale")
+-                ) else cfg.quote_cooldown_sec
+-                pytime.sleep(sleep_sec)
+-                continue
+-
+-            if engine.position is not None:
+-                opt_sym = engine.position.option_symbol
+-                watchdog.mark_initialized(opt_sym, engine.opt_exchange)
+-                if bridge.root_broker is not None and getattr(bridge.root_broker, "ws_connected", False):
+-                    _, opt_fresh = watchdog.poll_fresh_ltp(
+-                        opt_sym,
+-                        engine.opt_exchange,
+-                        bridge=bridge,
+-                        now_dt=now,
+-                    )
+-                    if not opt_fresh and watchdog.get_record(opt_sym, engine.opt_exchange).get("stale"):
+-                        pytime.sleep(cfg.quote_cooldown_sec)
+-                        continue
+-
+-            bar_minute = now.replace(second=0, microsecond=0)
+-            if current_bar is None:
+-                current_bar = Candle(
+-                    timestamp=bar_minute,
+-                    open=spot_ltp,
+-                    high=spot_ltp,
+-                    low=spot_ltp,
+-                    close=spot_ltp,
+-                    volume=0.0,
+-                )
+-            elif bar_minute > current_bar.timestamp:
+-                # Finalize previous 1m candle and feed deterministic state machine
+-                engine.on_1m_bar(current_bar)
+-                current_bar = Candle(
+-                    timestamp=bar_minute,
+-                    open=spot_ltp,
+-                    high=spot_ltp,
+-                    low=spot_ltp,
+-                    close=spot_ltp,
+-                    volume=0.0,
+-                )
+-            else:
+-                current_bar.high = max(current_bar.high, spot_ltp)
+-                current_bar.low = min(current_bar.low, spot_ltp)
+-                current_bar.close = spot_ltp
+-
+-            # Monitor active option position on live ticks between bar closes
+-            if engine.position is not None:
+-                engine.check_open_position_tick(now, spot_ltp)
+-
+-            pos_s = f" | POS {engine.position.option_symbol}" if engine.position else ""
+-            print(
+-                f"  [{now.strftime('%H:%M:%S')}] {idx} {spot_ltp:.2f} | Levels {len(engine.tracker.levels)} | {engine.state.value}{pos_s}   ",
+-                end="\r",
+-                flush=True,
+-            )
+-            pytime.sleep(cfg.quote_cooldown_sec)
++            if should_break:
++                break
++            pytime.sleep(sleep_sec)
+     except KeyboardInterrupt:
+         print("\n[SHUTDOWN] Interrupted by user.")
+     finally:
+diff --git a/engines/liquidity_vwap/models.py b/engines/liquidity_vwap/models.py
+index 745161e..df387c0 100644
+--- a/engines/liquidity_vwap/models.py
++++ b/engines/liquidity_vwap/models.py
+@@ -102,6 +102,14 @@ class EngineConfig:
+     max_daily_trades: int = 3
+     quote_cooldown_sec: float = 1.5
+     max_chase_pct: float = 0.25
++    estimated_charges_per_trade: float = field(
++        default_factory=lambda: float(getattr(root_config, "ESTIMATED_CHARGES_PER_TRADE", 55.0))
++    )
++    mss_displacement_pct: float = 0.0005
++    enable_1330_mss_pruning: bool = True
++    state_path: str = field(
++        default_factory=lambda: os.path.join(REPO_ROOT, "logs", "liquidity_vwap_state.json")
++    )
+     telemetry_log_path: str = field(
+         default_factory=lambda: os.path.join(REPO_ROOT, "logs", "liquidity_vwap_telemetry.jsonl")
+     )
+@@ -135,6 +143,7 @@ class LiquidityLevel:
+     is_high: bool          # True for PDH / Fresh Swing High, False for PDL / Fresh Swing Low
+     swept: bool = False
+     used: bool = False     # Single-fire guard: once traded/invalidated, never re-trigger
++    mss_invalidated: bool = False
+ 
+ 
+ @dataclass
+@@ -164,3 +173,9 @@ class Position:
+     option_exit: Optional[float] = None
+     exit_reason: Optional[str] = None
+     realized_pnl: float = 0.0
++    orderid: str = ""
++    gross_pnl: float = 0.0
++    charges: float = 0.0
++    mfe_r: float = 0.0
++    mae_r: float = 0.0
++    exit_verification_pending: bool = False
+diff --git a/engines/options_momentum/engine.py b/engines/options_momentum/engine.py
+index d455f45..d1debe4 100644
+--- a/engines/options_momentum/engine.py
++++ b/engines/options_momentum/engine.py
+@@ -12,11 +12,24 @@ if REPO_ROOT not in sys.path:
+ 
+ from broker_adapter import BrokerAdapter
+ import config
++from engines.common.feed_health import FEED_DEAD, FeedHealthMachine, _verify_protective_exit
++from engines.common.lifecycle import (
++    IST,
++    EnginePhase,
++    EngineSubstate,
++    TelemetryWriter,
++    now_ist,
++    recover_daily_stats_from_telemetry,
++)
++from engines.options_momentum import screener as strike_screener
+ 
+ LOG_FILE = os.path.join(REPO_ROOT, "v3_paper_trades_log.csv")
+ ACTIVE_OPTIONS_CONFIG_PATH = os.path.join(
+     REPO_ROOT, "logs", "active_options_config.json"
+ )
++V3_TELEMETRY_PATH = getattr(
++    config, "V3_TELEMETRY_PATH", os.path.join(REPO_ROOT, "logs", "v3_telemetry.jsonl")
++)
+ EXPECTED_HEADER = [
+     "Timestamp",
+     "Symbol",
+@@ -198,6 +211,89 @@ def sync_strike_indicators(broker, state, sym, exchange):
+   )
+ 
+ 
++def _stage_to_canonical_substate(stage: str):
++  if stage == "INITIAL_SL":
++    return EngineSubstate.INITIAL_SL
++  if stage == "STAGE1_1.5R_BREAKEVEN":
++    return EngineSubstate.BREAKEVEN
++  if stage == "STAGE2_PROFIT_TRAIL":
++    return EngineSubstate.PROFIT_TRAIL
++  return None
++
++
++def _v3_emit(
++    telemetry,
++    *,
++    state: EnginePhase,
++    event: str,
++    substate=None,
++    symbol=None,
++    direction=None,
++    daily_pnl: float = 0.0,
++    reject_reason=None,
++    pnl_net: float = 0.0,
++    extra=None,
++):
++  if telemetry is None:
++    return
++  telemetry.emit(
++      state=state,
++      substate=substate,
++      event=event,
++      symbol=symbol,
++      direction=direction,
++      daily_pnl=daily_pnl,
++      reject_reason=reject_reason,
++      pnl_net=pnl_net,
++      extra=extra,
++  )
++
++
++def evaluate_midday_direction_reassessment(
++    *,
++    now_t: datetime.time,
++    current_direction: str,
++    spot_candles,
++    enabled: bool = False,
++    displacement_pct: float = 0.0005,
++):
++  """
++  Optional 10:00 / 11:30 IST spot-MSS direction reassessment (CE <-> PE).
++  Disabled by default behind config.OPTIONS_ENABLE_MIDDAY_REASSESSMENT=False.
++  Returns (target_direction, changed, reason).
++  """
++  curr_dir = (current_direction or "PE").strip().upper()
++  if not enabled:
++    return curr_dir, False, "disabled_by_default"
++  if now_t < datetime.time(10, 0):
++    return curr_dir, False, "before_1000_checkpoint"
++  if not spot_candles or len(spot_candles) < 4:
++    return curr_dir, False, "insufficient_spot_candles"
++
++  prior = spot_candles[:-1]
++  last_close = float(spot_candles[-1].get("close", 0.0) or 0.0)
++  prev_close = float(spot_candles[-2].get("close", 0.0) or 0.0)
++  swing_high = max(float(c.get("high", 0.0) or 0.0) for c in prior)
++  swing_low = min(float(c.get("low", 0.0) or 0.0) for c in prior)
++
++  bullish_mss = swing_high > 0.0 and (
++      last_close >= swing_high * (1.0 + displacement_pct)
++      or (last_close > swing_high and prev_close > swing_high)
++  )
++  bearish_mss = swing_low > 0.0 and (
++      last_close <= swing_low * (1.0 - displacement_pct)
++      or (last_close < swing_low and prev_close < swing_low)
++  )
++
++  if bullish_mss and not bearish_mss:
++    target = "CE"
++    return target, (target != curr_dir), "bullish_mss"
++  if bearish_mss and not bullish_mss:
++    target = "PE"
++    return target, (target != curr_dir), "bearish_mss"
++  return curr_dir, False, "no_mss_break"
++
++
+ def _execute_exit(
+     broker,
+     active_sym,
+@@ -212,13 +308,38 @@ def _execute_exit(
+     daily_pnl,
+     trades_today,
+     now,
++    telemetry=None,
++    direction=None,
+ ):
+-  """Places exit order, logs atomic trade record, and returns (success, new_daily_pnl, new_trades_today)."""
++  """Places exit order, verifies protective exit, logs atomic trade record, and returns (success, new_daily_pnl, new_trades_today)."""
+   exit_resp = broker.place_market_order(active_sym, exchange, "SELL", qty)
+   if not exit_resp or exit_resp.get("status") != "success":
+     return False, daily_pnl, trades_today
+ 
+-  exit_px = exit_resp["fill_price"] if exit_resp["fill_price"] > 0 else fallback_px
++  can_verify = (
++      getattr(broker, "mode", "").upper() == "SIMULATION"
++      or getattr(broker, "client", None) is not None
++      or (hasattr(broker, "get_orderbook") and hasattr(broker, "get_positions"))
++  )
++  if can_verify:
++    ok_verified, verify_msg = _verify_protective_exit(
++        broker, active_sym, exchange, exit_resp, strategy="V3_Momentum_Engine"
++    )
++    if not ok_verified:
++      print(f"\n[EXIT VERIFY PENDING | {active_sym}] {verify_msg}")
++      _v3_emit(
++          telemetry,
++          state=EnginePhase.IN_POSITION,
++          substate=_stage_to_canonical_substate(stage),
++          event="EXIT_VERIFICATION_PENDING",
++          symbol=active_sym,
++          direction=direction,
++          daily_pnl=daily_pnl,
++          reject_reason=verify_msg,
++      )
++      return False, daily_pnl, trades_today
++
++  exit_px = exit_resp["fill_price"] if exit_resp.get("fill_price", 0) > 0 else fallback_px
+   gross = round((exit_px - entry_price) * qty, 2)
+   net = round(gross - charges_per_trade, 2)
+   new_daily_pnl = round(daily_pnl + net, 2)
+@@ -227,6 +348,23 @@ def _execute_exit(
+       f"\n[EXIT EXECUTED] {active_sym} @ ₹{exit_px:.2f} | Reason: {exit_reason}"
+       f" | Net P&L: ₹{net:.2f} | Daily P&L: ₹{new_daily_pnl:.2f} | Trades: {new_trades_today}"
+   )
++  _v3_emit(
++      telemetry,
++      state=EnginePhase.HUNTING_SETUP,
++      event="POSITION_CLOSED",
++      symbol=active_sym,
++      direction=direction,
++      daily_pnl=new_daily_pnl,
++      pnl_net=net,
++      extra={
++          "reason": exit_reason,
++          "entry": round(entry_price, 2),
++          "exit": round(exit_px, 2),
++          "qty": qty,
++          "gross_pnl": gross,
++          "charges": charges_per_trade,
++      },
++  )
+   log_trade([
+       now.strftime("%Y-%m-%d %H:%M:%S"),
+       active_sym,
+@@ -532,6 +670,22 @@ def load_active_options_config(path=None):
+ def run_v3_engine(auto_mode=False):
+   daily_pnl, trades_today = init_csv()
+   broker = BrokerAdapter()
++  mode_tag = (
++      "SIMULATION"
++      if config.MODE == "SIMULATION"
++      else (
++          "PAPER"
++          if (getattr(broker, "is_analyze_or_paper_mode", None) and broker.is_analyze_or_paper_mode(strategy="V3_Momentum_Engine"))
++          else "LIVE"
++      )
++  )
++  telemetry = TelemetryWriter(log_path=V3_TELEMETRY_PATH, engine="options_momentum", mode=mode_tag)
++  tel_pnl, tel_trades = recover_daily_stats_from_telemetry(
++      V3_TELEMETRY_PATH, now_ist().date(), engine="options_momentum", allowed_modes=(mode_tag,)
++  )
++  if tel_trades > trades_today:
++    daily_pnl = tel_pnl
++    trades_today = tel_trades
+ 
+   active_cfg = load_active_options_config()
+   if active_cfg:
+@@ -631,6 +785,25 @@ def run_v3_engine(auto_mode=False):
+   max_trades = getattr(config, "MAX_TRADES_PER_DAY", 3)
+   max_daily_loss = getattr(config, "OPTIONS_DAILY_MAX_LOSS", getattr(config, "MAX_DAILY_LOSS", -1200.0))
+   risk_guard = OptionsRiskHeadroomGuard(daily_loss_cap=max_daily_loss)
++  feed_health = FeedHealthMachine(symbols=strikes)
++  midday_reassessment_enabled = bool(getattr(config, "OPTIONS_ENABLE_MIDDAY_REASSESSMENT", False))
++  reassessed_slots = set()
++  current_direction = "CE" if (active_sym.endswith("CE")) else "PE"
++
++  _v3_emit(
++      telemetry,
++      state=EnginePhase.PRE_MARKET_INIT,
++      event="SESSION_INIT",
++      symbol=active_sym,
++      direction=current_direction,
++      daily_pnl=daily_pnl,
++      extra={
++          "underlying": underlying,
++          "exchange": exchange,
++          "qty": qty,
++          "midday_reassessment_enabled": midday_reassessment_enabled,
++      },
++  )
+ 
+   last_bucket = current_candle_bucket()
+   discard_first_partial_bucket = config.MODE != "SIMULATION"
+@@ -654,14 +827,36 @@ def run_v3_engine(auto_mode=False):
+ 
+       # 1. Daily Kill-Switch Guard
+       if trades_today >= max_trades:
++        _v3_emit(
++            telemetry,
++            state=EnginePhase.SESSION_HANDOVER,
++            substate=EngineSubstate.DAILY_HALT,
++            event="DAILY_HALT",
++            daily_pnl=daily_pnl,
++            reject_reason="MAX_TRADES_REACHED",
++        )
+         print(f"\n[DAILY LIMIT REACHED] {trades_today}/{max_trades} trades executed today. Stopping.")
+         break
+       if daily_pnl <= max_daily_loss:
++        _v3_emit(
++            telemetry,
++            state=EnginePhase.SESSION_HANDOVER,
++            substate=EngineSubstate.DAILY_HALT,
++            event="DAILY_HALT",
++            daily_pnl=daily_pnl,
++            reject_reason="DAILY_LOSS_CAP",
++        )
+         print(f"\n[KILL SWITCH TRIGGERED] Daily P&L ₹{daily_pnl:.2f} <= ₹{max_daily_loss:.2f}. Halting.")
+         break
+ 
+       # 2. Hunting Window Cutoff Check
+       if not in_trade and now_t >= window_end:
++        _v3_emit(
++            telemetry,
++            state=EnginePhase.SESSION_HANDOVER,
++            event="SESSION_END",
++            daily_pnl=daily_pnl,
++        )
+         print(f"\n[WINDOW CLOSED] Past {window_end.strftime('%H:%M')} entry cutoff with no open position.")
+         break
+ 
+@@ -676,6 +871,7 @@ def run_v3_engine(auto_mode=False):
+               broker, active_sym, exchange, qty, entry_price, highest_price,
+               stage, "SIM_END_SQUAREOFF", last_ltp, charges_per_trade,
+               daily_pnl, trades_today, now,
++              telemetry=telemetry, direction=current_direction,
+           )
+           if ok:
+             risk_guard.release_open_position(active_sym)
+@@ -683,8 +879,9 @@ def run_v3_engine(auto_mode=False):
+           print("\n[SIMULATION COMPLETE] Closed open simulated trade at series end.")
+           break
+ 
+-      # 3. Poll active strike (WebSocket primary + REST fallback + Verified Failsafe Exit)
++      # 3. Poll active strike (WebSocket primary + FeedHealthMachine + Verified Failsafe Exit)
+       q = broker.get_quote(active_sym, exchange)
++      fh_state = feed_health.process_quote(active_sym, q)
+       if q and q.get("ltp", 0) > 0:
+         consecutive_quote_failures = 0
+         if feed_paused_logged:
+@@ -711,9 +908,10 @@ def run_v3_engine(auto_mode=False):
+         continue
+       else:
+         feed_paused_logged = False
++        fh_state = feed_health.attempt_recovery(active_sym, broker, exchange)
+         consecutive_quote_failures += 1
+-        if consecutive_quote_failures >= MAX_QUOTE_FAILURES:
+-          print(f"\n[CRITICAL FEED ALERT] {consecutive_quote_failures} consecutive quote failures on {active_sym}!")
++        if fh_state == FEED_DEAD or consecutive_quote_failures >= MAX_QUOTE_FAILURES:
++          print(f"\n[CRITICAL FEED ALERT] {consecutive_quote_failures} consecutive quote failures / {fh_state} on {active_sym}!")
+           if in_trade:
+             print("[FAIL-SAFE EXIT] Attempting immediate MARKET exit due to broken data feed...")
+             last_ltp = (
+@@ -735,6 +933,8 @@ def run_v3_engine(auto_mode=False):
+                 daily_pnl,
+                 trades_today,
+                 now,
++                telemetry=telemetry,
++                direction=current_direction,
+             )
+             if ok:
+               risk_guard.release_open_position(active_sym)
+@@ -809,6 +1009,46 @@ def run_v3_engine(auto_mode=False):
+               state[active_sym]["candle_start_vol"] = float(cand_q.get("volume", 0.0) or 0.0)
+               break
+ 
++        # Optional 10:00 / 11:30 IST CE<->PE MSS reassessment (disabled by default)
++        if not in_trade and midday_reassessment_enabled:
++          slot_key = "1130" if now_t >= datetime.time(11, 30) else ("1000" if now_t >= datetime.time(10, 0) else None)
++          if slot_key and slot_key not in reassessed_slots:
++            reassessed_slots.add(slot_key)
++            spot_sym = "SENSEX" if exchange == "BFO" else "NIFTY"
++            spot_exch = "BSE_INDEX" if spot_sym == "SENSEX" else "NSE_INDEX"
++            today_str = now.date().strftime("%Y-%m-%d")
++            spot_hist = broker.fetch_intraday_history(spot_sym, spot_exch, "3m", today_str, today_str) if hasattr(broker, "fetch_intraday_history") else []
++            new_dir, changed, reason_mss = evaluate_midday_direction_reassessment(
++                now_t=now_t,
++                current_direction=current_direction,
++                spot_candles=spot_hist,
++                enabled=midday_reassessment_enabled,
++            )
++            if changed:
++              res = strike_screener.screen_strikes(index_name=spot_sym, opt_type=new_dir, auto=True, broker=broker)
++              if res and res.get("candidate_strikes"):
++                strikes = list(res["candidate_strikes"])
++                for ns in strikes:
++                  if ns not in state:
++                    state[ns] = {
++                        "ticks": [], "candles": [], "sum_pv": 0.0, "sum_vol": 0.0,
++                        "session_vwap": 0.0, "candle_start_vol": None, "hydrated": False, "last_quote": None,
++                    }
++                broker.subscribe_batch(strikes, exchange)
++                active_idx = 0
++                active_sym = strikes[0]
++                sync_strike_indicators(broker, state, active_sym, exchange)
++                current_direction = new_dir
++                _v3_emit(
++                    telemetry,
++                    state=EnginePhase.HUNTING_SETUP,
++                    event="MIDDAY_DIRECTION_REASSESSED",
++                    symbol=active_sym,
++                    direction=new_dir,
++                    daily_pnl=daily_pnl,
++                    extra={"slot": slot_key, "reason": reason_mss, "strikes": strikes},
++                )
++
+       # 5. Intra-Candle Tick Exit Management
+       if in_trade and state[active_sym]["last_quote"]:
+         ltp = state[active_sym]["last_quote"]["ltp"]
+@@ -820,6 +1060,16 @@ def run_v3_engine(auto_mode=False):
+           be_sl = round(entry_price + 0.30, 2)
+           stop_loss = max(stop_loss, be_sl)
+           stage = "STAGE1_1.5R_BREAKEVEN"
++          _v3_emit(
++              telemetry,
++              state=EnginePhase.IN_POSITION,
++              substate=EngineSubstate.BREAKEVEN,
++              event="BREAKEVEN_ARMED",
++              symbol=active_sym,
++              direction=current_direction,
++              daily_pnl=daily_pnl,
++              extra={"new_sl": stop_loss, "curr_ltp": ltp},
++          )
+           print(
+               f"\n[STAGE 1: 1.5R BREAKEVEN] {active_sym} hit ₹{ltp:.2f} (>= ₹{breakeven_trigger:.2f})."
+               f" SL moved to Breakeven: ₹{stop_loss:.2f}"
+@@ -832,6 +1082,16 @@ def run_v3_engine(auto_mode=False):
+           locked_floor = pct25_floor if ltp >= pct25_floor + 0.50 else round(entry_price + initial_risk_pts, 2)
+           stop_loss = max(stop_loss, locked_floor)
+           stage = "STAGE2_PROFIT_TRAIL"
++          _v3_emit(
++              telemetry,
++              state=EnginePhase.IN_POSITION,
++              substate=EngineSubstate.PROFIT_TRAIL,
++              event="PROFIT_TRAIL_ARMED",
++              symbol=active_sym,
++              direction=current_direction,
++              daily_pnl=daily_pnl,
++              extra={"new_sl": stop_loss, "locked_floor": locked_floor},
++          )
+           print(
+               f"\n[STAGE 2: PROFIT TRAIL ACTIVE] {active_sym} hit ₹{ltp:.2f}."
+               f" Floor SL locked at ₹{stop_loss:.2f}"
+@@ -864,6 +1124,8 @@ def run_v3_engine(auto_mode=False):
+               daily_pnl,
+               trades_today,
+               now,
++              telemetry=telemetry,
++              direction=current_direction,
+           )
+           if ok:
+             risk_guard.release_open_position(active_sym)
+@@ -1054,6 +1316,16 @@ def run_v3_engine(auto_mode=False):
+               stage = "INITIAL_SL"
+               climax_armed = False
+               climax_trigger_price = None
++              _v3_emit(
++                  telemetry,
++                  state=EnginePhase.IN_POSITION,
++                  substate=EngineSubstate.INITIAL_SL,
++                  event="ENTRY_FILLED",
++                  symbol=active_sym,
++                  direction=current_direction,
++                  daily_pnl=daily_pnl,
++                  extra={"entry": entry_price, "sl": stop_loss, "qty": qty},
++              )
+               print(
+                   f"\n>>> [CONFLUENCE ENTRY] BUY {qty} {active_sym} @ ₹{entry_price:.2f}"
+                   f" | Structural SL: ₹{structural_sl:.2f} | 25% Cap: ₹{pct_cap_sl:.2f}"
+@@ -1103,6 +1375,8 @@ def run_v3_engine(auto_mode=False):
+                   daily_pnl,
+                   trades_today,
+                   now,
++                  telemetry=telemetry,
++                  direction=current_direction,
+               )
+               if ok:
+                 risk_guard.release_open_position(active_sym)
+diff --git a/engines/options_momentum/screener.py b/engines/options_momentum/screener.py
+index 970c645..e37a426 100644
+--- a/engines/options_momentum/screener.py
++++ b/engines/options_momentum/screener.py
+@@ -362,9 +362,31 @@ def _build_screener_result(
+     }
+ 
+ 
++def resolve_regime_direction(default: str = "PE", regime_path: str = None, today: datetime.date = None) -> str:
++    """Reads today's market_regime_state.json if available to infer CE/PE when opt_type='AUTO'."""
++    target = regime_path or getattr(config, "MARKET_REGIME_STATE_PATH", None)
++    if not target or not os.path.isfile(target):
++        return default
++    ref_today = (today or datetime.date.today()).strftime("%Y-%m-%d")
++    try:
++        with open(target, "r", encoding="utf-8") as f:
++            data = json.load(f)
++        if not isinstance(data, dict) or data.get("date") != ref_today:
++            return default
++        reg = str(data.get("regime") or data.get("market_regime") or "").strip().upper()
++        if "BULL" in reg:
++            return "CE"
++        if "BEAR" in reg:
++            return "PE"
++    except Exception:
++        pass
++    return default
++
++
+ def screen_strikes(index_name: str = None, opt_type: str = "PE", spot: float = None, auto: bool = False, broker=None):
+     """Screens up to 4 OTM strikes in the target capital band and returns structured result dict."""
+-    opt_in = opt_type.strip().upper()
++    raw_opt = (opt_type or "PE").strip().upper()
++    opt_in = resolve_regime_direction(default="PE") if raw_opt == "AUTO" else raw_opt
+     if opt_in not in ("CE", "PE"):
+         print(f"[ERROR] Unsupported direction '{opt_in}'. Use CE or PE.")
+         return None
+diff --git a/logs/forward_test_telemetry.jsonl b/logs/forward_test_telemetry.jsonl
+index ba4c782..8f3eca7 100644
+--- a/logs/forward_test_telemetry.jsonl
++++ b/logs/forward_test_telemetry.jsonl
+@@ -1,11 +1,12 @@
+-{"ts": "2026-12-04T09:53:11.457277", "mode": "FORWARD_TEST", "state": "PRE_MARKET_LEVELS_SET", "index": "NIFTY", "event": "PRE_MARKET_SET", "pdh": 25620.0, "pdl": 25480.0}
+-{"ts": "2026-12-04T09:53:11.457526", "mode": "FORWARD_TEST", "state": "OPENING_COOLDOWN", "index": "NIFTY", "event": "OPENING_COOLDOWN", "bar": "2026-11-30T09:15:00"}
+-{"ts": "2026-12-04T09:53:11.457732", "mode": "FORWARD_TEST", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "PDL", "level_price": 25480.0, "sweep_extreme": 25468}
+-{"ts": "2026-12-04T09:53:11.457989", "mode": "FORWARD_TEST", "state": "IN_POSITION", "index": "NIFTY", "event": "ENTRY_FILLED", "trade_id": "T01", "symbol": "NIFTY03DEC2625500CE", "qty": 65, "entry": 75.0, "sl": 61.5, "target": 115.5, "liq_type": "PDL"}
+-{"ts": "2026-12-04T09:53:11.458079", "mode": "FORWARD_TEST", "state": "BREAKEVEN_ARMED", "index": "NIFTY", "event": "BREAKEVEN_ARMED_1_5R", "trade_id": "T01", "new_sl": 75.0, "curr_ltp": 98.0}
+-{"ts": "2026-12-04T09:53:11.458180", "mode": "FORWARD_TEST", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "POSITION_CLOSED", "trade_id": "T01", "symbol": "NIFTY03DEC2625500CE", "reason": "TARGET_3R_HIT", "entry": 75.0, "exit": 118.0, "pnl": 2795.0, "daily_pnl": 2795.0, "daily_full_sls": 0}
+-{"ts": "2026-12-04T09:53:11.458350", "mode": "FORWARD_TEST", "state": "SWEEP_DETECTED", "index": "NIFTY", "event": "SWEEP_DETECTED", "level_id": "FSH_1205", "level_price": 25600, "sweep_extreme": 25608}
+-{"ts": "2026-12-04T09:53:11.458513", "mode": "FORWARD_TEST", "state": "IN_POSITION", "index": "NIFTY", "event": "ENTRY_FILLED", "trade_id": "T02", "symbol": "NIFTY03DEC2625600PE", "qty": 65, "entry": 78.0, "sl": 63.5, "target": 121.5, "liq_type": "FRESH_SWING_HIGH"}
+-{"ts": "2026-12-04T09:53:11.458601", "mode": "FORWARD_TEST", "state": "BREAKEVEN_ARMED", "index": "NIFTY", "event": "BREAKEVEN_ARMED_1_5R", "trade_id": "T02", "new_sl": 78.0, "curr_ltp": 102.0}
+-{"ts": "2026-12-04T09:53:11.458675", "mode": "FORWARD_TEST", "state": "SCANNING_LIQUIDITY", "index": "NIFTY", "event": "POSITION_CLOSED", "trade_id": "T02", "symbol": "NIFTY03DEC2625600PE", "reason": "TARGET_3R_HIT", "entry": 78.0, "exit": 124.0, "pnl": 2990.0, "daily_pnl": 5785.0, "daily_full_sls": 0}
+-{"ts": "2026-12-04T09:53:11.458720", "mode": "FORWARD_TEST", "state": "DAILY_HALT", "index": "NIFTY", "event": "DAILY_HALT", "reason": "SESSION_END"}
++{"ts": "2026-11-30T09:05:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "PRE_MARKET_INIT", "substate": null, "event": "PRE_MARKET_SET", "symbol": null, "direction": null, "daily_pnl": 0.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "PRE_MARKET_LEVELS_SET", "pdh": 25620.0, "pdl": 25480.0}
++{"ts": "2026-11-30T09:15:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "STRUCTURE_OBSERVE", "substate": null, "event": "OPENING_COOLDOWN", "symbol": null, "direction": null, "daily_pnl": 0.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "OPENING_COOLDOWN", "bar": "2026-11-30T09:15:00"}
++{"ts": "2026-11-30T09:31:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "SETUP_ARMED", "substate": "AWAITING_RECLAIM", "event": "SWEEP_DETECTED", "symbol": null, "direction": "CE", "daily_pnl": 0.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "SWEEP_DETECTED", "level_id": "PDL", "level_price": 25480.0, "sweep_extreme": 25468}
++{"ts": "2026-11-30T09:34:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "IN_POSITION", "substate": "INITIAL_SL", "event": "ENTRY_FILLED", "symbol": "NIFTY03DEC2625500CE", "direction": "CE", "daily_pnl": 0.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "IN_POSITION", "trade_id": "T01", "orderid": "PAPER_1796546068", "qty": 65, "entry": 75.0, "sl": 61.5, "target": 115.5, "liq_type": "PDL"}
++{"ts": "2026-11-30T09:36:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "IN_POSITION", "substate": "BREAKEVEN", "event": "BREAKEVEN_ARMED_1_5R", "symbol": "NIFTY03DEC2625500CE", "direction": "CE", "daily_pnl": 0.0, "reject_reason": null, "mfe_r": 1.704, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "BREAKEVEN_ARMED", "trade_id": "T01", "new_sl": 75.0, "curr_ltp": 98.0}
++{"ts": "2026-11-30T09:37:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "HUNTING_SETUP", "substate": null, "event": "POSITION_CLOSED", "symbol": "NIFTY03DEC2625500CE", "direction": "CE", "daily_pnl": 2740.0, "reject_reason": null, "mfe_r": 3.185, "mae_r": 0.0, "pnl_net": 2740.0, "index": "NIFTY", "legacy_state": "SCANNING_LIQUIDITY", "trade_id": "T01", "reason": "TARGET_3R_HIT", "entry": 75.0, "exit": 118.0, "qty": 65, "gross_pnl": 2795.0, "charges": 55.0, "pnl": 2740.0, "daily_full_sls": 0}
++{"ts": "2026-11-30T13:40:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "HUNTING_SETUP", "substate": null, "event": "MSS_LEVELS_PRUNED", "symbol": null, "direction": null, "daily_pnl": 2740.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "SCANNING_LIQUIDITY", "mss_direction": "BULLISH", "break_level_id": "FSH_0925", "pruned_levels": ["FSH_0925", "FSH_0926", "FSH_0927", "FSH_0928", "FSH_0929", "FSL_0931"]}
++{"ts": "2026-11-30T13:40:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "SETUP_ARMED", "substate": "AWAITING_RECLAIM", "event": "SWEEP_DETECTED", "symbol": null, "direction": "PE", "daily_pnl": 2740.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "SWEEP_DETECTED", "level_id": "FSH_1205", "level_price": 25600, "sweep_extreme": 25608}
++{"ts": "2026-11-30T13:43:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "IN_POSITION", "substate": "INITIAL_SL", "event": "ENTRY_FILLED", "symbol": "NIFTY03DEC2625600PE", "direction": "PE", "daily_pnl": 2740.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "IN_POSITION", "trade_id": "T02", "orderid": "PAPER_1796546068", "qty": 65, "entry": 78.0, "sl": 63.5, "target": 121.5, "liq_type": "FRESH_SWING_HIGH"}
++{"ts": "2026-11-30T13:44:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "IN_POSITION", "substate": "BREAKEVEN", "event": "BREAKEVEN_ARMED_1_5R", "symbol": "NIFTY03DEC2625600PE", "direction": "PE", "daily_pnl": 2740.0, "reject_reason": null, "mfe_r": 1.655, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "BREAKEVEN_ARMED", "trade_id": "T02", "new_sl": 78.0, "curr_ltp": 102.0}
++{"ts": "2026-11-30T13:45:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "HUNTING_SETUP", "substate": null, "event": "POSITION_CLOSED", "symbol": "NIFTY03DEC2625600PE", "direction": "PE", "daily_pnl": 5675.0, "reject_reason": null, "mfe_r": 3.172, "mae_r": 0.0, "pnl_net": 2935.0, "index": "NIFTY", "legacy_state": "SCANNING_LIQUIDITY", "trade_id": "T02", "reason": "TARGET_3R_HIT", "entry": 78.0, "exit": 124.0, "qty": 65, "gross_pnl": 2990.0, "charges": 55.0, "pnl": 2935.0, "daily_full_sls": 0}
++{"ts": "2026-11-30T15:15:00+05:30", "mode": "FORWARD_TEST", "engine": "liquidity_vwap", "state": "SESSION_HANDOVER", "substate": null, "event": "DAILY_HALT", "symbol": null, "direction": null, "daily_pnl": 5675.0, "reject_reason": null, "mfe_r": 0.0, "mae_r": 0.0, "pnl_net": 0.0, "index": "NIFTY", "legacy_state": "DAILY_HALT", "reason": "SESSION_END"}
+diff --git a/status.sh b/status.sh
+index 4557f06..deec88a 100755
+--- a/status.sh
++++ b/status.sh
+@@ -20,13 +20,28 @@ fi
+ 
+ CSV_SUMMARY=$(python3 - <<'PY'
+ import csv, datetime, json, os
++from zoneinfo import ZoneInfo
+ 
+-today = datetime.date.today().strftime("%Y-%m-%d")
++today = datetime.datetime.now(ZoneInfo("Asia/Kolkata")).date().strftime("%Y-%m-%d")
+ 
+-def summarize(path, label):
++def _read_jsonl(path):
++    rows = []
++    if not os.path.isfile(path):
++        return rows
++    with open(path, "r", encoding="utf-8") as f:
++        for line in f:
++            line = line.strip()
++            if not line:
++                continue
++            try:
++                rows.append(json.loads(line))
++            except Exception:
++                continue
++    return rows
++
++def summarize_csv(path, label):
+     if not os.path.isfile(path):
+         return f"{label}: missing"
+-    rows = []
+     with open(path, "r", newline="") as f:
+         rows = list(csv.DictReader(f))
+     if not rows:
+@@ -39,37 +54,38 @@ def summarize(path, label):
+     last_reason = last.get("Exit_Reason", "?")
+     return f"{label}: {len(today_rows)}T ₹{cum_pnl:+.2f} (last: {last_sym} ₹{last_net:+.2f} {last_reason})"
+ 
+-def summarize_liq_vwap(path):
+-    if not os.path.isfile(path):
+-        return "LiqVWAP: no-log"
+-    records = []
+-    with open(path, "r", encoding="utf-8") as f:
+-        for line in f:
+-            line = line.strip()
+-            if not line:
+-                continue
+-            try:
+-                records.append(json.loads(line))
+-            except Exception:
+-                continue
+-    live_today = [
++def summarize_telemetry(tel_path, csv_path, label):
++    records = _read_jsonl(tel_path)
++    today_recs = [
+         r for r in records
+-        if str(r.get("ts", "")).startswith(today) and r.get("mode") != "FORWARD_TEST"
++        if str(r.get("ts", "")).startswith(today)
++        and str(r.get("mode", "")).upper() not in ("SIMULATION", "FORWARD_TEST")
+     ]
+-    if not live_today:
+-        ft_count = sum(1 for r in records if str(r.get("ts", "")).startswith(today) and r.get("mode") == "FORWARD_TEST")
++    if not today_recs:
++        if os.path.isfile(csv_path):
++            return summarize_csv(csv_path, label)
++        ft_count = sum(1 for r in records if str(r.get("ts", "")).startswith(today) and str(r.get("mode", "")).upper() == "FORWARD_TEST")
+         suffix = f" (forward-test events: {ft_count})" if ft_count else ""
+-        return f"LiqVWAP: 0T ₹0.00 (state: IDLE){suffix}"
+-    closed = [r for r in live_today if r.get("event") == "POSITION_CLOSED"]
+-    cum_pnl = sum(float(r.get("pnl", 0) or 0) for r in closed)
+-    last = live_today[-1]
++        return f"{label}: 0T ₹0.00 (state: IDLE){suffix}"
++
++    closed = [r for r in today_recs if r.get("event") in ("POSITION_CLOSED", "EXIT_CONFIRMED")]
++    cum_pnl = sum(float(r.get("pnl_net", r.get("pnl", 0)) or 0) for r in closed)
++    last = today_recs[-1]
+     state = last.get("state", "?")
++    substate = last.get("substate")
++    state_disp = f"{state}:{substate}" if substate else f"{state}"
+     if closed:
+         lc = closed[-1]
+-        return f"LiqVWAP: {len(closed)}T ₹{cum_pnl:+.2f} (state: {state}, last: {lc.get('trade_id', '?')} {lc.get('reason', '?')} ₹{float(lc.get('pnl', 0) or 0):+.2f})"
+-    return f"LiqVWAP: 0T ₹0.00 (state: {state}, last: {last.get('event', '?')})"
++        sym = lc.get("symbol") or lc.get("trade_id") or "?"
++        reason = lc.get("reason") or lc.get("reject_reason") or "?"
++        net_v = float(lc.get("pnl_net", lc.get("pnl", 0)) or 0)
++        return f"{label}: {len(closed)}T ₹{cum_pnl:+.2f} (state: {state_disp}, last: {sym} {reason} ₹{net_v:+.2f})"
++    return f"{label}: 0T ₹0.00 (state: {state_disp}, last: {last.get('event', '?')})"
+ 
+-print(f"{summarize('v3_paper_trades_log.csv', 'Options')} | {summarize('equity_paper_trades_log.csv', 'Equity')} | {summarize_liq_vwap('logs/liquidity_vwap_telemetry.jsonl')}")
++opts_s = summarize_telemetry("logs/v3_telemetry.jsonl", "v3_paper_trades_log.csv", "Options")
++eq_s = summarize_telemetry("logs/equity_sweep_telemetry.jsonl", "equity_paper_trades_log.csv", "Equity")
++lv_s = summarize_telemetry("logs/liquidity_vwap_telemetry.jsonl", "", "LiqVWAP")
++print(f"{opts_s} | {eq_s} | {lv_s}")
+ PY
+ )
+ 
